@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SleepingDogsIPadEngine
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Native iPadOS C++ and Metal engine research project"
     LANGUAGES C CXX
 )
@@ -20,8 +20,10 @@ endif()
 include(cmake/compiler-warnings.cmake)
 
 add_library(sdie_core STATIC
+    engine/core/src/DynamicResolution.cpp
     engine/core/src/EngineInfo.cpp
     engine/core/src/FrameStats.cpp
+    engine/core/src/Math.cpp
 )
 
 target_include_directories(sdie_core
@@ -55,7 +57,7 @@ if(SDIE_BUILD_IPAD_APP)
 
     set(SDIE_BUNDLE_IDENTIFIER "com.burhan.sleepingdogsengine" CACHE STRING "iPad app bundle identifier")
     set(SDIE_DEVELOPMENT_TEAM "" CACHE STRING "Apple Developer Team ID")
-    set(SDIE_BUILD_NUMBER "1" CACHE STRING "CFBundleVersion")
+    set(SDIE_BUILD_NUMBER "2" CACHE STRING "CFBundleVersion")
 
     add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
         apps/ipad/SleepingDogsIPadApp.swift

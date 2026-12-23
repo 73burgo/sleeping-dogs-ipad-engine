@@ -12,7 +12,7 @@
 - On-screen engine version, build number, GPU name, FPS, frame time and drawable size
 - CMake/Xcode generation for iPadOS ARM64
 - Unsigned iOS simulator CI workflow
-- Manual signed TestFlight CI workflow
+- Unsigned device IPA CI workflow for owner signing with Feather
 
 ## Not yet verified
 
@@ -23,13 +23,13 @@ The code was prepared without a local Mac. The first external macOS CI run must 
 - Metal shader compilation
 - Asset catalog compilation
 - Simulator launch
-- Code signing and provisioning
-- TestFlight upload
+- Unsigned IPA packaging
+- Owner signing and installation with Feather
 - Runtime behavior on the physical iPad Air M4
 
 ## Acceptance test on iPad
 
-1. Install the TestFlight build.
+1. Download the unsigned IPA artifact, sign it in Feather and install it.
 2. Launch the app in landscape orientation.
 3. Confirm that the rotating triangle is visible.
 4. Confirm that engine version, build number and GPU name are shown.

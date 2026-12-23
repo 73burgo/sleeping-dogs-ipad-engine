@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.1.0";
+    return "0.2.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 0: Native app, C++ core and Metal test scene";
+    return "Milestone 1: Metal renderer, shadows and dynamic resolution";
 }
 
 } // namespace sdie

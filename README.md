@@ -2,14 +2,16 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 0 provides:
+Milestone 1 provides:
 
-- A C++20 engine core library
+- A C++20 engine core with math, frame statistics and dynamic resolution
 - A SwiftUI iPad app shell
-- A native Metal test scene
-- Frame-time statistics from the C++ core
+- A native Metal renderer with directional shadows and materials
+- An original procedural neon-street test scene
+- Touch orbit/zoom camera controls
+- CPU/GPU performance HUD
 - CMake/Xcode project generation
-- GitHub Actions workflows for an unsigned simulator build and a signed TestFlight build
+- GitHub Actions workflow for an unsigned device IPA and simulator app
 
 This repository contains no proprietary Sleeping Dogs code or assets. It is an independent engine project and does not claim to be a complete port of the commercial game.
 
@@ -45,13 +47,10 @@ cmake --build build/ios-simulator --config Debug -- \
   -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO
 ```
 
-## TestFlight
+## Unsigned IPA
 
-The signed workflow is manual (`workflow_dispatch`) and requires an Apple Developer Program membership plus these GitHub Actions secrets:
-
-- `APPLE_TEAM_ID`
-- `APP_STORE_CONNECT_KEY_ID`
-- `APP_STORE_CONNECT_ISSUER_ID`
-- `APP_STORE_CONNECT_PRIVATE_KEY`
-
-The private key is the complete contents of the App Store Connect `.p8` file. Never commit it to the repository.
+The `iOS Build` workflow builds an unsigned ARM64 device app and uploads
+`SleepingDogsIPadEngine-unsigned.ipa` as a GitHub Actions artifact. The IPA is
+intended to be signed and installed by the device owner with a tool such as
+Feather. No Apple Developer Program membership or signing secrets are stored in
+this repository.
