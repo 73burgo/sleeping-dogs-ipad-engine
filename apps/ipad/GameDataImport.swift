@@ -2153,7 +2153,7 @@ final class GameDataImportModel: ObservableObject {
     }
 
 
-    private struct PermTempExtraction {
+    struct PermTempExtraction {
         var textures: [RealTexturePreview] = []
         var meshes: [RealMesh] = []
         var materialSlots: [String] = []
