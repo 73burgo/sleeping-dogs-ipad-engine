@@ -136,18 +136,28 @@ Sources:
 ### BIG and BIX
 
 The publicly documented Watto/Game Extractor specification for this archive
-family states:
+family states that `.big` contains the payload data, `.bix` contains the
+details directory/index, data is little-endian, and compression is
+identified as QCMP1. Its BIX header offsets, however, turned out to be
+shifted/wrong for Burhan's real German-2012 file.
 
-- `.big` contains the payload data.
-- `.bix` contains the details directory/index.
-- Data is little-endian.
-- Compression is identified as QCMP1.
+Verified against Burhan's real `UI.bix` (50,616 bytes; no game data is
+stored in this repository):
+
 - The BIX header starts with bytes `168, 64, 92, 44`.
-- Two little-endian fields at offsets 4 and 8 store BIX file length + 16.
-- A 36-byte null-terminated archive-name field starts at offset 68.
-- The number of files is a little-endian 32-bit value at offset 112.
-- The documented header layout totals 192 bytes.
+- Two little-endian fields at offsets 4 and 8 store BIX file length - 16
+  (50,600 in the verified file).
+- A null-terminated debug/archive name starts at offset 44.
+- The number of entries is a little-endian 32-bit value at offset 88
+  (2,103 in the verified file).
+- The entries-offset field at offset 92 stores 52, relative to the field
+  position: entries begin at 92 + 52 = 144.
+- A 32-byte null-terminated archive-name field starts at offset 112.
+- The header totals 144 bytes; 144 + 2,103 * 24 = 50,616 exactly.
 - Each directory entry is 24 bytes (six little-endian 32-bit words).
+
+The parser accepts only this verified entries-offset layout and rejects
+other values instead of guessing a directory position.
 
 Entry field semantics were corrected in Milestone 5 using
 Gibbed.SleepingDogs (`BigFileIndex.Entry` / `BigFileSize`, zlib licence,
@@ -163,9 +173,10 @@ Rick/"gibbed"), read as text reference only:
 The earlier Watto-derived reading (compressed length = word 2 + word 3,
 fifth word unknown) was wrong and would have read the wrong number of
 bytes from the BIG; it has been replaced in code, UI and reports. Raw
-words are still preserved in diagnostics. Verification against Burhan's
-real BIX/BIG pairs is still pending — his files exist only on his iPad and
-no diagnostic report has been received yet.
+words are still preserved in diagnostics. The BIX header layout is now
+verified against Burhan's real `UI.bix`; entry payload semantics still
+need confirmation against the paired `UI.big`, which could not be shared
+through chat because of its size.
 
 ### QCMP decompression
 

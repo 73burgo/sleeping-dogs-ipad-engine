@@ -14,7 +14,7 @@ It is an import and validation milestone, not a playable port yet.
 - Missing expected core archive/package report
 - BIG/BIX pairing and zero-byte core-file warnings
 - Largest-file list and scrollable full file list
-- Small header probes only: up to 192 bytes per selected archive/index
+- Small header probes only: up to 144 bytes per selected BIX header
 - Conservative validation of the publicly documented BIX header
 - C++20 inventory classification, edition detection, missing-file validation
   and BIX header parsing with synthetic unit tests

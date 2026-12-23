@@ -265,36 +265,64 @@ BixHeaderInfo parseBixHeader(const std::uint8_t* data,
                              std::uint64_t actualFileSize) {
     BixHeaderInfo info;
     if (data == nullptr || dataSize < bixHeaderSize) {
-        info.error = "Header sample is smaller than the documented 192-byte BIX header.";
+        info.error = "Header sample is smaller than the verified 144-byte BIX header.";
+        return info;
+    }
+    if (actualFileSize < bixHeaderSize) {
+        info.error = "BIX file is smaller than the verified 144-byte header.";
         return info;
     }
 
     constexpr std::array<std::uint8_t, 4> magic{168, 64, 92, 44};
     if (!std::equal(magic.begin(), magic.end(), data)) {
-        info.error = "BIX magic bytes do not match the publicly documented value.";
+        info.error = "BIX magic bytes do not match the verified value.";
         return info;
     }
 
-    info.declaredLengthPlus16 = readLittleEndian32(data, 4);
+    info.declaredLengthMinus16 = readLittleEndian32(data, 4);
     const std::uint32_t repeatedLength = readLittleEndian32(data, 8);
-    info.entryCount = readLittleEndian32(data, 112);
-    info.minimumFileSize = static_cast<std::uint64_t>(bixHeaderSize) +
+    info.entryCount = readLittleEndian32(data, bixEntryCountOffset);
+    info.entriesOffsetRaw =
+        readLittleEndian32(data, bixEntriesOffsetFieldOffset);
+    // The entries-offset value is relative to its own field position.
+    // Only the verified layout is accepted: 92 + 52 = 144. Any other
+    // value is rejected instead of guessing a directory position that
+    // could point outside the sample/file.
+    info.directoryOffset = static_cast<std::uint64_t>(bixEntriesOffsetFieldOffset) +
+                           info.entriesOffsetRaw;
+    info.minimumFileSize = info.directoryOffset +
                            static_cast<std::uint64_t>(info.entryCount) * bixEntrySize;
 
-    for (std::size_t offset = 68; offset < 104 && data[offset] != 0; ++offset) {
-        const unsigned char character = data[offset];
-        info.archiveName.push_back(character >= 32 && character < 127
-                                       ? static_cast<char>(character)
-                                       : '?');
+    const auto readName = [data](std::size_t begin, std::size_t end) {
+        std::string name;
+        for (std::size_t offset = begin; offset < end && data[offset] != 0; ++offset) {
+            const unsigned char character = data[offset];
+            name.push_back(character >= 32 && character < 127
+                               ? static_cast<char>(character)
+                               : '?');
+        }
+        return name;
+    };
+    info.archiveName = readName(bixArchiveNameOffset,
+                                bixArchiveNameOffset + bixArchiveNameSize);
+    info.debugName = readName(bixDebugNameOffset,
+                              bixDebugNameOffset + bixArchiveNameSize);
+    if (info.archiveName.empty()) {
+        info.archiveName = info.debugName;
     }
 
-    if (info.declaredLengthPlus16 != repeatedLength) {
-        info.error = "The two documented BIX length fields differ.";
+    if (info.declaredLengthMinus16 != repeatedLength) {
+        info.error = "The two BIX length fields differ.";
         return info;
     }
-    if (info.declaredLengthPlus16 < 16 ||
-        static_cast<std::uint64_t>(info.declaredLengthPlus16 - 16) != actualFileSize) {
+    if (actualFileSize < 16 ||
+        static_cast<std::uint64_t>(info.declaredLengthMinus16) != actualFileSize - 16) {
         info.error = "Declared BIX length does not match the actual file size.";
+        return info;
+    }
+    if (info.directoryOffset != bixHeaderSize) {
+        info.error = "Unsupported BIX entries offset; expected the verified "
+                     "144-byte header layout.";
         return info;
     }
     if (actualFileSize < info.minimumFileSize) {
@@ -319,9 +347,10 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
     }
 
     const std::uint64_t entryCount = info.header.entryCount;
+    info.directoryOffset = info.header.directoryOffset;
     info.directoryBytes = entryCount * static_cast<std::uint64_t>(bixEntrySize);
     const std::uint64_t directoryEnd =
-        static_cast<std::uint64_t>(bixHeaderSize) + info.directoryBytes;
+        info.directoryOffset + info.directoryBytes;
     if (directoryEnd > actualBixFileSize) {
         info.error = "BIX directory extends beyond the actual file size.";
         return info;
@@ -329,11 +358,13 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
     info.trailingBytes = actualBixFileSize - directoryEnd;
     if (info.trailingBytes != 0) {
         info.warnings.push_back(
-            "BIX has trailing bytes after the documented directory; their meaning is unknown.");
+            "BIX has trailing bytes after the directory; their meaning is unknown.");
     }
 
     const std::size_t availableDirectoryBytes =
-        dataSize > bixHeaderSize ? dataSize - bixHeaderSize : 0;
+        dataSize > info.directoryOffset
+            ? dataSize - static_cast<std::size_t>(info.directoryOffset)
+            : 0;
     const std::uint64_t completeEntriesInSample =
         availableDirectoryBytes / bixEntrySize;
     const std::uint64_t entriesToParse = std::min(entryCount, completeEntriesInSample);
@@ -350,7 +381,7 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
 
     std::set<std::uint32_t> seenHashes;
     for (std::uint64_t index = 0; index < entriesToParse; ++index) {
-        const std::size_t offset = bixHeaderSize +
+        const std::size_t offset = static_cast<std::size_t>(info.directoryOffset) +
             static_cast<std::size_t>(index) * bixEntrySize;
         BixDirectoryEntry entry;
         for (std::size_t word = 0; word < entry.rawWords.size(); ++word) {

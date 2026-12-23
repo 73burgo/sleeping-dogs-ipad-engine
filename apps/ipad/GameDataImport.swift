@@ -97,6 +97,9 @@ struct AssetSampleDiagnostic: Identifiable, Sendable, Codable {
 
 struct BixDiagnostic: Sendable, Codable {
     let archiveName: String
+    let debugName: String
+    let entriesOffsetRaw: UInt32
+    let directoryOffset: UInt64
     let declaredEntryCount: UInt32
     let parsedEntryCount: Int
     let storedEntryCount: Int
@@ -524,7 +527,7 @@ final class GameDataImportModel: ObservableObject {
         for probe in result.headerProbes {
             lines.append("- \(probe.relativePath): \(probe.detail)")
             if let bix = probe.bix {
-                lines.append("  archiveName=\(bix.archiveName) declaredEntries=\(bix.declaredEntryCount) parsedEntries=\(bix.parsedEntryCount) directoryBytes=\(bix.directoryBytes) trailingBytes=\(bix.trailingBytes)")
+                lines.append("  archiveName=\(bix.archiveName) debugName=\(bix.debugName) entriesOffsetRaw=\(bix.entriesOffsetRaw) directoryOffset=\(bix.directoryOffset) declaredEntries=\(bix.declaredEntryCount) parsedEntries=\(bix.parsedEntryCount) directoryBytes=\(bix.directoryBytes) trailingBytes=\(bix.trailingBytes)")
                 lines.append("  pairedBig=\(bix.pairedBigPath ?? "none") pairedBigBytes=\(bix.pairedBigSizeBytes.map(String.init) ?? "unknown") outsideBig=\(bix.entriesOutsideBig) duplicateHashes=\(bix.duplicateHashEntries)")
                 for entry in bix.firstEntries {
                     lines.append("  entry[\(entry.index)] raw=\(entry.rawWords.map { String(format: "0x%08X", $0) }.joined(separator: ",")) hash=\(entry.hashHex) offsetWords=\(entry.payloadOffsetWords) offsetBytes=\(entry.payloadOffsetBytes) loadOffset=\(entry.loadOffset) compressed=\(entry.compressedLength) compressedExtra=\(entry.compressedExtra) decompressed=\(entry.decompressedLength)")
@@ -912,7 +915,7 @@ final class GameDataImportModel: ObservableObject {
         pairedBig: GameDataFileItem?,
         handle: FileHandle) throws -> GameDataHeaderProbe
     {
-        let header = try handle.read(upToCount: 192) ?? Data()
+        let header = try handle.read(upToCount: 144) ?? Data()
         func failure(_ message: String, diagnostic: BixDiagnostic? = nil) -> GameDataHeaderProbe {
             GameDataHeaderProbe(
                 relativePath: file.relativePath,
@@ -921,12 +924,12 @@ final class GameDataImportModel: ObservableObject {
                 bix: diagnostic)
         }
 
-        guard header.count >= 192 else {
-            return failure("BIX sample is smaller than the documented 192-byte header.")
+        guard header.count >= 144 else {
+            return failure("BIX sample is smaller than the verified 144-byte header.")
         }
         let headerBytes = [UInt8](header)
         guard Array(headerBytes[0..<4]) == [168, 64, 92, 44] else {
-            return failure("BIX magic does not match the publicly documented value.")
+            return failure("BIX magic does not match the verified value.")
         }
 
         func read32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
@@ -936,13 +939,25 @@ final class GameDataImportModel: ObservableObject {
                 (UInt32(bytes[offset + 3]) << 24)
         }
 
-        let declaredLengthPlus16 = read32(headerBytes, 4)
+        // Verified against Burhan's real UI.bix: 144-byte header,
+        // entry count at 88, entries-offset value 52 at 92 (relative to
+        // the field position, so entries start at 92 + 52 = 144),
+        // archive name at 112 (32 bytes), debug name at 44. Both length
+        // fields store fileSize - 16.
+        let declaredLengthMinus16 = read32(headerBytes, 4)
         let repeatedLength = read32(headerBytes, 8)
-        let entryCount = read32(headerBytes, 112)
+        let entryCount = read32(headerBytes, 88)
+        let entriesOffsetRaw = read32(headerBytes, 92)
+        let directoryOffset = UInt64(92) + UInt64(entriesOffsetRaw)
         let directoryBytes = UInt64(entryCount) * 24
-        let minimumSize = Int64(192) + Int64(clamping: directoryBytes)
-        let archiveNameBytes = headerBytes[68..<104].prefix { $0 != 0 }
-        let archiveName = String(bytes: Array(archiveNameBytes), encoding: .ascii) ?? ""
+        let minimumSize = Int64(clamping: directoryOffset + directoryBytes)
+        func readName(_ offset: Int) -> String {
+            let bytes = headerBytes[offset..<(offset + 32)].prefix { $0 != 0 }
+            return String(bytes: Array(bytes), encoding: .ascii) ?? ""
+        }
+        let debugName = readName(44)
+        let primaryArchiveName = readName(112)
+        let archiveName = primaryArchiveName.isEmpty ? debugName : primaryArchiveName
 
         func diagnostic(
             parsedEntryCount: Int = 0,
@@ -957,6 +972,9 @@ final class GameDataImportModel: ObservableObject {
         {
             BixDiagnostic(
                 archiveName: archiveName,
+                debugName: debugName,
+                entriesOffsetRaw: entriesOffsetRaw,
+                directoryOffset: directoryOffset,
                 declaredEntryCount: entryCount,
                 parsedEntryCount: parsedEntryCount,
                 storedEntryCount: firstEntries.count,
@@ -974,12 +992,16 @@ final class GameDataImportModel: ObservableObject {
                 error: error)
         }
 
-        if declaredLengthPlus16 != repeatedLength {
+        if declaredLengthMinus16 != repeatedLength {
             let message = "BIX length fields differ."
             return failure(message, diagnostic: diagnostic(error: message))
         }
-        if declaredLengthPlus16 < 16 || Int64(declaredLengthPlus16 - 16) != file.sizeBytes {
+        if file.sizeBytes < 16 || Int64(declaredLengthMinus16) != file.sizeBytes - 16 {
             let message = "Declared BIX length does not match the actual file size."
+            return failure(message, diagnostic: diagnostic(error: message))
+        }
+        if directoryOffset != 144 {
+            let message = "Unsupported BIX entries offset \(entriesOffsetRaw); expected the verified 144-byte header layout."
             return failure(message, diagnostic: diagnostic(error: message))
         }
         if file.sizeBytes < minimumSize {
@@ -1002,7 +1024,7 @@ final class GameDataImportModel: ObservableObject {
             warnings.append("Only a prefix of the BIX directory was read for diagnostics.")
         }
         if file.sizeBytes > minimumSize {
-            warnings.append("Trailing bytes after the documented directory; meaning unknown.")
+            warnings.append("Trailing bytes after the directory; meaning unknown.")
         }
         if pairedBig == nil {
             warnings.append("No paired BIG file was found, so payload ranges could not be checked.")

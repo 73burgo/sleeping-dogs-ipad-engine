@@ -57,19 +57,34 @@ struct GameDataSummary {
 [[nodiscard]] std::string_view gameEditionName(GameEdition edition) noexcept;
 [[nodiscard]] GameDataSummary summarizeGameData(const std::vector<GameDataFile>& files);
 
-// Read-only validation of the publicly documented BIX index header. The BIG
-// payload itself is not parsed here: its directory lives in the paired BIX.
+// Read-only validation of the BIX index header. The layout below was
+// verified against Burhan's real German-2012 `UI.bix` (50,616 bytes,
+// 2,103 entries): the header is 144 bytes, not the 192 bytes previously
+// taken from the Watto specification. The BIG payload itself is not
+// parsed here: its directory lives in the paired BIX.
 struct BixHeaderInfo {
     bool valid = false;
-    std::uint32_t declaredLengthPlus16 = 0;
+    // Both length fields at offsets 4 and 8 store actualFileSize - 16 in
+    // the verified file (50,600 for a 50,616-byte BIX).
+    std::uint32_t declaredLengthMinus16 = 0;
     std::uint32_t entryCount = 0;
+    // Raw value at offset 92. In the verified file it is 52, relative to
+    // the field position: 92 + 52 = 144, where the entries begin.
+    std::uint32_t entriesOffsetRaw = 0;
+    std::uint64_t directoryOffset = 0;
     std::uint64_t minimumFileSize = 0;
     std::string archiveName;
+    std::string debugName;
     std::string error;
 };
 
-inline constexpr std::size_t bixHeaderSize = 192;
+inline constexpr std::size_t bixHeaderSize = 144;
 inline constexpr std::size_t bixEntrySize = 24;
+inline constexpr std::size_t bixDebugNameOffset = 44;
+inline constexpr std::size_t bixEntryCountOffset = 88;
+inline constexpr std::size_t bixEntriesOffsetFieldOffset = 92;
+inline constexpr std::size_t bixArchiveNameOffset = 112;
+inline constexpr std::size_t bixArchiveNameSize = 32;
 
 [[nodiscard]] BixHeaderInfo parseBixHeader(const std::uint8_t* data,
                                            std::size_t dataSize,
@@ -81,7 +96,8 @@ inline constexpr std::size_t bixEntrySize = 24;
 // loadOffset, compressedSize, compressedExtra, uncompressedSize. This
 // replaces the earlier Watto-derived reading (compressed length as a sum of
 // two words), which would have read the wrong byte count from the BIG.
-// Verification against Burhan's real files is still pending.
+// Header layout is verified against Burhan's real UI.bix; payload
+// semantics still need confirmation against the paired UI.big.
 struct BixDirectoryEntry {
     std::array<std::uint32_t, 6> rawWords{};
     std::uint32_t hash = 0;

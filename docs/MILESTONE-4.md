@@ -82,7 +82,7 @@ the next steps can be based on verified real-file metadata.
   - duplicate-hash and zero-length diagnostics
   - first eight entries with raw words and derived values
   - warnings and errors
-- Only the 192-byte header and a capped directory sample are read. BIG payload
+- Only the verified 144-byte header and a capped directory sample are read. BIG payload
   bytes are not read, copied, extracted or uploaded.
 - Shareable diagnostic report as text or JSON containing only file names,
   sizes, inventory data and BIX directory metadata. It contains no asset

@@ -264,27 +264,58 @@ int main() {
     const std::uint32_t syntheticEntryCount = 3;
     const std::uint32_t syntheticFileSize =
         static_cast<std::uint32_t>(sdie::bixHeaderSize + syntheticEntryCount * sdie::bixEntrySize);
-    const std::uint32_t declaredLength = syntheticFileSize + 16;
+    // Real verified layout: length fields store fileSize - 16, entry
+    // count at 88, entries-offset value 52 at 92 (92 + 52 = 144),
+    // debug name at 44, archive name at 112.
+    const std::uint32_t declaredLength = syntheticFileSize - 16;
+    const std::uint32_t syntheticEntriesOffsetRaw = 52;
     for (int index = 0; index < 4; ++index) {
         const auto byte = static_cast<std::uint8_t>((declaredLength >> (index * 8)) & 0xFFU);
         bixHeader[static_cast<std::size_t>(4 + index)] = byte;
         bixHeader[static_cast<std::size_t>(8 + index)] = byte;
-        bixHeader[static_cast<std::size_t>(112 + index)] =
+        bixHeader[static_cast<std::size_t>(88 + index)] =
             static_cast<std::uint8_t>((syntheticEntryCount >> (index * 8)) & 0xFFU);
+        bixHeader[static_cast<std::size_t>(92 + index)] =
+            static_cast<std::uint8_t>((syntheticEntriesOffsetRaw >> (index * 8)) & 0xFFU);
     }
     const std::string syntheticArchiveName = "Game";
-    std::copy(syntheticArchiveName.begin(), syntheticArchiveName.end(), bixHeader.begin() + 68);
+    std::copy(syntheticArchiveName.begin(), syntheticArchiveName.end(),
+              bixHeader.begin() + 44);
+    std::copy(syntheticArchiveName.begin(), syntheticArchiveName.end(),
+              bixHeader.begin() + 112);
     const sdie::BixHeaderInfo bixInfo =
         sdie::parseBixHeader(bixHeader.data(), bixHeader.size(), syntheticFileSize);
     passed &= check(bixInfo.valid, "synthetic BIX header validation");
     passed &= check(bixInfo.entryCount == syntheticEntryCount, "synthetic BIX entry count");
     passed &= check(bixInfo.archiveName == syntheticArchiveName, "synthetic BIX archive name");
+    passed &= check(bixInfo.debugName == syntheticArchiveName, "synthetic BIX debug name");
+    passed &= check(bixInfo.entriesOffsetRaw == syntheticEntriesOffsetRaw,
+                    "synthetic BIX entries offset raw value");
+    passed &= check(bixInfo.directoryOffset == 144, "synthetic BIX directory offset");
+    passed &= check(bixInfo.declaredLengthMinus16 == declaredLength,
+                    "synthetic BIX declared length is file size minus 16");
     passed &= check(!sdie::parseBixHeader(bixHeader.data(), 16, syntheticFileSize).valid,
                     "truncated BIX header rejection");
     bixHeader[0] = 0;
     passed &= check(!sdie::parseBixHeader(bixHeader.data(), bixHeader.size(), syntheticFileSize).valid,
                     "invalid BIX magic rejection");
     bixHeader[0] = 168;
+    {
+        std::array<std::uint8_t, sdie::bixHeaderSize> fallbackHeader = bixHeader;
+        std::fill(fallbackHeader.begin() + 112, fallbackHeader.begin() + 144, 0);
+        const sdie::BixHeaderInfo fallbackInfo = sdie::parseBixHeader(
+            fallbackHeader.data(), fallbackHeader.size(), syntheticFileSize);
+        passed &= check(fallbackInfo.valid &&
+                            fallbackInfo.archiveName == syntheticArchiveName,
+                        "BIX archive name falls back to debug name");
+        std::array<std::uint8_t, sdie::bixHeaderSize> badOffsetHeader = bixHeader;
+        badOffsetHeader[92] = 51;
+        passed &= check(!sdie::parseBixHeader(badOffsetHeader.data(),
+                                              badOffsetHeader.size(),
+                                              syntheticFileSize)
+                             .valid,
+                        "unsupported BIX entries offset rejection");
+    }
 
     std::vector<std::uint8_t> bixFile(syntheticFileSize, 0);
     std::copy(bixHeader.begin(), bixHeader.end(), bixFile.begin());
@@ -340,7 +371,7 @@ int main() {
     std::vector<std::uint8_t> trailingBix = bixFile;
     trailingBix.push_back(0x7F);
     const std::uint32_t trailingDeclaredLength =
-        static_cast<std::uint32_t>(trailingBix.size() + 16);
+        static_cast<std::uint32_t>(trailingBix.size() - 16);
     for (int index = 0; index < 4; ++index) {
         const auto byte = static_cast<std::uint8_t>((trailingDeclaredLength >> (index * 8)) & 0xFFU);
         trailingBix[static_cast<std::size_t>(4 + index)] = byte;

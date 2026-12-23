@@ -23,6 +23,11 @@ identifying what they are.
   DDS matches parse header metadata (width, height, mipmaps, FourCC,
   DX10/DXGI format). A signature match is identification only — nothing
   is rendered and completeness is not claimed.
+- **Corrected BIX header layout** verified against Burhan's real
+  `UI.bix`: 144-byte header, entry count at 88, entries-offset value 52
+  at 92 (entries at 144), archive name at 112 with debug-name fallback
+  at 44, length fields store file size - 16. The earlier Watto-derived
+  192-byte layout was shifted/wrong for this file.
 - **Corrected BIX entry semantics** after Gibbed.SleepingDogs
   (`id`, `offsetRaw << 2`, `loadOffset`, `compressedSize`,
   `compressedExtra`, `uncompressedSize`), replacing the earlier
@@ -54,9 +59,10 @@ copied into this repository. SDmodding/TheoryEngine code remains unused
 
 ## Honest status / limits
 
-- **No real asset has been read yet.** Burhan's game files exist only on
-  his iPad; the diagnostic report from a scan has not arrived. Everything
-  above is verified against synthetic fixtures, not his archives.
+- **No real asset payload has been read yet.** Burhan shared his real
+  `UI.bix`, which verified the header layout above; `UI.big` could not be
+  shared through chat (25 MB limit), so QCMP sampling still needs the
+  on-device scan report.
 - The next build's scan report will show whether BIX offsets/sizes and
   QCMP headers match his German 2012 original, and which resource types
   actually appear (especially in `UI.big`).
