@@ -1,5 +1,17 @@
 # Milestone 4: BIX Directory Diagnostics
 
+## 4.1 update: German Steam original profile (version 0.5.1, build 6)
+
+Burhan confirmed that his copy is the German Steam version of the 2012
+original, not the Definitive Edition. The inventory therefore detects the
+original from `HKShip.exe`/`SeekFreeBoot`, does not require Definitive-only
+`GameHD2`, treats `AnimationNIS` as an original archive, records
+`GameHD`/`CharactersHD` as optional High Resolution Texture Pack archives,
+and reports `SeekFreeBoot`/`PrefabData` only as optional/heuristic for this
+edition. Language packages under `Data/Audio/HK` are listed explicitly;
+the exact German `.pck` filename still has to be verified from Burhan's
+diagnostic report.
+
 Milestone 4 continues the real Sleeping Dogs PC-data route. It does not add a
 replacement city or claim that the game is playable yet. The goal is to read
 and diagnose the directory inside Burhan's own `.bix` index files safely, so
@@ -27,7 +39,7 @@ the next steps can be based on verified real-file metadata.
 - Shareable diagnostic report as text or JSON containing only file names,
   sizes, inventory data and BIX directory metadata. It contains no asset
   contents and can be sent to Muse for analysis.
-- Version 0.5.0, build 5
+- Version 0.5.1, build 6
 
 ## Input plan
 
@@ -38,9 +50,9 @@ Bluetooth controller is optional support, not a requirement.
 
 ## Acceptance test on iPad
 
-1. Install version 0.5.0, build 5 through Feather.
+1. Install version 0.5.1, build 6 through Feather.
 2. Open **Game Data** and select the real Sleeping Dogs PC folder.
-3. Confirm the detected edition, total size and missing-file list.
+3. Confirm the detected edition is the 2012 original, then check total size, language packages, optional files and the missing-file list. `GameHD2` must not appear as missing.
 4. Check each BIX result: declared entries, parsed entries, paired BIG,
    outside-BIG count, warnings and first raw entries.
 5. Share the text or JSON diagnostic report with Muse.

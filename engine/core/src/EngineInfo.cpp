@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.5.0";
+    return "0.5.1";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 4: BIX directory diagnostics for real PC data";
+    return "Milestone 4.1: German 2012 original game-data profile";
 }
 
 } // namespace sdie

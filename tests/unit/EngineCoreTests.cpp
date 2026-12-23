@@ -34,7 +34,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.5.0", "engine version is 0.5.0");
+    passed &= check(sdie::engineVersion() == "0.5.1", "engine version is 0.5.1");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -129,6 +129,7 @@ int main() {
         {"GameHD2.big", 300}, {"GameHD2.bix", 200},
         {"CharactersHD.big", 300}, {"CharactersHD.bix", 200},
         {"AnimationNIS.big", 300}, {"AnimationNIS.bix", 200},
+        {"PrefabData.big", 100}, {"PrefabData.bix", 200},
         {"data/Audio/SD2/SFX.pck", 800},
         {"data/Audio/SD2/English(US).pck", 700},
         {"data/Movies/intro.bik", 600},
@@ -141,8 +142,56 @@ int main() {
     passed &= check(definitiveSummary.largestFiles.front().relativePath == "Game.big",
                     "largest game data file");
     passed &= check(definitiveSummary.categories[
-                        static_cast<std::size_t>(sdie::GameDataCategory::BigArchive)].fileCount == 10,
+                        static_cast<std::size_t>(sdie::GameDataCategory::BigArchive)].fileCount == 11,
                     "BIG category count");
+
+    // Burhan's target install: German Steam original (2012), not Definitive.
+    // AnimationNIS and optional HD texture archives must not flip detection
+    // to Definitive/mixed, and GameHD2/PrefabData must not be reported missing.
+    const std::vector<sdie::GameDataFile> germanOriginalFiles = {
+        {"HKShip.exe", 100}, {"Game.big", 1000}, {"Game.bix", 200},
+        {"Global.big", 300}, {"Global.bix", 200},
+        {"Characters.big", 400}, {"Characters.bix", 200},
+        {"Animation.big", 300}, {"Animation.bix", 200},
+        {"AnimationNIS.big", 300}, {"AnimationNIS.bix", 200},
+        {"UI.big", 300}, {"UI.bix", 200},
+        {"Vehicles.big", 300}, {"Vehicles.bix", 200},
+        {"SeekFreeBoot.big", 100}, {"SeekFreeBoot.bix", 200},
+        {"GameHD.big", 900}, {"GameHD.bix", 200},
+        {"CharactersHD.big", 300}, {"CharactersHD.bix", 200},
+        {"Data/Audio/HK/SFX.pck", 800},
+        {"Data/Audio/HK/German.pck", 700},
+        {"Data/movies/intro.bik", 600},
+    };
+    const sdie::GameDataSummary germanOriginalSummary =
+        sdie::summarizeGameData(germanOriginalFiles);
+    passed &= check(germanOriginalSummary.edition == sdie::GameEdition::Original2012,
+                    "German original detection despite AnimationNIS/HD archives");
+    passed &= check(germanOriginalSummary.missingCoreFiles.empty(),
+                    "complete German original inventory has no missing core files");
+    passed &= check(std::find(germanOriginalSummary.missingCoreFiles.begin(),
+                              germanOriginalSummary.missingCoreFiles.end(),
+                              "gamehd2.big") == germanOriginalSummary.missingCoreFiles.end(),
+                    "GameHD2 is not missing for original");
+    passed &= check(germanOriginalSummary.germanVersionLikely,
+                    "German language package marker detection");
+    passed &= check(germanOriginalSummary.languagePackages.size() == 1 &&
+                        germanOriginalSummary.languagePackages.front() == "Data/Audio/HK/German.pck",
+                    "German language package inventory");
+
+    std::vector<sdie::GameDataFile> originalWithoutSeekFreeBoot = germanOriginalFiles;
+    originalWithoutSeekFreeBoot.erase(
+        std::remove_if(originalWithoutSeekFreeBoot.begin(), originalWithoutSeekFreeBoot.end(),
+                       [](const sdie::GameDataFile& file) {
+                           return file.relativePath.starts_with("SeekFreeBoot.");
+                       }),
+        originalWithoutSeekFreeBoot.end());
+    const sdie::GameDataSummary seekFreeSummary =
+        sdie::summarizeGameData(originalWithoutSeekFreeBoot);
+    passed &= check(seekFreeSummary.missingCoreFiles.empty(),
+                    "SeekFreeBoot absence is not a hard missing-core claim");
+    passed &= check(!seekFreeSummary.warnings.empty(),
+                    "SeekFreeBoot absence produces heuristic warning");
 
     const sdie::GameDataSummary incompleteSummary = sdie::summarizeGameData({
         {"HKShip.exe", 100}, {"Game.big", 1000},

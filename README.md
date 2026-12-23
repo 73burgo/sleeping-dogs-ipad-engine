@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 4 provides:
+Milestone 4.1 provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -14,6 +14,10 @@ Milestone 4 provides:
   iPadOS document picker, with a persistent security-scoped bookmark
 - Recursive file inventory, edition detection, missing-core-file checks,
   BIG/BIX pairing warnings and conservative BIX header validation
+- A specific profile for Burhan's German Steam original (2012): `HKShip.exe`
+  detection, no Definitive-only `GameHD2` requirement, `AnimationNIS` treated
+  as an original archive, optional HD texture archives, heuristic
+  `SeekFreeBoot` handling and German language-package reporting
 - Read-only BIX directory diagnostics with raw entry words, derived payload
   ranges, duplicate/outside-BIG checks and shareable text/JSON reports
   containing metadata only, never asset contents

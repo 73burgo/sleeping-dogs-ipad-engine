@@ -46,6 +46,10 @@ struct GameDataSummary {
     std::vector<GameDataFile> largestFiles;
     std::vector<std::string> missingCoreFiles;
     std::vector<std::string> warnings;
+    std::vector<std::string> languagePackages;
+    std::vector<std::string> optionalFilesPresent;
+    std::vector<std::string> notes;
+    bool germanVersionLikely = false;
 };
 
 [[nodiscard]] GameDataCategory classifyGameDataPath(std::string_view relativePath);

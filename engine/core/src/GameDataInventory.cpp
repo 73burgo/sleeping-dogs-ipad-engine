@@ -97,6 +97,7 @@ GameDataSummary summarizeGameData(const std::vector<GameDataFile>& files) {
 
     std::set<std::string> names;
     bool hasLanguagePackage = false;
+    bool hasGermanMarker = false;
     for (const GameDataFile& file : files) {
         summary.totalSizeBytes += file.sizeBytes;
         const GameDataCategory category = classifyGameDataPath(file.relativePath);
@@ -108,6 +109,15 @@ GameDataSummary summarizeGameData(const std::vector<GameDataFile>& files) {
         names.insert(name);
         if (extensionLower(file.relativePath) == "pck" && name != "sfx.pck") {
             hasLanguagePackage = true;
+            summary.languagePackages.push_back(file.relativePath);
+        }
+        const std::string lowerPath = lowercased(file.relativePath);
+        if (lowerPath.find("german") != std::string::npos ||
+            lowerPath.find("deutsch") != std::string::npos ||
+            lowerPath.find("de-de") != std::string::npos ||
+            lowerPath.find("_de.") != std::string::npos ||
+            lowerPath.find("/de/") != std::string::npos) {
+            hasGermanMarker = true;
         }
         if (file.sizeBytes == 0 && (category == GameDataCategory::BigArchive ||
                                     category == GameDataCategory::BixIndex ||
@@ -127,8 +137,9 @@ GameDataSummary summarizeGameData(const std::vector<GameDataFile>& files) {
 
     const bool definitiveExecutable = contains(names, "sdhdship.exe");
     const bool originalExecutable = contains(names, "hkship.exe");
-    const bool definitiveMarkers = definitiveExecutable || contains(names, "gamehd2.big") ||
-                                   contains(names, "animationnis.big");
+    // AnimationNIS and the HD texture archives also exist in the 2012
+    // original, so they must not be treated as Definitive Edition markers.
+    const bool definitiveMarkers = definitiveExecutable || contains(names, "gamehd2.big");
     const bool originalMarkers = originalExecutable || contains(names, "seekfreeboot.big");
 
     if (definitiveMarkers && originalMarkers) {
@@ -150,14 +161,11 @@ GameDataSummary summarizeGameData(const std::vector<GameDataFile>& files) {
             summary.missingCoreFiles.push_back(required);
         }
     }
-    if (!hasLanguagePackage) {
-        summary.missingCoreFiles.push_back("language .pck (for example English(US).pck)");
-    }
-
     if (summary.edition == GameEdition::DefinitiveEdition) {
         const std::vector<std::string> definitiveCore = {
             "sdhdship.exe", "gamehd.big", "gamehd.bix", "gamehd2.big", "gamehd2.bix",
             "charactershd.big", "charactershd.bix", "animationnis.big", "animationnis.bix",
+            "prefabdata.big", "prefabdata.bix",
         };
         for (const std::string& required : definitiveCore) {
             if (!contains(names, required)) {
@@ -165,12 +173,60 @@ GameDataSummary summarizeGameData(const std::vector<GameDataFile>& files) {
             }
         }
     } else if (summary.edition == GameEdition::Original2012) {
-        if (!contains(names, "hkship.exe")) {
-            summary.missingCoreFiles.push_back("hkship.exe");
+        const std::vector<std::string> originalCore = {
+            "hkship.exe", "animationnis.big", "animationnis.bix",
+        };
+        for (const std::string& required : originalCore) {
+            if (!contains(names, required)) {
+                summary.missingCoreFiles.push_back(required);
+            }
         }
+        // SeekFreeBoot is publicly listed for the original, but the exact
+        // German Steam manifest filenames still need verification from the
+        // user's diagnostic report, so absence is a warning, not a hard
+        // missing-core claim.
+        if (!contains(names, "seekfreeboot.big") || !contains(names, "seekfreeboot.bix")) {
+            summary.warnings.push_back(
+                "SeekFreeBoot.big/.bix not both found; this original-archive pair is "
+                "heuristic/optional until verified against the German Steam install.");
+        }
+        summary.notes.push_back(
+            "Definitive-only archives such as GameHD2 are not expected for the 2012 original.");
+        summary.notes.push_back(
+            "GameHD/CharactersHD, if present, are treated as optional High Resolution "
+            "Texture Pack archives for the original, not Definitive Edition markers.");
+        summary.notes.push_back(
+            "PrefabData is not required for the 2012 original; its presence is recorded "
+            "as optional/heuristic only.");
     } else if (!definitiveExecutable && !originalExecutable) {
         summary.missingCoreFiles.push_back("sdhdship.exe or hkship.exe");
         summary.warnings.push_back("No known Sleeping Dogs PC executable was found.");
+    }
+
+    if (!hasLanguagePackage) {
+        if (summary.edition == GameEdition::Original2012) {
+            summary.missingCoreFiles.push_back(
+                "language .pck under Data/Audio/HK (exact German package name to verify)");
+        } else if (summary.edition == GameEdition::DefinitiveEdition) {
+            summary.missingCoreFiles.push_back(
+                "language .pck under data/Audio/SD2 (for example English(US).pck)");
+        } else {
+            summary.missingCoreFiles.push_back("language .pck (exact name depends on edition/language)");
+        }
+    }
+    summary.germanVersionLikely =
+        summary.edition == GameEdition::Original2012 && hasGermanMarker;
+    if (summary.germanVersionLikely) {
+        summary.notes.push_back(
+            "German original-version marker found in a file/path name; exact language "
+            "package naming still needs diagnostic-report verification.");
+    }
+    for (const std::string_view optionalName : {
+             "seekfreeboot.big", "seekfreeboot.bix", "gamehd.big", "gamehd.bix",
+             "charactershd.big", "charactershd.bix", "prefabdata.big", "prefabdata.bix"}) {
+        if (contains(names, optionalName)) {
+            summary.optionalFilesPresent.emplace_back(optionalName);
+        }
     }
 
     // Every BIG payload should have a paired BIX index with the same stem.
@@ -193,6 +249,11 @@ GameDataSummary summarizeGameData(const std::vector<GameDataFile>& files) {
     summary.missingCoreFiles.erase(
         std::unique(summary.missingCoreFiles.begin(), summary.missingCoreFiles.end()),
         summary.missingCoreFiles.end());
+    std::sort(summary.languagePackages.begin(), summary.languagePackages.end());
+    std::sort(summary.optionalFilesPresent.begin(), summary.optionalFilesPresent.end());
+    std::sort(summary.notes.begin(), summary.notes.end());
+    summary.notes.erase(std::unique(summary.notes.begin(), summary.notes.end()),
+                        summary.notes.end());
     std::sort(summary.warnings.begin(), summary.warnings.end());
     summary.warnings.erase(std::unique(summary.warnings.begin(), summary.warnings.end()),
                            summary.warnings.end());

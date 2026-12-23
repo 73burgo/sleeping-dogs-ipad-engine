@@ -62,22 +62,76 @@ Sources:
 - https://SteamDB.info/depot/307691/
 - https://www.gogdb.org/manifest/8805e65270bb94e9554d9cbacf2dced7
 
-### Original 2012 PC layout
+### Original 2012 PC layout, including the German Steam version
 
-Public SteamDB metadata for a German original-game depot lists 9 `.big`,
-9 `.bix`, 2 `.pck`, 29 `.bik`, DLLs and configuration/data files. Public file
-listings identify `HKShip.exe` as the original executable and show many of the
-same archive stems as the Definitive Edition, plus `SeekFreeBoot.big`.
+Burhan's target copy is the **German Steam version of the 2012 original**,
+explicitly not the Definitive Edition. The inventory profile was therefore
+adjusted so Definitive-only expectations are not applied to his install.
 
-The original edition is therefore detected from `HKShip.exe` or
-`SeekFreeBoot.big`, while the Definitive Edition is detected from
-`sdhdship.exe`, `GameHD2.big` or `AnimationNIS.big`. These are heuristics, not
-proof of authenticity or completeness.
+Publicly established points:
+
+- SteamDB lists the original game as app `202170` and its Windows launch
+  executable as `HKShip.exe`; the install directory is `SleepingDogs`.
+- SteamDB lists a Windows depot named `SleepingDogsGerman` (depot `202184`).
+  Its displayed 8 November 2012 manifest metadata totals 218 files and
+  5.73 GiB, including 9 `.big`, 9 `.bix`, 2 `.pck`, 29 `.bik`, 6 `.dll`,
+  3 `.exe`, 2 `.bin`, 3 `.dat`, 1 `.vdf` and 154 `.cab` files. The public
+  page used here exposes counts/sizes, not a complete filename table, so
+  exact archive stems are not treated as proven solely from this depot page.
+- SteamDB also lists `SleepingDogsGermanExecutable` and a separate
+  `SleepingDogsHiRes_DE` depot. The HiRes depot metadata contains 2 `.big`
+  and 2 `.bix` files (4.07 GiB), consistent with an optional High Resolution
+  Texture Pack rather than base-game Definitive content. The exact two stems
+  still need confirmation from Burhan's report; `GameHD`/`CharactersHD` are
+  therefore recorded as optional/heuristic for the original.
+- PCGamingWiki states that the German version is a low-violence version,
+  only supports German language support and does not support DLC. It also
+  lists original config/save locations under `data\DisplaySettings.xml`,
+  `data\HK Options` and `Data\HK*Slot*`. DLC absence is therefore not a
+  missing-file error for Burhan's German original.
+- A public original-install file listing names `HKShip.exe` plus root
+  archives including `Animation`, `AnimationNIS`, `Characters`,
+  `CharactersHD`, `Game` and `GameHD`, and audio under
+  `Data/Audio/HK/SFX.pck` plus a language package such as
+  `Data/Audio/HK/English(US).pck`. This proves `AnimationNIS` exists in the
+  original and must not be used as a Definitive Edition marker. It does not
+  prove the exact German language-package filename.
+- `SeekFreeBoot.big` is publicly listed in original-era file listings, and
+  `SeekFreeBoot.bix` appears in an original update file list. Because those
+  listings are weaker than SteamDB metadata and the complete German manifest
+  filenames were not publicly exposed in the sources checked, the app treats
+  the pair as expected/heuristic: absence produces a warning, not a hard
+  missing-core claim.
+- `PrefabData.big/.bix` is publicly listed for the Definitive Edition. No
+  equally reliable source checked here proved it as a required archive in
+  the German 2012 original, so it is not required for Burhan's edition; if
+  present it is recorded as optional/heuristic.
+- `GameHD2.big/.bix` remains a Definitive Edition expectation/marker in this
+  project and must never be reported missing for the 2012 original.
+
+Detection/validation rules now used:
+
+- Original 2012: `HKShip.exe` or `SeekFreeBoot.big`.
+- Definitive Edition: `sdhdship.exe` or `GameHD2.big`.
+- `AnimationNIS`, `GameHD` and `CharactersHD` do not flip an original
+  install to Definitive/mixed.
+- Original core expectation: `HKShip.exe`, `Animation`, `AnimationNIS`,
+  `Characters`, `Game`, `Global`, `UI`, `Vehicles` as BIG/BIX pairs,
+  `SFX.pck`, and one non-SFX language `.pck`. The exact German package name
+  and path still need verification from Burhan's diagnostic report.
+- German-version likelihood is only a heuristic from names/paths containing
+  markers such as `german`, `deutsch`, `de-de`, `_de.` or `/de/`; it is not
+  proof of store, region or authenticity.
 
 Sources:
 
-- https://steamdb.info/depot/202184/manifests/
-- https://learn.microsoft.com/en-us/answers/questions/2709829/hkship-exe-has-stopped-working-with-sleeping-dogs
+- https://steamdb.info/app/202170/config/
+- https://steamdb.info:443/depot/202184/
+- https://Steamdb.info/app/202170/depots/
+- https://steamdb.info/depot/216960/
+- https://www.pcgamingwiki.com/wiki/Sleeping_Dogs
+- https://www.advanceduninstaller.com/SLEEPING-DOGS-9de5804c5e52f0d2e4eb813d00842d95-application.htm
+- https://steamcommunity.com/app/202170/discussions/0/517142892061333536/
 
 ### BIG and BIX
 
@@ -130,7 +184,10 @@ Source:
 Public Wwise format documentation identifies `.pck` packages by the `AKPK`
 signature and little-endian layout. Sleeping Dogs uses two large packages in
 the Definitive Edition depot, publicly listed as `SFX.pck` and a language
-package.
+package under `data/Audio/SD2`. Original-install listings instead place
+`SFX.pck` and the language package under `Data/Audio/HK`; the German
+original depot metadata also lists two `.pck` files, but the exact German
+language filename remains to be verified.
 
 Milestone 3 classifies and inventories `.pck` files but does not parse or
 decode Wwise banks/streams. That requires a separate, carefully licensed
