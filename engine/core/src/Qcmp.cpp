@@ -280,6 +280,7 @@ int sdie_qcmp_decompress(const std::uint8_t* input,
                          std::int64_t* headerCompressedSize,
                          std::int64_t* headerUncompressedSize,
                          int* isBigEndian,
+                         std::size_t* consumedInputBytes,
                          char* errorBuffer,
                          std::size_t errorBufferCapacity) {
     auto writeError = [&](const std::string& message) {
@@ -304,6 +305,9 @@ int sdie_qcmp_decompress(const std::uint8_t* input,
     }
     if (isBigEndian != nullptr) {
         *isBigEndian = result.header.endian == sdie::QcmpEndian::Big ? 1 : 0;
+    }
+    if (consumedInputBytes != nullptr) {
+        *consumedInputBytes = result.consumedCompressedBytes;
     }
     if (!result.success) {
         writeError(result.error);

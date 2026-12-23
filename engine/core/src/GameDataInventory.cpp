@@ -397,13 +397,14 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
         entry.compressedExtra = entry.rawWords[4];
         entry.decompressedLength = entry.rawWords[5];
         if (entry.compressedLengthBytes > 0) {
-            entry.prefixLengthBytes = entry.loadOffset;
-            entry.qcmpOffsetBytes = entry.payloadOffsetBytes + entry.prefixLengthBytes;
+            // Nominal stored region is compressed+extra at the payload
+            // offset. A variable prefix precedes the QCMP magic inside
+            // it; loadOffset is only the logical perm/temp split in the
+            // decompressed buffer and must not be counted as stored
+            // bytes (false outside-BIG warnings / short reads otherwise).
+            entry.prefixLengthBytes = 0;
+            entry.qcmpOffsetBytes = entry.payloadOffsetBytes;
             entry.qcmpLengthBytes = entry.compressedLengthBytes + entry.compressedExtra;
-            // Stored footprint in the BIG is compressed+extra at the payload
-            // offset; loadOffset is the perm/temp split inside the
-            // decompressed buffer, not extra stored bytes. Counting it
-            // here produced false outside-BIG warnings on real archives.
             entry.storedLengthBytes = entry.qcmpLengthBytes;
         } else {
             entry.prefixLengthBytes = 0;
@@ -457,8 +458,26 @@ BigEntryLayout bigEntryLayout(const BixDirectoryEntry& entry) noexcept {
     layout.prefixLengthBytes = entry.prefixLengthBytes;
     layout.qcmpOffsetBytes = entry.qcmpOffsetBytes;
     layout.qcmpLengthBytes = entry.qcmpLengthBytes;
+    layout.qcmpReadLengthBytes = entry.qcmpLengthBytes;
     layout.storedLengthBytes = entry.storedLengthBytes;
     layout.compressed = entry.compressedLengthBytes > 0;
+    return layout;
+}
+
+BigEntryLayout resolveBigEntryLayout(const BixDirectoryEntry& entry,
+                                     std::uint64_t qcmpMagicOffsetInEntry,
+                                     std::uint64_t bigFileSize) noexcept {
+    BigEntryLayout layout = bigEntryLayout(entry);
+    if (!layout.compressed) {
+        return layout;
+    }
+    layout.prefixLengthBytes = qcmpMagicOffsetInEntry;
+    layout.qcmpOffsetBytes = entry.payloadOffsetBytes + qcmpMagicOffsetInEntry;
+    layout.storedLengthBytes = qcmpMagicOffsetInEntry + layout.qcmpLengthBytes;
+    layout.qcmpReadLengthBytes =
+        layout.qcmpOffsetBytes < bigFileSize
+            ? std::min(layout.qcmpLengthBytes, bigFileSize - layout.qcmpOffsetBytes)
+            : 0;
     return layout;
 }
 

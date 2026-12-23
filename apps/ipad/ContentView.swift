@@ -10,13 +10,12 @@ private func sdieEngineVersion() -> UnsafePointer<CChar>
 private func sdieMilestoneName() -> UnsafePointer<CChar>
 
 struct ContentView: View {
-    @StateObject private var performance = PerformanceModel()
     @StateObject private var gameDataImporter = GameDataImportModel()
-    @State private var isGameDataPanelVisible = true
-
-    private var engineName: String {
-        String(cString: sdieEngineName())
-    }
+    @StateObject private var input = PlayableInputModel()
+    @State private var isGameDataPanelVisible = false
+    @State private var joystickOffset = CGSize.zero
+    @State private var lastCameraDrag: CGSize?
+    @State private var lastPinchScale: CGFloat = 1
 
     private var engineVersion: String {
         String(cString: sdieEngineVersion())
@@ -31,54 +30,80 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            MetalTestView(performance: performance)
+        ZStack {
+            PlayableGameView(textures: gameDataImporter.realTextures, input: input)
                 .ignoresSafeArea()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(engineName)
-                    .font(.headline)
-                Text(milestoneName)
-                    .font(.subheadline)
-                Text("Version \(engineVersion) · Build \(buildNumber)")
-                Text("GPU: \(performance.gpuName)")
-                Text(String(format: "FPS: %.1f · Frame: %.2f ms", performance.framesPerSecond, performance.frameTimeMilliseconds))
-                Text(String(format: "CPU: %.2f ms · GPU: %.2f ms", performance.cpuTimeMilliseconds, performance.gpuTimeMilliseconds))
-                Text(String(format: "Drawable: %.0f × %.0f · Scale: %.0f%%", performance.drawableWidth, performance.drawableHeight, performance.renderScale * 100.0))
-                Text("Vertices: \(performance.vertexCount) · Draw calls: \(performance.drawCallCount)")
-                Text("Cells: \(performance.loadedCellCount) · LOD near/mid/far: \(performance.nearCellCount)/\(performance.mediumCellCount)/\(performance.farCellCount)")
-                Text("Target cell: \(performance.targetCell) · Time: \(performance.timeOfDay) · Weather: \(performance.weather)")
-                Text("1 finger: orbit · 2 fingers: move · Pinch: zoom")
-                Text("Double-tap: reset · Triple-tap: weather · Hold: day/night")
-            }
-            .font(.system(.body, design: .monospaced))
-            .foregroundStyle(.white)
-            .padding(16)
-            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
-            .padding(20)
+                .gesture(cameraDragGesture)
+                .gesture(pinchGesture)
 
             VStack {
+                HStack(alignment: .top) {
+                    hud
+                    Spacer()
+                    Button {
+                        isGameDataPanelVisible.toggle()
+                    } label: {
+                        Label("Game Data", systemImage: "folder.badge.plus")
+                            .font(.headline)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                }
+                .padding(16)
                 Spacer()
                 HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let preview = gameDataImporter.realTexture {
-                            RealTexturePreviewView(preview: preview)
-                                .frame(width: 420, height: 300)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                            Text("REAL TEXTURE · \(preview.archivePath) · entry \(preview.entryIndex)")
-                            Text("\(preview.hashHex) · \(preview.width)×\(preview.height) · \(preview.format)")
-                        } else {
-                            Text(gameDataImporter.textureSearchStatus)
-                                .frame(maxWidth: 460, alignment: .leading)
+                    joystick
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 10) {
+                        Text(input.infoText)
+                            .font(.caption)
+                            .multilineTextAlignment(.trailing)
+                            .frame(maxWidth: 360, alignment: .trailing)
+                            .padding(10)
+                            .background(.black.opacity(0.55),
+                                        in: RoundedRectangle(cornerRadius: 12))
+                            .foregroundStyle(.white)
+                        HStack(spacing: 12) {
+                            controlButton("Run", systemImage: "figure.run",
+                                          isActive: input.isRunning) {
+                                input.isRunning.toggle()
+                            }
+                            controlButton("Interact", systemImage: "hand.tap") {
+                                input.interactPressed = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    input.interactPressed = false
+                                }
+                            }
+                            controlButton("Jump", systemImage: "arrow.up.circle.fill") {
+                                input.jumpPressed = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    input.jumpPressed = false
+                                }
+                            }
                         }
                     }
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.white)
-                    .padding(12)
-                    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
-                    Spacer()
                 }
                 .padding(20)
+            }
+
+            if gameDataImporter.isScanning || gameDataImporter.result == nil {
+                VStack(spacing: 10) {
+                    if gameDataImporter.isScanning {
+                        ProgressView()
+                            .controlSize(.large)
+                    }
+                    Text(gameDataImporter.status)
+                        .multilineTextAlignment(.center)
+                    Text(gameDataImporter.textureSearchStatus)
+                        .font(.caption)
+                        .multilineTextAlignment(.center)
+                }
+                .foregroundStyle(.white)
+                .padding(18)
+                .background(.black.opacity(0.65),
+                            in: RoundedRectangle(cornerRadius: 16))
+                .padding(24)
             }
 
             if isGameDataPanelVisible {
@@ -88,29 +113,120 @@ struct ContentView: View {
                         model: gameDataImporter,
                         isVisible: $isGameDataPanelVisible)
                 }
-            } else {
-                HStack {
-                    Spacer()
-                    Button {
-                        isGameDataPanelVisible = true
-                    } label: {
-                        Label("Game Data", systemImage: "folder.badge.plus")
-                            .font(.headline)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(.regularMaterial, in: Capsule())
-                    }
-                    .padding(20)
-                }
             }
         }
-        // No SwiftUI sheet/fileImporter here: GameDataImportModel presents
-        // UIDocumentPickerViewController imperatively from the topmost view
-        // controller, which proved more reliable on Burhan's iPad.
         .task {
             gameDataImporter.startAutomaticallyIfNeeded()
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+    }
+
+    private var hud: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Sleeping Dogs Test Zone")
+                .font(.headline)
+            Text(milestoneName)
+                .font(.caption)
+            Text("Version \(engineVersion) · Build \(buildNumber)")
+            Text(String(format: "FPS %.0f · Scale %.0f%%",
+                        input.framesPerSecond, input.renderScale * 100))
+            Text(String(format: "Position %.1f, %.1f",
+                        input.playerPosition.x, input.playerPosition.z))
+            Text("Real textures: \(gameDataImporter.realTextures.count) · " +
+                 "QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses) · " +
+                 "Model candidates: \(gameDataImporter.extractionStats.modelCandidates)")
+            if let first = gameDataImporter.realTextures.first {
+                Text("First: \(first.archivePath) #\(first.entryIndex) " +
+                     "\(first.width)×\(first.height) \(first.format)")
+                    .lineLimit(1)
+            }
+            Text("Left stick move · drag camera · pinch zoom")
+                .font(.caption2)
+        }
+        .font(.system(.caption, design: .monospaced))
+        .foregroundStyle(.white)
+        .padding(12)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+        .frame(maxWidth: 520, alignment: .leading)
+    }
+
+    private var joystick: some View {
+        ZStack {
+            Circle()
+                .fill(.black.opacity(0.35))
+                .frame(width: 150, height: 150)
+            Circle()
+                .stroke(.white.opacity(0.6), lineWidth: 2)
+                .frame(width: 150, height: 150)
+            Circle()
+                .fill(.white.opacity(0.85))
+                .frame(width: 62, height: 62)
+                .offset(joystickOffset)
+        }
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    let radius: CGFloat = 52
+                    var dx = value.translation.width
+                    var dy = value.translation.height
+                    let length = sqrt(dx * dx + dy * dy)
+                    if length > radius {
+                        dx *= radius / length
+                        dy *= radius / length
+                    }
+                    joystickOffset = CGSize(width: dx, height: dy)
+                    input.joystick = CGVector(
+                        dx: dx / radius, dy: dy / radius)
+                }
+                .onEnded { _ in
+                    joystickOffset = .zero
+                    input.joystick = .zero
+                })
+    }
+
+    private func controlButton(
+        _ title: String, systemImage: String,
+        isActive: Bool = false,
+        action: @escaping () -> Void) -> some View
+    {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.title2)
+                Text(title)
+                    .font(.caption.bold())
+            }
+            .foregroundStyle(.white)
+            .frame(width: 84, height: 72)
+            .background(isActive ? Color.orange.opacity(0.85)
+                                 : Color.black.opacity(0.55),
+                        in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    private var cameraDragGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                if let last = lastCameraDrag {
+                    input.cameraYaw -= Float(value.translation.width - last.width) * 0.008
+                    input.cameraPitch = min(1.2, max(0.08,
+                        input.cameraPitch +
+                        Float(value.translation.height - last.height) * 0.006))
+                }
+                lastCameraDrag = value.translation
+            }
+            .onEnded { _ in lastCameraDrag = nil }
+    }
+
+    private var pinchGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { scale in
+                let delta = scale / max(lastPinchScale, 0.01)
+                input.cameraDistance = min(18, max(4.5,
+                    input.cameraDistance / Float(delta)))
+                lastPinchScale = scale
+            }
+            .onEnded { _ in lastPinchScale = 1 }
     }
 }

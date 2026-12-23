@@ -1,6 +1,6 @@
-# Milestone 6.2: Headerless raw QCMP temp decompression
+# Milestone 6.3: QCMP header after variable entry prefix
 
-Version 0.7.2, build 12.
+Version 0.7.3, build 13.
 
 The picker is no longer the main path. On launch the app automatically
 checks `Documents/SleepingDogs`, then game files directly in `Documents`,
@@ -30,7 +30,7 @@ included in diagnostic reports.
 Acceptance test:
 
 1. Copy `SleepingDogs` into the SD Engine folder in Files.
-2. Install 0.7.2 build 12 with Feather and open the app.
+2. Install 0.7.3 build 13 with Feather and open the app.
 3. Without tapping a picker, the auto-scan should start.
 4. A real texture should appear in the Metal overlay with hash/size/format,
    or a clear no-texture status should be shown.
@@ -90,3 +90,32 @@ Outside-BIG diagnostics now use the stored footprint
 `compressed + extra` at the payload offset. Counting `loadOffset` as
 additional stored bytes produced false warnings (UI 3, AnimationNIS 2,
 SeekFreeBoot 2, others 1); genuine overruns are still reported.
+
+
+## 0.7.3 correction from Burhan's 0.7.2 report
+
+Raw QCMP at `entryOffset + loadOffset` failed on every compressed
+sample. Searching the nominal stored region (`compressed + extra` bytes
+at the entry offset) instead found QCMP magic at variable offsets:
+UI 1504, Animation 2640/608, AnimationNIS 2728/80, Characters 3288/592,
+CharactersHD 2792, SeekFreeBoot 3056, Vehicles 1528/1840. The header at
+the magic declares `compressedSize`/`uncompressedSize` exactly equal to
+the BIX compressed/decompressed sizes; decompression only failed
+because just the remainder of the nominal region after the magic was
+passed in. A SeekFreeBoot entry also short-read when
+`loadOffset + compressed` bytes were requested, proving `loadOffset` is
+not a stored prefix.
+
+Corrected model: the nominal stored region is `compressed + extra`
+bytes at the entry offset and contains a variable perm/chunk prefix
+followed by the QCMP header. The QCMP object needs `compressed + extra`
+bytes starting at the magic (header sizes preferred when sane), so the
+read extends past the nominal region and is bounded by the BIG size;
+entries near EOF report the exact short read. Output may be the total
+decompressed size or the temp size `decompressed - loadOffset`; both
+are accepted and the actual output length is reported. Prefix/chunk
+diagnostics describe the bytes before the magic, and embedded
+DDS/PNG/JPEG signatures are searched in that prefix and in the
+decompressed output. Reports show magic offset, prefix length, header
+sizes, QCMP read length, consumed bytes and mode
+(`header-at-entry+<offset>`).

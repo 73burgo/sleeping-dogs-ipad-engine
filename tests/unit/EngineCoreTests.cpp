@@ -1,3 +1,4 @@
+#include "sdie/ChunkTree.hpp"
 #include "sdie/DdsDecode.hpp"
 #include "sdie/DynamicResolution.hpp"
 #include "sdie/EngineInfo.hpp"
@@ -12,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <iostream>
@@ -82,13 +84,71 @@ std::string asString(const std::vector<std::uint8_t>& bytes) {
     return {bytes.begin(), bytes.end()};
 }
 
+
+// --- Chunk tree fixtures (synthetic; no game data) ---
+void appendLe32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
+    for (int index = 0; index < 4; ++index) {
+        bytes.push_back(static_cast<std::uint8_t>((value >> (index * 8)) & 0xFFU));
+    }
+}
+
+std::vector<std::uint8_t> makeChunkRaw(std::uint32_t typeId, std::uint32_t size1,
+                                       std::uint32_t size2,
+                                       const std::vector<std::uint8_t>& payload,
+                                       std::uint32_t fourthWord = 0) {
+    std::vector<std::uint8_t> chunk;
+    appendLe32(chunk, typeId);
+    appendLe32(chunk, size1);
+    appendLe32(chunk, size2);
+    appendLe32(chunk, fourthWord);
+    chunk.insert(chunk.end(), payload.begin(), payload.end());
+    return chunk;
+}
+
+std::vector<std::uint8_t> makeChunk(std::uint32_t typeId,
+                                    const std::vector<std::uint8_t>& payload,
+                                    std::uint32_t fourthWord = 0) {
+    const auto size = static_cast<std::uint32_t>(payload.size());
+    return makeChunkRaw(typeId, size, size, payload, fourthWord);
+}
+
+std::vector<std::uint8_t> makeVertexPayload(int vertexCount) {
+    std::vector<std::uint8_t> payload;
+    for (int index = 0; index < vertexCount; ++index) {
+        const float coords[3] = {static_cast<float>(index % 7) - 3.0F,
+                                 static_cast<float>(index % 5) * 0.5F,
+                                 static_cast<float>(index) * 0.25F - 2.0F};
+        for (const float coord : coords) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &coord, sizeof(bits));
+            appendLe32(payload, bits);
+        }
+    }
+    return payload;
+}
+
+std::vector<std::uint8_t> makeIndexPayload() {
+    std::vector<std::uint8_t> payload;
+    for (std::uint16_t triangle = 0; triangle < 12; ++triangle) {
+        const std::uint16_t base = static_cast<std::uint16_t>((triangle * 2) % 20);
+        const std::uint16_t indices[3] = {base,
+                                          static_cast<std::uint16_t>(base + 1),
+                                          static_cast<std::uint16_t>(base + 3)};
+        for (const std::uint16_t index : indices) {
+            payload.push_back(static_cast<std::uint8_t>(index & 0xFFU));
+            payload.push_back(static_cast<std::uint8_t>(index >> 8));
+        }
+    }
+    return payload;
+}
+
 } // namespace
 
 int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.7.2", "engine version is 0.7.2");
+    passed &= check(sdie::engineVersion() == "0.8.0", "engine version is 0.8.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -348,15 +408,29 @@ int main() {
                     "BIX compressed size is word 3, not a sum");
     passed &= check(directory.entries[0].compressedExtra == 2U,
                     "BIX compressed extra word preserved");
-    passed &= check(directory.entries[0].prefixLengthBytes == 10 &&
-                        directory.entries[0].qcmpOffsetBytes == 10 &&
+    passed &= check(directory.entries[0].prefixLengthBytes == 0 &&
+                        directory.entries[0].qcmpOffsetBytes == 0 &&
                         directory.entries[0].qcmpLengthBytes == 7 &&
                         directory.entries[0].storedLengthBytes == 7,
-                    "compressed BIG stored footprint is compressed plus extra");
+                    "compressed BIG nominal region is compressed plus extra, "
+                    "loadOffset is not a stored prefix");
     const sdie::BigEntryLayout layout = sdie::bigEntryLayout(directory.entries[0]);
     passed &= check(layout.compressed && layout.prefixOffsetBytes == 0 &&
-                        layout.qcmpOffsetBytes == 10 && layout.storedLengthBytes == 7,
-                    "BIG entry layout helper");
+                        layout.prefixLengthBytes == 0 &&
+                        layout.qcmpOffsetBytes == 0 && layout.storedLengthBytes == 7,
+                    "BIG entry layout helper before magic resolution");
+    const sdie::BigEntryLayout resolved =
+        sdie::resolveBigEntryLayout(directory.entries[0], 3, 1000);
+    passed &= check(resolved.prefixLengthBytes == 3 &&
+                        resolved.qcmpOffsetBytes == 3 &&
+                        resolved.qcmpLengthBytes == 7 &&
+                        resolved.qcmpReadLengthBytes == 7 &&
+                        resolved.storedLengthBytes == 10,
+                    "resolved BIG layout reads compressed plus extra from magic");
+    const sdie::BigEntryLayout clamped =
+        sdie::resolveBigEntryLayout(directory.entries[0], 3, 8);
+    passed &= check(clamped.qcmpReadLengthBytes == 5,
+                    "resolved BIG layout clamps QCMP read to BIG size");
     passed &= check(directory.entries[0].payloadRangeWithinBig, "BIX payload range inside BIG");
     passed &= check(directory.entries[1].payloadOffsetBytes == 100, "BIX offset word multiplied by four");
     passed &= check(directory.entries[1].compressedLengthBytes == 2,
@@ -535,6 +609,62 @@ int main() {
                         "raw QCMP C bridge");
     }
 
+    {
+        // Synthetic BIG entry: variable prefix, then QCMP header/stream.
+        // BIX compressed = QCMP object size, extra = 2 trailing bytes,
+        // loadOffset is only the logical perm/temp split. The nominal
+        // stored region (compressed+extra at the entry offset) contains
+        // the prefix plus only part of the QCMP object; reading
+        // compressed+extra bytes from the magic must succeed.
+        const std::vector<std::uint8_t> prefix = {0x90, 0xA0, 0xBF, 0xCD,
+                                                  0x20, 0x01, 0x00, 0x00};
+        const auto qcmp = makeQcmp({2, 'A', 'B', 'C'}, 3, false);
+        const std::size_t compressed = qcmp.size();
+        const std::size_t extra = 2;
+        std::vector<std::uint8_t> big = prefix;
+        big.insert(big.end(), qcmp.begin(), qcmp.end());
+        big.insert(big.end(), extra, 0xEE);
+        const std::size_t nominalStored = compressed + extra;
+        const std::vector<std::uint8_t> nominalRegion(
+            big.begin(), big.begin() + static_cast<std::ptrdiff_t>(nominalStored));
+        std::size_t magicOffset = nominalRegion.size();
+        for (std::size_t index = 0; index + 4 <= nominalRegion.size(); ++index) {
+            if (sdie::hasQcmpMagic(nominalRegion.data() + index, 4)) {
+                magicOffset = index;
+                break;
+            }
+        }
+        passed &= check(magicOffset == prefix.size(),
+                        "QCMP magic found after variable entry prefix");
+        sdie::BixDirectoryEntry entry;
+        entry.payloadOffsetBytes = 0;
+        entry.loadOffset = 1;
+        entry.compressedLength = static_cast<std::uint32_t>(compressed);
+        entry.compressedLengthBytes = compressed;
+        entry.compressedExtra = static_cast<std::uint32_t>(extra);
+        entry.decompressedLength = 3;
+        entry.qcmpLengthBytes = compressed + extra;
+        entry.storedLengthBytes = nominalStored;
+        const sdie::BigEntryLayout entryLayout =
+            sdie::resolveBigEntryLayout(entry, magicOffset, big.size());
+        passed &= check(entryLayout.prefixLengthBytes == prefix.size() &&
+                            entryLayout.qcmpReadLengthBytes == compressed + extra &&
+                            entryLayout.storedLengthBytes ==
+                                prefix.size() + compressed + extra,
+                        "synthetic prefix plus QCMP entry layout");
+        const sdie::QcmpResult result = sdie::decompressQcmp(
+            big.data() + entryLayout.qcmpOffsetBytes,
+            static_cast<std::size_t>(entryLayout.qcmpReadLengthBytes));
+        passed &= check(result.success && asString(result.data) == "ABC",
+                        "QCMP decompression from magic after prefix");
+        passed &= check(result.header.compressedSize ==
+                                static_cast<std::int64_t>(compressed) &&
+                            result.header.uncompressedSize == 3 &&
+                            result.consumedCompressedBytes == compressed &&
+                            result.trailingCompressedBytes == 0,
+                        "QCMP header sizes and consumed bytes after prefix");
+    }
+
     // --- Resource signature classification ---
     {
         auto classify = [](const std::vector<std::uint8_t>& bytes) {
@@ -708,6 +838,158 @@ int main() {
                         "BC7 passthrough");
         passed &= check(!sdie::decodeDdsTexture(dxt1.data(), 132).success,
                         "truncated DDS rejection");
+    }
+
+
+    // --- Chunk tree parsing and geometry candidates ---
+    {
+        passed &= check(sdie::isKnownChunkTypeId(0x90CE6B7AU) &&
+                            sdie::isKnownChunkTypeId(0xAEDF1081U) &&
+                            !sdie::isKnownChunkTypeId(0x12345678U),
+                        "known chunk type IDs");
+
+        // Parent payload: 8 junk bytes, then a vertex chunk and an index
+        // chunk; plus a second top-level chunk after the parent.
+        std::vector<std::uint8_t> parentPayload(8, 0xAB);
+        const auto vertexChunk = makeChunk(0x1418DD74U, makeVertexPayload(24));
+        const auto indexChunk = makeChunk(0x12345678U, makeIndexPayload());
+        parentPayload.insert(parentPayload.end(), vertexChunk.begin(), vertexChunk.end());
+        parentPayload.insert(parentPayload.end(), indexChunk.begin(), indexChunk.end());
+        std::vector<std::uint8_t> data = makeChunk(0x90CE6B7AU, parentPayload, 7);
+        const auto sibling = makeChunk(0x8ACF9964U, {1, 2, 3, 4});
+        data.insert(data.end(), sibling.begin(), sibling.end());
+
+        const sdie::ChunkTreeResult tree = sdie::parseChunkTree(data.data(), data.size());
+        passed &= check(tree.success, "chunk tree parses nested chunks");
+        passed &= check(tree.topLevelCount == 2 && tree.chunkCount == 4,
+                        "chunk tree counts top-level and nested chunks");
+        passed &= check(tree.maxDepth == 2, "chunk tree max depth");
+        passed &= check(tree.trailingBytes == 0, "chunk tree has no trailing bytes");
+        passed &= check(tree.roots.size() == 2 &&
+                            tree.roots[0].children.size() == 2 &&
+                            tree.roots[0].fourthWord == 7 &&
+                            tree.roots[0].totalSize == tree.roots[0].payloadSize + 16,
+                        "chunk tree structure and header fields");
+        passed &= check(tree.typeFrequencies.size() == 4,
+                        "chunk type frequency statistics");
+        passed &= check(tree.vertexCandidateCount == 1 &&
+                            tree.indexCandidateCount == 1 &&
+                            tree.modelCandidateCount == 1,
+                        "vertex, index and model-container candidates");
+        bool vertexOk = false;
+        bool indexOk = false;
+        for (const auto& candidate : tree.candidates) {
+            passed &= check(candidate.score >= 60 && candidate.score <= 100 &&
+                                !candidate.reason.empty(),
+                            "candidate score and reason present");
+            if (candidate.kind == sdie::GeometryCandidateKind::VertexBuffer) {
+                vertexOk = candidate.stride == 12 && candidate.elementCount == 24 &&
+                           candidate.extentX > 0.0F && candidate.extentZ > 0.0F;
+            }
+            if (candidate.kind == sdie::GeometryCandidateKind::IndexBuffer) {
+                indexOk = candidate.elementCount == 36 && candidate.maxIndex < 36;
+            }
+        }
+        passed &= check(vertexOk, "vertex candidate stride/count/extent");
+        passed &= check(indexOk, "index candidate count/max");
+
+        const std::string summary = sdie::summarizeChunkTree(tree);
+        passed &= check(summary.find('\n') == std::string::npos &&
+                            summary.find("chunks=4") != std::string::npos &&
+                            summary.find("depth=2") != std::string::npos &&
+                            summary.find("0x90CE6B7A:1") != std::string::npos &&
+                            summary.find("candidates=3") != std::string::npos,
+                        "chunk summary is compact and one-line");
+
+        // C bridge with the exact Swift-facing signature.
+        std::array<char, 512> summaryBuffer{};
+        int bridgeChunks = -1;
+        int bridgeDepth = -1;
+        int bridgeCandidates = -1;
+        const int bridgeStatus = sdie_analyze_chunks(
+            data.data(), data.size(), summaryBuffer.data(), summaryBuffer.size(),
+            &bridgeChunks, &bridgeDepth, &bridgeCandidates);
+        passed &= check(bridgeStatus == 1 && bridgeChunks == 4 && bridgeDepth == 2 &&
+                            bridgeCandidates == 3 &&
+                            std::string(summaryBuffer.data()) == summary,
+                        "chunk C bridge counts and summary");
+        std::array<char, 8> tinyBuffer{};
+        passed &= check(sdie_analyze_chunks(data.data(), data.size(), tinyBuffer.data(),
+                                            tinyBuffer.size(), nullptr, nullptr,
+                                            nullptr) == 1 &&
+                            tinyBuffer.back() == '\0',
+                        "chunk C bridge truncates safely and accepts null outs");
+        passed &= check(sdie_analyze_chunks(nullptr, 0, summaryBuffer.data(),
+                                            summaryBuffer.size(), &bridgeChunks,
+                                            &bridgeDepth, &bridgeCandidates) == 0 &&
+                            bridgeChunks == 0 && bridgeDepth == 0 &&
+                            bridgeCandidates == 0,
+                        "chunk C bridge rejects empty input with zero counts");
+
+        // Caps: depth 1 keeps only top-level chunks, chunk cap stops early.
+        sdie::ChunkParseOptions shallow;
+        shallow.maxDepth = 1;
+        const auto shallowTree = sdie::parseChunkTree(data.data(), data.size(), shallow);
+        passed &= check(shallowTree.chunkCount == 2 && shallowTree.maxDepth == 1,
+                        "chunk depth cap");
+        sdie::ChunkParseOptions capped;
+        capped.maxChunks = 2;
+        const auto cappedTree = sdie::parseChunkTree(data.data(), data.size(), capped);
+        passed &= check(cappedTree.chunkCount <= 2 && cappedTree.chunkCapReached,
+                        "chunk count cap");
+    }
+    {
+        // Broken sizes must fail/skip cleanly, never read out of bounds.
+        const auto mismatched = makeChunkRaw(0x90CE6B7AU, 4, 8, {1, 2, 3, 4});
+        passed &= check(!sdie::parseChunkTree(mismatched.data(), mismatched.size()).success,
+                        "chunk size1/size2 mismatch rejection");
+        const auto oversized = makeChunkRaw(0x90CE6B7AU, 100000, 100000, {1, 2, 3, 4});
+        passed &= check(!sdie::parseChunkTree(oversized.data(), oversized.size()).success,
+                        "chunk declared size beyond buffer rejection");
+        const std::vector<std::uint8_t> truncated = {0x7A, 0x6B, 0xCE, 0x90, 4, 0, 0, 0};
+        passed &= check(!sdie::parseChunkTree(truncated.data(), truncated.size()).success,
+                        "truncated chunk header rejection");
+        passed &= check(!sdie::parseChunkTree(nullptr, 0).success,
+                        "null chunk data rejection");
+
+        // Broken nested headers are skipped; the parent still parses.
+        std::vector<std::uint8_t> parentPayload;
+        const auto brokenChild = makeChunkRaw(0x1418DD74U, 9999, 9999, {1, 2, 3, 4});
+        parentPayload.insert(parentPayload.end(), brokenChild.begin(), brokenChild.end());
+        const auto parent = makeChunk(0x90CE6B7AU, parentPayload);
+        const auto parentTree = sdie::parseChunkTree(parent.data(), parent.size());
+        passed &= check(parentTree.success && parentTree.chunkCount == 1,
+                        "broken nested chunk skipped safely");
+
+        // Valid chunk followed by garbage: success with trailing bytes.
+        std::vector<std::uint8_t> withTail = makeChunk(0x5E73CDD7U, {9, 9, 9, 9});
+        withTail.insert(withTail.end(), {0xFF, 0xFF, 0xFF, 0xFF, 1, 2, 3});
+        const auto tailTree = sdie::parseChunkTree(withTail.data(), withTail.size());
+        passed &= check(tailTree.success && tailTree.chunkCount == 1 &&
+                            tailTree.trailingBytes == 7 && !tailTree.warnings.empty(),
+                        "trailing garbage after valid chunk reported");
+
+        // Implausible payloads must not become geometry candidates:
+        // NaN floats are not vertices, huge uint16 values are not indices.
+        std::vector<std::uint8_t> nanPayload;
+        for (int index = 0; index < 36; ++index) {
+            appendLe32(nanPayload, 0x7FC00000U);
+        }
+        const auto nanChunk = makeChunk(0xE7F23AEEU, nanPayload);
+        const auto nanTree = sdie::parseChunkTree(nanChunk.data(), nanChunk.size());
+        passed &= check(nanTree.success && nanTree.vertexCandidateCount == 0,
+                        "NaN payload is not a vertex candidate");
+        std::vector<std::uint8_t> hugeIndexPayload;
+        for (std::uint32_t index = 0; index < 36; ++index) {
+            const auto value = static_cast<std::uint16_t>(60000 - index);
+            hugeIndexPayload.push_back(static_cast<std::uint8_t>(value & 0xFFU));
+            hugeIndexPayload.push_back(static_cast<std::uint8_t>(value >> 8));
+        }
+        const auto hugeIndexChunk = makeChunk(0xCDBFA090U, hugeIndexPayload);
+        const auto hugeIndexTree =
+            sdie::parseChunkTree(hugeIndexChunk.data(), hugeIndexChunk.size());
+        passed &= check(hugeIndexTree.success && hugeIndexTree.indexCandidateCount == 0,
+                        "implausible max index is not an index candidate");
     }
 
     if (!passed) {

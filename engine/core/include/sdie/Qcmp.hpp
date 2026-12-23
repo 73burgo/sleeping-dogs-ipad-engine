@@ -56,9 +56,9 @@ struct QcmpResult {
     std::uint64_t maxOutputBytes = qcmpDefaultMaxOutputBytes);
 
 // Decompresses a headerless QCMP LZ stream. The caller supplies the exact
-// expected output size (for BIG temp data: decompressedLength - loadOffset);
-// the stream must produce precisely that many bytes. Input may contain a
-// few trailing padding bytes, reported via trailingCompressedBytes.
+// expected output size; the stream must produce precisely that many
+// bytes. Input may contain a few trailing padding bytes, reported via
+// trailingCompressedBytes.
 [[nodiscard]] QcmpResult decompressRawQcmp(
     const std::uint8_t* input,
     std::size_t inputSize,
@@ -85,6 +85,7 @@ int sdie_qcmp_decompress(
     std::int64_t* headerCompressedSize,
     std::int64_t* headerUncompressedSize,
     int* isBigEndian,
+    std::size_t* consumedInputBytes,
     char* errorBuffer,
     std::size_t errorBufferCapacity);
 

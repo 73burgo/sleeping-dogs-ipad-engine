@@ -108,15 +108,18 @@ struct BixDirectoryEntry {
     std::uint64_t compressedLengthBytes = 0;
     std::uint32_t compressedExtra = 0;
     std::uint32_t decompressedLength = 0;
-    // Layout hypothesis from Burhan's real diagnostic reports: the stored
-    // footprint of a compressed entry is `compressedLength +
-    // compressedExtra` bytes at the payload offset (counting loadOffset as
-    // stored bytes produced false outside-BIG warnings). `loadOffset` is
-    // the perm/temp split: the temp part decompresses to
-    // `decompressedLength - loadOffset` bytes, and the sampler probes the
-    // headerless QCMP stream at `payloadOffset + loadOffset`.
-    // Uncompressed entries are stored directly with
-    // `decompressedLength` bytes.
+    // Layout verified against Burhan's 0.7.2 report: the nominal stored
+    // region of a compressed entry is `compressedLength +
+    // compressedExtra` bytes at the payload offset. Inside that region a
+    // variable-length perm/chunk prefix precedes the QCMP magic; the
+    // prefix length is therefore unknown until the region is read, so
+    // `prefixLengthBytes` stays 0 here and `qcmpOffsetBytes` initially
+    // points at the entry. `qcmpLengthBytes` is the number of bytes to
+    // read starting at the magic (header compressed size plus extra),
+    // which can extend past the nominal stored region. `loadOffset` is
+    // only the logical perm/temp split inside the decompressed buffer,
+    // never a stored prefix length. Uncompressed entries are stored
+    // directly with `decompressedLength` bytes.
     std::uint64_t prefixLengthBytes = 0;
     std::uint64_t qcmpOffsetBytes = 0;
     std::uint64_t qcmpLengthBytes = 0;
@@ -127,14 +130,31 @@ struct BixDirectoryEntry {
 struct BigEntryLayout {
     std::uint64_t entryOffsetBytes = 0;
     std::uint64_t prefixOffsetBytes = 0;
+    // Bytes before the QCMP magic; only known after resolving the magic
+    // offset, 0 in the unresolved layout.
     std::uint64_t prefixLengthBytes = 0;
     std::uint64_t qcmpOffsetBytes = 0;
+    // Bytes the QCMP object needs starting at the magic
+    // (compressed + extra).
     std::uint64_t qcmpLengthBytes = 0;
+    // Bytes actually readable from the magic, bounded by the BIG size.
+    std::uint64_t qcmpReadLengthBytes = 0;
+    // Nominal stored region (compressed + extra) in the unresolved
+    // layout; prefix + QCMP length once resolved.
     std::uint64_t storedLengthBytes = 0;
     bool compressed = false;
 };
 
 [[nodiscard]] BigEntryLayout bigEntryLayout(const BixDirectoryEntry& entry) noexcept;
+
+// Resolves a compressed entry once the QCMP magic offset inside the
+// nominal stored region is known. The QCMP read length is bounded by
+// `bigFileSize` so a header near the end of the archive yields a short
+// read instead of an out-of-range access.
+[[nodiscard]] BigEntryLayout resolveBigEntryLayout(
+    const BixDirectoryEntry& entry,
+    std::uint64_t qcmpMagicOffsetInEntry,
+    std::uint64_t bigFileSize) noexcept;
 
 struct BixDirectoryInfo {
     bool valid = false;
