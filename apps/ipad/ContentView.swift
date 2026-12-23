@@ -57,6 +57,30 @@ struct ContentView: View {
             .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
             .padding(20)
 
+            VStack {
+                Spacer()
+                HStack(alignment: .bottom) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let preview = gameDataImporter.realTexture {
+                            RealTexturePreviewView(preview: preview)
+                                .frame(width: 420, height: 300)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            Text("REAL TEXTURE · \(preview.archivePath) · entry \(preview.entryIndex)")
+                            Text("\(preview.hashHex) · \(preview.width)×\(preview.height) · \(preview.format)")
+                        } else {
+                            Text(gameDataImporter.textureSearchStatus)
+                                .frame(maxWidth: 460, alignment: .leading)
+                        }
+                    }
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(12)
+                    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
+                    Spacer()
+                }
+                .padding(20)
+            }
+
             if isGameDataPanelVisible {
                 HStack {
                     Spacer()
@@ -84,7 +108,7 @@ struct ContentView: View {
         // UIDocumentPickerViewController imperatively from the topmost view
         // controller, which proved more reliable on Burhan's iPad.
         .task {
-            gameDataImporter.restoreSavedFolderIfNeeded()
+            gameDataImporter.startAutomaticallyIfNeeded()
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)

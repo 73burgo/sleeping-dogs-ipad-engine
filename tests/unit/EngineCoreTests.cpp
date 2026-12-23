@@ -1,3 +1,4 @@
+#include "sdie/DdsDecode.hpp"
 #include "sdie/DynamicResolution.hpp"
 #include "sdie/EngineInfo.hpp"
 #include "sdie/FrameStats.hpp"
@@ -87,7 +88,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.6.0", "engine version is 0.6.0");
+    passed &= check(sdie::engineVersion() == "0.7.0", "engine version is 0.7.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -559,6 +560,78 @@ int main() {
                         "DDS invalid header size rejection");
     }
 
+    {
+        auto makeDds = [](std::uint32_t width, std::uint32_t height,
+                          const char* fourCc, std::size_t payloadSize) {
+            std::vector<std::uint8_t> dds(128 + payloadSize, 0);
+            std::copy_n("DDS ", 4, dds.begin());
+            auto put = [&](std::size_t offset, std::uint32_t value) {
+                for (int i = 0; i < 4; ++i)
+                    dds[offset + static_cast<std::size_t>(i)] =
+                        static_cast<std::uint8_t>(value >> (i * 8));
+            };
+            put(4, 124); put(12, height); put(16, width); put(76, 32);
+            if (fourCc != nullptr) std::copy_n(fourCc, 4, dds.begin() + 84);
+            return dds;
+        };
+        auto put32 = [](std::vector<std::uint8_t>& bytes, std::size_t offset,
+                        std::uint32_t value) {
+            for (int i = 0; i < 4; ++i)
+                bytes[offset + static_cast<std::size_t>(i)] =
+                    static_cast<std::uint8_t>(value >> (i * 8));
+        };
+        // DXT1: red endpoint, all indices 0.
+        auto dxt1 = makeDds(4, 4, "DXT1", 8);
+        dxt1[128] = 0x00; dxt1[129] = 0xF8;
+        auto decoded = sdie::decodeDdsTexture(dxt1.data(), dxt1.size());
+        passed &= check(decoded.success && decoded.texture.rgba.size() == 64 &&
+                            decoded.texture.rgba[0] == 255 &&
+                            decoded.texture.rgba[1] == 0 &&
+                            decoded.texture.rgba[3] == 255,
+                        "DXT1 decode");
+        // DXT3 explicit alpha 0xF, green endpoint.
+        auto dxt3 = makeDds(4, 4, "DXT3", 16);
+        for (int i = 0; i < 8; ++i) dxt3[128 + i] = 0xFF;
+        dxt3[136] = 0xE0; dxt3[137] = 0x07;
+        decoded = sdie::decodeDdsTexture(dxt3.data(), dxt3.size());
+        passed &= check(decoded.success && decoded.texture.rgba[1] == 255 &&
+                            decoded.texture.rgba[3] == 255,
+                        "DXT3 decode");
+        // DXT5 alpha endpoint 255, indices 0, blue endpoint.
+        auto dxt5 = makeDds(4, 4, "DXT5", 16);
+        dxt5[128] = 255; dxt5[136] = 0x1F;
+        decoded = sdie::decodeDdsTexture(dxt5.data(), dxt5.size());
+        passed &= check(decoded.success && decoded.texture.rgba[2] == 255 &&
+                            decoded.texture.rgba[3] == 255,
+                        "DXT5 decode");
+        // Uncompressed BGRA masks.
+        auto bgra = makeDds(2, 1, nullptr, 8);
+        put32(bgra, 20, 8); put32(bgra, 88, 32);
+        put32(bgra, 92, 0x00FF0000); put32(bgra, 96, 0x0000FF00);
+        put32(bgra, 100, 0x000000FF); put32(bgra, 104, 0xFF000000);
+        bgra[128] = 10; bgra[129] = 20; bgra[130] = 30; bgra[131] = 40;
+        decoded = sdie::decodeDdsTexture(bgra.data(), bgra.size());
+        passed &= check(decoded.success && decoded.texture.rgba[0] == 30 &&
+                            decoded.texture.rgba[1] == 20 &&
+                            decoded.texture.rgba[2] == 10 &&
+                            decoded.texture.rgba[3] == 40,
+                        "uncompressed BGRA decode");
+        // BC7 passthrough for native Metal upload.
+        std::vector<std::uint8_t> bc7(148 + 16, 0);
+        std::copy_n("DDS ", 4, bc7.begin());
+        auto putBc7 = [&](std::size_t offset, std::uint32_t value) {
+            put32(bc7, offset, value);
+        };
+        putBc7(4, 124); putBc7(12, 4); putBc7(16, 4); putBc7(76, 32);
+        std::copy_n("DX10", 4, bc7.begin() + 84);
+        putBc7(128, 98);
+        decoded = sdie::decodeDdsTexture(bc7.data(), bc7.size());
+        passed &= check(decoded.success && decoded.texture.isBc7 &&
+                            decoded.texture.bc7Blocks.size() == 16,
+                        "BC7 passthrough");
+        passed &= check(!sdie::decodeDdsTexture(dxt1.data(), 132).success,
+                        "truncated DDS rejection");
+    }
 
     if (!passed) {
         return 1;

@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.6.0";
+    return "0.7.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 5: QCMP decompression and real asset sampling";
+    return "Milestone 6: Auto-scan and first real texture in Metal";
 }
 
 } // namespace sdie

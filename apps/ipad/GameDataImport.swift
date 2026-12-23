@@ -34,6 +34,21 @@ private func sdieClassifyResource(
     _ fourCcBufferCapacity: Int,
     _ dxgiFormat: UnsafeMutablePointer<Int64>?) -> Int32
 
+@_silgen_name("sdie_decode_dds")
+private func sdieDecodeDds(
+    _ data: UnsafePointer<UInt8>?,
+    _ dataSize: Int,
+    _ output: UnsafeMutablePointer<UInt8>?,
+    _ outputCapacity: Int,
+    _ outputSize: UnsafeMutablePointer<Int>?,
+    _ width: UnsafeMutablePointer<UInt32>?,
+    _ height: UnsafeMutablePointer<UInt32>?,
+    _ isBc7: UnsafeMutablePointer<Int32>?,
+    _ formatBuffer: UnsafeMutablePointer<CChar>?,
+    _ formatCapacity: Int,
+    _ errorBuffer: UnsafeMutablePointer<CChar>?,
+    _ errorCapacity: Int) -> Int32
+
 @_silgen_name("sdie_resource_kind_name")
 private func sdieResourceKindName(_ kind: Int32) -> UnsafePointer<CChar>?
 
@@ -117,6 +132,17 @@ struct BixDiagnostic: Sendable, Codable {
     let error: String?
 }
 
+struct RealTexturePreview: Sendable {
+    let archivePath: String
+    let entryIndex: Int
+    let hashHex: String
+    let format: String
+    let width: Int
+    let height: Int
+    let rgbaData: Data?
+    let bc7Data: Data?
+}
+
 struct GameDataHeaderProbe: Identifiable, Sendable, Codable {
     var id: String { relativePath }
     let relativePath: String
@@ -151,11 +177,14 @@ final class GameDataImportModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var result: GameDataScanResult?
     @Published var selectedFolderName: String?
+    @Published var realTexture: RealTexturePreview?
+    @Published var textureSearchStatus = "Searching for a real Sleeping Dogs texture…"
 
     private let bookmarkKey = "sleepingDogsGameDataFolderBookmark"
     private var selectedFolderURL: URL?
     private var selectedSecurityScopedURL: URL?
     private var didRestoreBookmark = false
+    private var didStartAutomatically = false
 
     // UIDocumentPickerViewController keeps its delegate weakly. These strong
     // references are the picker's lifetime guarantee until selection,
@@ -195,6 +224,20 @@ final class GameDataImportModel: ObservableObject {
             case .executableFile:
                 return "HKShip.exe selection cancelled. Try Select HKShip.exe again or use Scan app folder."
             }
+        }
+    }
+
+    func startAutomaticallyIfNeeded() {
+        guard !didStartAutomatically else { return }
+        didStartAutomatically = true
+        status = "Auto-scan: checking Documents/SleepingDogs and Documents…"
+        if scanAppFolder(automatic: true) {
+            return
+        }
+        restoreSavedFolderIfNeeded()
+        if !isScanning && result == nil {
+            status = "No SleepingDogs folder found automatically. Copy SleepingDogs into the SD Engine folder in Files, then reopen the app or tap Scan app folder."
+            textureSearchStatus = "No game data found yet — no real texture loaded."
         }
     }
 
@@ -394,21 +437,22 @@ final class GameDataImportModel: ObservableObject {
     /// Fallback that needs no picker at all: the app's Documents folder is
     /// exposed in the Files app (see Info.plist), so Burhan can copy or move
     /// `SleepingDogs` into the SD Engine folder there and scan it in place.
-    func scanAppFolder() {
+    @discardableResult
+    func scanAppFolder(automatic: Bool = false) -> Bool {
         guard !isImporterPresented, activePickerDelegate == nil else {
             status = "Close the picker before scanning the app folder."
-            return
+            return false
         }
         guard !isScanning else {
             status = "A scan is already running. Please wait for it to finish."
-            return
+            return true
         }
         guard let documentsURL = FileManager.default.urls(
             for: .documentDirectory,
             in: .userDomainMask).first else {
             errorMessage = "The SD Engine documents folder could not be found."
             status = "App folder scan could not start."
-            return
+            return false
         }
 
         errorMessage = nil
@@ -424,7 +468,7 @@ final class GameDataImportModel: ObservableObject {
             selectedFolderName = nestedURL.lastPathComponent
             status = "Found SleepingDogs in the SD Engine app folder. Starting scan…"
             scan(url: nestedURL, saveBookmark: false)
-            return
+            return true
         }
 
         // Also accept the game files copied directly into Documents.
@@ -440,11 +484,15 @@ final class GameDataImportModel: ObservableObject {
             selectedFolderName = documentsURL.lastPathComponent
             status = "Found game files directly in the SD Engine app folder. Starting scan…"
             scan(url: documentsURL, saveBookmark: false)
-            return
+            return true
         }
 
-        errorMessage = "No SleepingDogs folder was found in the SD Engine app folder. In the Files app, copy or move your SleepingDogs folder into the SD Engine folder, then tap Scan app folder again."
-        status = "SleepingDogs was not found in the app folder yet."
+        if !automatic {
+            errorMessage = "No SleepingDogs folder was found in the SD Engine app folder. In the Files app, copy or move your SleepingDogs folder into the SD Engine folder, then tap Scan app folder again."
+        }
+        status = "SleepingDogs was not found in Documents/SleepingDogs or Documents yet."
+        textureSearchStatus = "No game data found yet — no real texture loaded."
+        return false
     }
 
     func rescan() {
@@ -495,7 +543,7 @@ final class GameDataImportModel: ObservableObject {
         guard let result else { return nil }
         var lines: [String] = [
             "Sleeping Dogs game-data diagnostic report",
-            "Generated by SD Engine 0.6.0 (build 9)",
+            "Generated by SD Engine 0.7.0 (build 10)",
             "Contains file names, sizes, BIX metadata and bounded asset-sample metadata (max 16 payload bytes as hex per sample); no asset contents.",
             "",
             "Folder: \(result.folderName)",
@@ -600,8 +648,12 @@ final class GameDataImportModel: ObservableObject {
             }
             isScanning = false
             switch scanOutcome {
-            case .success(let scanResult):
+            case .success(let scanResult, let preview):
                 result = scanResult
+                realTexture = preview
+                textureSearchStatus = preview.map {
+                    "Real texture loaded: \($0.archivePath) entry \($0.entryIndex) · \($0.hashHex) · \($0.width)×\($0.height) · \($0.format)"
+                } ?? "Scan complete, but no decodable DDS/PNG/JPEG texture was found in the bounded search."
                 selectedFolderName = scanResult.folderName
                 status = "Scan complete. Files were read in place; nothing was copied or changed."
                 if shouldSaveBookmark {
@@ -634,7 +686,7 @@ final class GameDataImportModel: ObservableObject {
     }
 
     private enum ScanOutcome: Sendable {
-        case success(GameDataScanResult)
+        case success(GameDataScanResult, RealTexturePreview?)
         case failure(String)
     }
 
@@ -817,7 +869,7 @@ final class GameDataImportModel: ObservableObject {
             }
         }
 
-        let probes = headerProbes(rootURL: rootURL, files: sortedFiles)
+        let probeResult = headerProbes(rootURL: rootURL, files: sortedFiles)
         return .success(GameDataScanResult(
             folderName: rootURL.lastPathComponent,
             edition: edition,
@@ -831,9 +883,9 @@ final class GameDataImportModel: ObservableObject {
             optionalFilesPresent: optionalFilesPresent,
             notes: Array(Set(notes)).sorted(),
             germanVersionLikely: germanVersionLikely,
-            headerProbes: probes,
+            headerProbes: probeResult.probes,
             files: sortedFiles,
-            truncatedFileList: totalFiles > storedFileLimit))
+            truncatedFileList: totalFiles > storedFileLimit), probeResult.preview)
     }
 
     nonisolated private static func categoryName(for relativePath: String) -> String {
@@ -851,7 +903,7 @@ final class GameDataImportModel: ObservableObject {
 
     nonisolated private static func headerProbes(
         rootURL: URL,
-        files: [GameDataFileItem]) -> [GameDataHeaderProbe]
+        files: [GameDataFileItem]) -> (probes: [GameDataHeaderProbe], preview: RealTexturePreview?)
     {
         var bigByStem: [String: GameDataFileItem] = [:]
         for file in files where file.category == "BIG archives" {
@@ -876,52 +928,60 @@ final class GameDataImportModel: ObservableObject {
                 : $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
         }.prefix(32)
 
-        return archiveFiles.map { file in
+        var probes: [GameDataHeaderProbe] = []
+        var preview: RealTexturePreview?
+        for file in archiveFiles {
             let url = rootURL.appendingPathComponent(file.relativePath)
             do {
                 let handle = try FileHandle(forReadingFrom: url)
                 defer { try? handle.close() }
-
                 if file.category == "BIX indexes" {
                     let name = (file.relativePath as NSString).lastPathComponent.lowercased()
                     let pairedBig = bigByStem[String(name.dropLast(4))]
-                    return try parseBix(
+                    let parsed = try parseBix(
                         rootURL: rootURL,
                         file: file,
                         pairedBig: pairedBig,
-                        handle: handle)
+                        handle: handle,
+                        searchForTexture: preview == nil)
+                    probes.append(parsed.probe)
+                    if preview == nil { preview = parsed.preview }
+                } else {
+                    let sample = try handle.read(upToCount: 16) ?? Data()
+                    let hex = sample.map { String(format: "%02X", $0) }.joined(separator: " ")
+                    probes.append(GameDataHeaderProbe(
+                        relativePath: file.relativePath,
+                        detail: "BIG payload; first bytes: \(hex.isEmpty ? "none" : hex). Directory is in the paired BIX.",
+                        isValid: nil,
+                        bix: nil))
                 }
-
-                let sample = try handle.read(upToCount: 16) ?? Data()
-                let hex = sample.map { String(format: "%02X", $0) }.joined(separator: " ")
-                return GameDataHeaderProbe(
-                    relativePath: file.relativePath,
-                    detail: "BIG payload; first bytes: \(hex.isEmpty ? "none" : hex). Directory is in the paired BIX.",
-                    isValid: nil,
-                    bix: nil)
             } catch {
-                return GameDataHeaderProbe(
+                probes.append(GameDataHeaderProbe(
                     relativePath: file.relativePath,
                     detail: "Archive metadata could not be read: \(error.localizedDescription)",
                     isValid: false,
-                    bix: nil)
+                    bix: nil))
             }
         }
+        return (probes, preview)
     }
 
     nonisolated private static func parseBix(
         rootURL: URL,
         file: GameDataFileItem,
         pairedBig: GameDataFileItem?,
-        handle: FileHandle) throws -> GameDataHeaderProbe
+        handle: FileHandle,
+        searchForTexture: Bool) throws -> (probe: GameDataHeaderProbe, preview: RealTexturePreview?)
     {
         let header = try handle.read(upToCount: 144) ?? Data()
-        func failure(_ message: String, diagnostic: BixDiagnostic? = nil) -> GameDataHeaderProbe {
-            GameDataHeaderProbe(
+        func failure(_ message: String, diagnostic: BixDiagnostic? = nil)
+            -> (probe: GameDataHeaderProbe, preview: RealTexturePreview?)
+        {
+            (GameDataHeaderProbe(
                 relativePath: file.relativePath,
                 detail: message,
                 isValid: false,
-                bix: diagnostic)
+                bix: diagnostic), nil)
         }
 
         guard header.count >= 144 else {
@@ -1045,11 +1105,13 @@ final class GameDataImportModel: ObservableObject {
             // Gibbed BigFileSize layout: word 2 = loadOffset,
             // word 3 = compressedSize, word 4 = compressedExtra.
             let compressedLengthBytes = UInt64(rawWords[3])
+            let storedLengthBytes = compressedLengthBytes > 0
+                ? compressedLengthBytes : UInt64(rawWords[5])
             let withinBig: Bool?
             if let pairedBig {
                 let bigSize = UInt64(max(pairedBig.sizeBytes, 0))
                 let isWithin = payloadOffsetBytes <= bigSize &&
-                    compressedLengthBytes <= bigSize - payloadOffsetBytes
+                    storedLengthBytes <= bigSize - payloadOffsetBytes
                 withinBig = isWithin
                 if !isWithin {
                     entriesOutsideBig += 1
@@ -1091,11 +1153,13 @@ final class GameDataImportModel: ObservableObject {
             warnings.append("Duplicate BIX hash values were found.")
         }
 
-        let assetSamples = sampleAssets(
+        let sampled = sampleAssets(
             rootURL: rootURL,
             bixFile: file,
             pairedBig: pairedBig,
-            candidates: sampleCandidates)
+            candidates: sampleCandidates,
+            searchForTexture: searchForTexture)
+        let assetSamples = sampled.samples
         let recognizedSamples = assetSamples.filter {
             $0.decompressionSucceeded && $0.recognizedType != "Unknown"
         }.count
@@ -1108,35 +1172,39 @@ final class GameDataImportModel: ObservableObject {
             zeroDecompressed: zeroDecompressed,
             assetSamples: assetSamples,
             warnings: warnings)
-        return GameDataHeaderProbe(
+        return (GameDataHeaderProbe(
             relativePath: file.relativePath,
             detail: "Valid BIX directory · \(entryCount) declared · \(parsedEntryCount) parsed" +
                 (archiveName.isEmpty ? "" : " · archive name: \(archiveName)") +
-                " · \(assetSamples.count) asset samples, \(recognizedSamples) recognized",
+                " · \(assetSamples.count) asset samples, \(recognizedSamples) recognized" +
+                (sampled.preview.map { " · real texture found: \($0.hashHex) \($0.width)×\($0.height) \($0.format)" } ?? ""),
             isValid: true,
-            bix: resultDiagnostic)
+            bix: resultDiagnostic), sampled.preview)
     }
 
-    /// Reads a bounded selection of real entries from the paired BIG,
-    /// decompresses QCMP payloads through the C++ core and classifies the
-    /// result by signature. Hard caps keep the scan cheap and safe:
-    /// at most 8 samples for UI / 4 elsewhere, each at most 1 MiB
-    /// compressed and 4 MiB decompressed, at most 4 MiB read per archive.
-    /// Only metadata and 16 payload bytes (hex) leave this function.
+    /// Reads diagnostic samples and, until one is found, searches a bounded
+    /// set of real entries for a decodable texture. UI is searched first by
+    /// the caller. Search caps: 128 attempts / 64 MiB stored data for UI,
+    /// 32 attempts / 16 MiB elsewhere; each entry at most 4 MiB stored and
+    /// 16 MiB decompressed. Only the chosen texture is retained.
     nonisolated private static func sampleAssets(
         rootURL: URL,
         bixFile: GameDataFileItem,
         pairedBig: GameDataFileItem?,
-        candidates: [BixEntryDiagnostic]) -> [AssetSampleDiagnostic]
+        candidates: [BixEntryDiagnostic],
+        searchForTexture: Bool)
+        -> (samples: [AssetSampleDiagnostic], preview: RealTexturePreview?)
     {
         let archiveName = (bixFile.relativePath as NSString)
             .lastPathComponent.lowercased()
         let isUiArchive = archiveName == "ui.bix"
         let maxSamples = isUiArchive ? 8 : 4
-        let maxCompressedBytes: UInt64 = 1_048_576
-        let maxDecompressedBytes: UInt32 = 4_194_304
-        let maxTotalReadBytes: UInt64 = 4_194_304
 
+        func storedLength(_ entry: BixEntryDiagnostic) -> UInt64 {
+            entry.compressedLengthBytes > 0
+                ? entry.compressedLengthBytes
+                : UInt64(entry.decompressedLength)
+        }
         func makeSample(
             entry: BixEntryDiagnostic,
             isQcmp: Bool = false,
@@ -1168,40 +1236,64 @@ final class GameDataImportModel: ObservableObject {
         }
 
         guard let pairedBig else {
-            return candidates.first.map {
+            return (candidates.first.map {
                 [makeSample(entry: $0, error: "No paired BIG file; payload cannot be sampled.")]
-            } ?? []
+            } ?? [], nil)
         }
 
-        let eligible = candidates.filter { entry in
+        let diagnosticEligible = candidates.filter { entry in
             entry.payloadRangeWithinBig == true &&
-                entry.compressedLengthBytes >= 16 &&
-                entry.compressedLengthBytes <= maxCompressedBytes &&
+                storedLength(entry) >= 16 &&
+                storedLength(entry) <= 1_048_576 &&
                 entry.decompressedLength >= 16 &&
-                entry.decompressedLength <= maxDecompressedBytes
+                entry.decompressedLength <= 4_194_304
         }
-        // First entries plus the smallest meaningful ones, deduplicated.
-        var selected: [BixEntryDiagnostic] = []
-        var selectedIndexes = Set<Int>()
-        func add(_ entry: BixEntryDiagnostic) {
-            if selected.count < maxSamples && selectedIndexes.insert(entry.index).inserted {
-                selected.append(entry)
+        var diagnosticSelected: [BixEntryDiagnostic] = []
+        var diagnosticIndexes = Set<Int>()
+        func addDiagnostic(_ entry: BixEntryDiagnostic) {
+            if diagnosticSelected.count < maxSamples &&
+                diagnosticIndexes.insert(entry.index).inserted {
+                diagnosticSelected.append(entry)
             }
         }
-        for entry in eligible.prefix(2) { add(entry) }
-        for entry in eligible.sorted(by: {
+        for entry in diagnosticEligible.prefix(2) { addDiagnostic(entry) }
+        for entry in diagnosticEligible.sorted(by: {
             $0.decompressedLength != $1.decompressedLength
                 ? $0.decompressedLength < $1.decompressedLength
                 : $0.index < $1.index
-        }) { add(entry) }
-        for entry in eligible { add(entry) }
+        }) { addDiagnostic(entry) }
+        for entry in diagnosticEligible { addDiagnostic(entry) }
 
-        if selected.isEmpty {
-            return candidates.first.map {
+        // Texture candidates: meaningful payloads first. Larger resources are
+        // more likely to be textures than tiny metadata records.
+        let textureCandidates: [BixEntryDiagnostic] = searchForTexture
+            ? candidates.filter { entry in
+                entry.payloadRangeWithinBig == true &&
+                    storedLength(entry) >= 1_024 &&
+                    storedLength(entry) <= 4_194_304 &&
+                    entry.decompressedLength >= 4_096 &&
+                    entry.decompressedLength <= 16_777_216
+              }.sorted {
+                $0.decompressedLength != $1.decompressedLength
+                    ? $0.decompressedLength > $1.decompressedLength
+                    : $0.index < $1.index
+              }
+            : []
+
+        var work: [BixEntryDiagnostic] = []
+        var workIndexes = Set<Int>()
+        for entry in diagnosticSelected where workIndexes.insert(entry.index).inserted {
+            work.append(entry)
+        }
+        for entry in textureCandidates where workIndexes.insert(entry.index).inserted {
+            work.append(entry)
+        }
+        if work.isEmpty {
+            return (candidates.first.map {
                 [makeSample(
                     entry: $0,
-                    error: "No entry within the sample caps (compressed ≤ 1 MiB, decompressed 16 B–4 MiB, range inside BIG).")]
-            } ?? []
+                    error: "No entry within the sample/search caps was found.")]
+            } ?? [], nil)
         }
 
         let bigURL = rootURL.appendingPathComponent(pairedBig.relativePath)
@@ -1209,39 +1301,56 @@ final class GameDataImportModel: ObservableObject {
         do {
             handle = try FileHandle(forReadingFrom: bigURL)
         } catch {
-            return selected.map {
+            return (diagnosticSelected.map {
                 makeSample(entry: $0,
                            error: "Paired BIG could not be opened: \(error.localizedDescription)")
-            }
+            }, nil)
         }
         defer { try? handle.close() }
 
         var samples: [AssetSampleDiagnostic] = []
-        var totalReadBytes: UInt64 = 0
-        for entry in selected {
-            if totalReadBytes + entry.compressedLengthBytes > maxTotalReadBytes {
-                samples.append(makeSample(
-                    entry: entry,
-                    error: "Skipped: per-archive sample read cap (4 MiB) reached."))
+        var preview: RealTexturePreview?
+        var textureAttempts = 0
+        var textureReadBytes: UInt64 = 0
+        let maxTextureAttempts = isUiArchive ? 128 : 32
+        let maxTextureReadBytes: UInt64 = isUiArchive ? 67_108_864 : 16_777_216
+
+        for entry in work {
+            let isDiagnostic = diagnosticIndexes.contains(entry.index)
+            let wantsTexture = searchForTexture && preview == nil &&
+                textureCandidates.contains(where: { $0.index == entry.index })
+            if wantsTexture {
+                if textureAttempts >= maxTextureAttempts ||
+                    textureReadBytes + storedLength(entry) > maxTextureReadBytes {
+                    if !isDiagnostic { continue }
+                } else {
+                    textureAttempts += 1
+                    textureReadBytes += storedLength(entry)
+                }
+            } else if !isDiagnostic {
                 continue
             }
-            totalReadBytes += entry.compressedLengthBytes
 
+            let length = storedLength(entry)
             let rawData: Data
             do {
                 try handle.seek(toOffset: entry.payloadOffsetBytes)
-                rawData = try handle.read(upToCount: Int(entry.compressedLengthBytes)) ?? Data()
+                rawData = try handle.read(upToCount: Int(length)) ?? Data()
             } catch {
-                samples.append(makeSample(
-                    entry: entry,
-                    error: "BIG entry could not be read: \(error.localizedDescription)"))
+                if isDiagnostic {
+                    samples.append(makeSample(
+                        entry: entry,
+                        error: "BIG entry could not be read: \(error.localizedDescription)"))
+                }
                 continue
             }
-            guard UInt64(rawData.count) == entry.compressedLengthBytes else {
-                samples.append(makeSample(
-                    entry: entry,
-                    firstBytesHex: hexPrefix(rawData),
-                    error: "Short read from BIG: got \(rawData.count) of \(entry.compressedLengthBytes) bytes."))
+            guard UInt64(rawData.count) == length else {
+                if isDiagnostic {
+                    samples.append(makeSample(
+                        entry: entry,
+                        firstBytesHex: hexPrefix(rawData),
+                        error: "Short read from BIG: got \(rawData.count) of \(length) bytes."))
+                }
                 continue
             }
 
@@ -1249,78 +1358,172 @@ final class GameDataImportModel: ObservableObject {
                 sdieQcmpHasMagic(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
                                  buffer.count) != 0
             }
-            if !isQcmp {
-                // Raw (uncompressed) payload: classify as stored.
-                let classification = classifyPayload(rawData)
+            var payload = rawData
+            var endianName: String?
+            var headerCompressed: Int64?
+            var headerUncompressed: Int64?
+            if isQcmp {
+                var output = Data(count: Int(entry.decompressedLength))
+                var outputSize = 0
+                var uncompressedHash: UInt64 = 0
+                var compressed: Int64 = 0
+                var uncompressed: Int64 = 0
+                var isBigEndian: Int32 = 0
+                var errorBuffer = [CChar](repeating: 0, count: 256)
+                let status = rawData.withUnsafeBytes { inputBuffer in
+                    output.withUnsafeMutableBytes { outputBuffer in
+                        sdieQcmpDecompress(
+                            inputBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                            inputBuffer.count,
+                            outputBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                            outputBuffer.count,
+                            &outputSize,
+                            &uncompressedHash,
+                            &compressed,
+                            &uncompressed,
+                            &isBigEndian,
+                            &errorBuffer,
+                            errorBuffer.count)
+                    }
+                }
+                endianName = isBigEndian != 0 ? "big" : "little"
+                headerCompressed = compressed
+                headerUncompressed = uncompressed
+                if status == 0 || outputSize != Int(entry.decompressedLength) {
+                    if isDiagnostic {
+                        let message = String(cString: errorBuffer)
+                        samples.append(makeSample(
+                            entry: entry,
+                            isQcmp: true,
+                            qcmpEndian: endianName,
+                            headerCompressed: headerCompressed,
+                            headerUncompressed: headerUncompressed,
+                            firstBytesHex: hexPrefix(rawData),
+                            error: message.isEmpty
+                                ? "QCMP decompression failed or size mismatched."
+                                : message))
+                    }
+                    continue
+                }
+                payload = output
+            }
+
+            let classification = classifyPayload(payload)
+            if isDiagnostic {
                 samples.append(makeSample(
                     entry: entry,
+                    isQcmp: isQcmp,
+                    qcmpEndian: endianName,
+                    headerCompressed: headerCompressed,
+                    headerUncompressed: headerUncompressed,
                     succeeded: true,
                     recognizedType: classification.type,
                     dds: classification.dds,
-                    firstBytesHex: hexPrefix(rawData)))
-                continue
+                    firstBytesHex: hexPrefix(payload)))
             }
-
-            var output = Data(count: Int(entry.decompressedLength))
-            var outputSize = 0
-            var uncompressedHash: UInt64 = 0
-            var headerCompressed: Int64 = 0
-            var headerUncompressed: Int64 = 0
-            var isBigEndian: Int32 = 0
-            var errorBuffer = [CChar](repeating: 0, count: 256)
-            let status = rawData.withUnsafeBytes { inputBuffer in
-                output.withUnsafeMutableBytes { outputBuffer in
-                    sdieQcmpDecompress(
-                        inputBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        inputBuffer.count,
-                        outputBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        outputBuffer.count,
-                        &outputSize,
-                        &uncompressedHash,
-                        &headerCompressed,
-                        &headerUncompressed,
-                        &isBigEndian,
-                        &errorBuffer,
-                        errorBuffer.count)
+            if wantsTexture && preview == nil {
+                preview = makeTexturePreview(
+                    payload: payload,
+                    type: classification.type,
+                    archivePath: pairedBig.relativePath,
+                    entry: entry)
+                if preview != nil && samples.count >= diagnosticSelected.count {
+                    break
                 }
             }
-            let endianName = isBigEndian != 0 ? "big" : "little"
-            if status == 0 {
-                let message = String(cString: errorBuffer)
-                samples.append(makeSample(
-                    entry: entry,
-                    isQcmp: true,
-                    qcmpEndian: endianName,
-                    headerCompressed: headerCompressed,
-                    headerUncompressed: headerUncompressed,
-                    firstBytesHex: hexPrefix(rawData),
-                    error: message.isEmpty ? "QCMP decompression failed." : message))
-                continue
-            }
-            if outputSize != Int(entry.decompressedLength) {
-                samples.append(makeSample(
-                    entry: entry,
-                    isQcmp: true,
-                    qcmpEndian: endianName,
-                    headerCompressed: headerCompressed,
-                    headerUncompressed: headerUncompressed,
-                    firstBytesHex: hexPrefix(output),
-                    error: "QCMP output size \(outputSize) differs from BIX decompressed length \(entry.decompressedLength)."))
-                continue
-            }
-            let classification = classifyPayload(output)
-            samples.append(makeSample(
-                entry: entry,
-                isQcmp: true,
-                qcmpEndian: endianName,
-                headerCompressed: headerCompressed,
-                headerUncompressed: headerUncompressed,
-                succeeded: true,
-                recognizedType: classification.type,
-                dds: classification.dds,
-                firstBytesHex: hexPrefix(output)))
         }
-        return samples
+        return (samples, preview)
+    }
+
+    nonisolated private static func makeTexturePreview(
+        payload: Data,
+        type: String,
+        archivePath: String,
+        entry: BixEntryDiagnostic) -> RealTexturePreview?
+    {
+        if type == "DDS texture" {
+            var outputSize = 0
+            var width: UInt32 = 0
+            var height: UInt32 = 0
+            var isBc7: Int32 = 0
+            var formatBuffer = [CChar](repeating: 0, count: 64)
+            var errorBuffer = [CChar](repeating: 0, count: 256)
+            let queryStatus = payload.withUnsafeBytes { buffer in
+                sdieDecodeDds(
+                    buffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                    buffer.count, nil, 0, &outputSize, &width, &height,
+                    &isBc7, &formatBuffer, formatBuffer.count,
+                    &errorBuffer, errorBuffer.count)
+            }
+            guard queryStatus != 0, width >= 64, height >= 64,
+                  outputSize > 0, outputSize <= 268_435_456 else {
+                return nil
+            }
+            var output = Data(count: outputSize)
+            var actualSize = 0
+            let status = payload.withUnsafeBytes { input in
+                output.withUnsafeMutableBytes { destination in
+                    sdieDecodeDds(
+                        input.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        input.count,
+                        destination.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        destination.count, &actualSize, &width, &height,
+                        &isBc7, &formatBuffer, formatBuffer.count,
+                        &errorBuffer, errorBuffer.count)
+                }
+            }
+            guard status != 0, actualSize == outputSize else { return nil }
+            return RealTexturePreview(
+                archivePath: archivePath,
+                entryIndex: entry.index,
+                hashHex: entry.hashHex,
+                format: "DDS " + String(cString: formatBuffer),
+                width: Int(width),
+                height: Int(height),
+                rgbaData: isBc7 == 0 ? output : nil,
+                bc7Data: isBc7 != 0 ? output : nil)
+        }
+        if type == "PNG image" || type == "JPEG image" {
+            guard let image = UIImage(data: payload),
+                  let cgImage = image.cgImage,
+                  cgImage.width >= 64, cgImage.height >= 64,
+                  let rgba = rgbaData(from: cgImage) else {
+                return nil
+            }
+            return RealTexturePreview(
+                archivePath: archivePath,
+                entryIndex: entry.index,
+                hashHex: entry.hashHex,
+                format: type,
+                width: cgImage.width,
+                height: cgImage.height,
+                rgbaData: rgba,
+                bc7Data: nil)
+        }
+        return nil
+    }
+
+    nonisolated private static func rgbaData(from image: CGImage) -> Data? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0, width <= 8192, height <= 8192 else {
+            return nil
+        }
+        var data = Data(count: width * height * 4)
+        let success = data.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return success ? data : nil
     }
 
     nonisolated private static func hexPrefix(_ data: Data) -> String {
@@ -1549,7 +1752,7 @@ struct GameDataImportPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                Text("Three ways to import:\n1. Select PC folder: choose the SleepingDogs folder itself, then tap Open.\n2. Select HKShip.exe: choose HKShip.exe inside SleepingDogs; its folder is scanned.\n3. Scan app folder: in the Files app, copy or move SleepingDogs into the SD Engine folder, then tap Scan app folder.\nThe scan is read-only and does not modify the game files.")
+                Text("Main path: copy SleepingDogs into the SD Engine folder in Files. The app auto-scans Documents/SleepingDogs and Documents on launch and searches for a real texture. Picker routes remain as fallbacks. The scan is read-only.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)

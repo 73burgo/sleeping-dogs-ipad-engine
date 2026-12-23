@@ -1,0 +1,33 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+namespace sdie {
+struct DecodedDdsTexture {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::string format;
+    std::vector<std::uint8_t> rgba; // tightly packed RGBA8, top row first
+    // For BC7 the compressed base mip is passed through for native Metal
+    // upload instead of CPU decoding. rgba is empty in that case.
+    bool isBc7 = false;
+    std::vector<std::uint8_t> bc7Blocks;
+};
+struct DdsDecodeResult {
+    bool success = false;
+    DecodedDdsTexture texture;
+    std::string error;
+};
+[[nodiscard]] DdsDecodeResult decodeDdsTexture(const std::uint8_t* data, std::size_t dataSize,
+                                               std::uint32_t maxDimension = 8192);
+} // namespace sdie
+extern "C" {
+// Returns 1 on success. output must hold width*height*4 bytes for CPU formats,
+// or the BC7 block bytes when *isBc7 is set. Call with output=nullptr to query sizes.
+int sdie_decode_dds(const std::uint8_t* data, std::size_t dataSize,
+                    std::uint8_t* output, std::size_t outputCapacity,
+                    std::size_t* outputSize, std::uint32_t* width, std::uint32_t* height,
+                    std::int32_t* isBc7, char* formatBuffer, std::size_t formatCapacity,
+                    char* errorBuffer, std::size_t errorCapacity);
+}

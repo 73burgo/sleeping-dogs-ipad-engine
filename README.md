@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 5 (version 0.6.0, build 9) provides:
+Milestone 6 (version 0.7.0, build 10) provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -43,9 +43,13 @@ Milestone 5 (version 0.6.0, build 9) provides:
   result by signature (DDS/PNG/JPEG/XML/JSON/text/Bink/RIFF-WAVE/Wwise).
   Recognized DDS payloads report header metadata (dimensions, mipmaps,
   FourCC, DXGI format). Reports contain sample metadata and at most
-  16 payload bytes as hex per sample, never asset contents. No texture or
-  model is rendered yet, and no real asset has been verified until
-  Burhan's diagnostic report from his iPad arrives
+  16 payload bytes as hex per sample, never asset contents
+- Auto-scan on launch of `Documents/SleepingDogs` and `Documents`, with a
+  bounded UI-first search through real BIG entries for the first decodable
+  DDS/PNG/JPEG texture. DDS BC1/BC2/BC3 and uncompressed formats are
+  CPU-decoded in C++; BC7 is uploaded natively to Metal. The texture is
+  shown in a Metal overlay with archive, entry, hash, size and format.
+  See `docs/MILESTONE-6.md`
 - Touch-first input direction for the eventual game; Bluetooth controller
   support is optional
 - CMake/Xcode project generation
