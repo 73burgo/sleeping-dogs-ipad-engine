@@ -1,0 +1,105 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(SleepingDogsIPadEngine
+    VERSION 0.1.0
+    DESCRIPTION "Native iPadOS C++ and Metal engine research project"
+    LANGUAGES C CXX
+)
+
+option(SDIE_BUILD_TESTS "Build platform-independent unit tests" ON)
+option(SDIE_BUILD_IPAD_APP "Build the native iPadOS app" OFF)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+include(cmake/compiler-warnings.cmake)
+
+add_library(sdie_core STATIC
+    engine/core/src/EngineInfo.cpp
+    engine/core/src/FrameStats.cpp
+)
+
+target_include_directories(sdie_core
+    PUBLIC
+        engine/core/include
+)
+
+target_compile_features(sdie_core PUBLIC cxx_std_20)
+sdie_enable_warnings(sdie_core)
+
+if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    enable_testing()
+
+    add_executable(sdie_core_tests
+        tests/unit/EngineCoreTests.cpp
+    )
+
+    target_link_libraries(sdie_core_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_core_tests)
+
+    add_test(NAME sdie_core_tests COMMAND sdie_core_tests)
+endif()
+
+if(SDIE_BUILD_IPAD_APP)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        message(FATAL_ERROR "SDIE_BUILD_IPAD_APP requires CMAKE_SYSTEM_NAME=iOS")
+    endif()
+
+    enable_language(Swift)
+    enable_language(OBJCXX)
+
+    set(SDIE_BUNDLE_IDENTIFIER "com.burhan.sleepingdogsengine" CACHE STRING "iPad app bundle identifier")
+    set(SDIE_DEVELOPMENT_TEAM "" CACHE STRING "Apple Developer Team ID")
+    set(SDIE_BUILD_NUMBER "1" CACHE STRING "CFBundleVersion")
+
+    add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
+        apps/ipad/SleepingDogsIPadApp.swift
+        apps/ipad/ContentView.swift
+        apps/ipad/MetalTestView.swift
+        shaders/TestScene.metal
+        apps/ipad/Assets.xcassets
+    )
+
+    target_link_libraries(SleepingDogsIPadEngine PRIVATE sdie_core)
+
+    set_source_files_properties(shaders/TestScene.metal PROPERTIES
+        LANGUAGE METAL
+    )
+
+    set_source_files_properties(apps/ipad/Assets.xcassets PROPERTIES
+        MACOSX_PACKAGE_LOCATION Resources
+    )
+
+    set_target_properties(SleepingDogsIPadEngine PROPERTIES
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/apps/ipad/Info.plist"
+        MACOSX_BUNDLE_BUNDLE_NAME "SD Engine"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "${SDIE_BUNDLE_IDENTIFIER}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${SDIE_BUILD_NUMBER}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${SDIE_BUNDLE_IDENTIFIER}"
+        XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${SDIE_DEVELOPMENT_TEAM}"
+        XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
+        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "2"
+        XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "26.0"
+        XCODE_ATTRIBUTE_SWIFT_VERSION "5.0"
+        XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
+        XCODE_ATTRIBUTE_CURRENT_PROJECT_VERSION "${SDIE_BUILD_NUMBER}"
+        XCODE_ATTRIBUTE_MARKETING_VERSION "${PROJECT_VERSION}"
+        XCODE_ATTRIBUTE_ENABLE_PREVIEWS "NO"
+        XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"
+    )
+
+    target_link_libraries(SleepingDogsIPadEngine PRIVATE
+        "-framework Metal"
+        "-framework MetalKit"
+        "-framework SwiftUI"
+        "-framework UIKit"
+        "-framework GameController"
+        "-framework AVFoundation"
+    )
+endif()

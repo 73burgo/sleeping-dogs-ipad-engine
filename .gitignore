@@ -1,0 +1,10 @@
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+.DS_Store
+*.p8
+*.p12
+*.mobileprovision
+.env
+apps/ipad/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
