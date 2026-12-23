@@ -2108,6 +2108,8 @@ struct GameDataImportPanel: View {
                         }
                         ForEach(bix.assetSamples) { sample in
                             Text("Sample #\(sample.entryIndex) \(sample.hashHex) · prefix \(sample.prefixLengthBytes) B (\(sample.prefixType)) · \(sample.isQcmp ? "QCMP" : "raw") · \(sample.recognizedType) · compressed \(sample.compressedLengthBytes)+\(sample.compressedExtra) → decompressed \(sample.decompressedLength)")
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
                             if let chunk = sample.chunk ?? sample.prefixChunk {
                                 Text("chunk \(chunk.typeIdHex) · sizes \(chunk.declaredSize1)/\(chunk.declaredSize2) · fourth \(chunk.fourthWord)")
                                     .font(.caption2.monospaced())
@@ -2118,8 +2120,6 @@ struct GameDataImportPanel: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.green)
                             }
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
                             if let dds = sample.dds {
                                 Text("DDS \(dds.width)×\(dds.height) · mipmaps \(dds.mipMapCount) · FourCC \(dds.fourCc)\(dds.dxgiFormat.map { " · DXGI \($0)" } ?? "")")
                                     .font(.caption.monospaced())
