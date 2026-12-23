@@ -1,0 +1,259 @@
+#include "sdie/GameDataInventory.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <set>
+
+namespace sdie {
+namespace {
+
+std::string lowercased(std::string_view value) {
+    std::string result;
+    result.reserve(value.size());
+    for (const char character : value) {
+        result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(character))));
+    }
+    return result;
+}
+
+std::string fileNameLower(std::string_view path) {
+    const std::size_t slash = path.find_last_of("/\\");
+    return lowercased(slash == std::string_view::npos ? path : path.substr(slash + 1));
+}
+
+std::string extensionLower(std::string_view path) {
+    const std::string name = fileNameLower(path);
+    const std::size_t dot = name.find_last_of('.');
+    return dot == std::string::npos ? std::string{} : name.substr(dot + 1);
+}
+
+bool contains(const std::set<std::string>& names, std::string_view name) {
+    return names.find(std::string(name)) != names.end();
+}
+
+std::uint32_t readLittleEndian32(const std::uint8_t* data, std::size_t offset) noexcept {
+    return static_cast<std::uint32_t>(data[offset]) |
+           (static_cast<std::uint32_t>(data[offset + 1]) << 8U) |
+           (static_cast<std::uint32_t>(data[offset + 2]) << 16U) |
+           (static_cast<std::uint32_t>(data[offset + 3]) << 24U);
+}
+
+} // namespace
+
+GameDataCategory classifyGameDataPath(std::string_view relativePath) {
+    // Extension checks are intentionally allocation-free at the API boundary;
+    // the helper copies only the short file name, never file contents.
+    const std::string extension = extensionLower(relativePath);
+    if (extension == "exe" || extension == "dll") {
+        return GameDataCategory::ExecutableOrLibrary;
+    }
+    if (extension == "big") {
+        return GameDataCategory::BigArchive;
+    }
+    if (extension == "bix") {
+        return GameDataCategory::BixIndex;
+    }
+    if (extension == "pck") {
+        return GameDataCategory::WwisePackage;
+    }
+    if (extension == "bik" || extension == "bk2" || extension == "mov" || extension == "mp4") {
+        return GameDataCategory::Video;
+    }
+    if (extension == "ini" || extension == "xml" || extension == "cfg" ||
+        extension == "config" || extension == "json" || extension == "txt" ||
+        extension == "vdf" || extension == "dat" || extension == "rdb") {
+        return GameDataCategory::Config;
+    }
+    return GameDataCategory::Other;
+}
+
+std::string_view gameDataCategoryName(GameDataCategory category) noexcept {
+    switch (category) {
+    case GameDataCategory::ExecutableOrLibrary: return "EXE/DLL";
+    case GameDataCategory::BigArchive: return "BIG archives";
+    case GameDataCategory::BixIndex: return "BIX indexes";
+    case GameDataCategory::WwisePackage: return "Wwise PCK";
+    case GameDataCategory::Video: return "Video";
+    case GameDataCategory::Config: return "Config/data";
+    case GameDataCategory::Other: return "Other";
+    case GameDataCategory::Count: return "Unknown";
+    }
+    return "Unknown";
+}
+
+std::string_view gameEditionName(GameEdition edition) noexcept {
+    switch (edition) {
+    case GameEdition::Unknown: return "Unknown";
+    case GameEdition::Original2012: return "Sleeping Dogs (2012)";
+    case GameEdition::DefinitiveEdition: return "Sleeping Dogs: Definitive Edition";
+    case GameEdition::MixedOrIncomplete: return "Mixed or incomplete";
+    }
+    return "Unknown";
+}
+
+GameDataSummary summarizeGameData(const std::vector<GameDataFile>& files) {
+    GameDataSummary summary;
+    summary.totalFiles = files.size();
+
+    std::set<std::string> names;
+    bool hasLanguagePackage = false;
+    for (const GameDataFile& file : files) {
+        summary.totalSizeBytes += file.sizeBytes;
+        const GameDataCategory category = classifyGameDataPath(file.relativePath);
+        CategorySummary& categorySummary = summary.categories[static_cast<std::size_t>(category)];
+        ++categorySummary.fileCount;
+        categorySummary.sizeBytes += file.sizeBytes;
+
+        const std::string name = fileNameLower(file.relativePath);
+        names.insert(name);
+        if (extensionLower(file.relativePath) == "pck" && name != "sfx.pck") {
+            hasLanguagePackage = true;
+        }
+        if (file.sizeBytes == 0 && (category == GameDataCategory::BigArchive ||
+                                    category == GameDataCategory::BixIndex ||
+                                    category == GameDataCategory::WwisePackage)) {
+            summary.warnings.push_back("Zero-byte core file: " + file.relativePath);
+        }
+    }
+
+    summary.largestFiles = files;
+    std::sort(summary.largestFiles.begin(), summary.largestFiles.end(),
+              [](const GameDataFile& left, const GameDataFile& right) {
+                  return left.sizeBytes > right.sizeBytes;
+              });
+    if (summary.largestFiles.size() > 10) {
+        summary.largestFiles.resize(10);
+    }
+
+    const bool definitiveExecutable = contains(names, "sdhdship.exe");
+    const bool originalExecutable = contains(names, "hkship.exe");
+    const bool definitiveMarkers = definitiveExecutable || contains(names, "gamehd2.big") ||
+                                   contains(names, "animationnis.big");
+    const bool originalMarkers = originalExecutable || contains(names, "seekfreeboot.big");
+
+    if (definitiveMarkers && originalMarkers) {
+        summary.edition = GameEdition::MixedOrIncomplete;
+        summary.warnings.push_back("Markers for both the 2012 and Definitive editions were found.");
+    } else if (definitiveMarkers) {
+        summary.edition = GameEdition::DefinitiveEdition;
+    } else if (originalMarkers) {
+        summary.edition = GameEdition::Original2012;
+    }
+
+    const std::vector<std::string> commonCore = {
+        "game.big", "game.bix", "global.big", "global.bix",
+        "characters.big", "characters.bix", "animation.big", "animation.bix",
+        "ui.big", "ui.bix", "vehicles.big", "vehicles.bix", "sfx.pck",
+    };
+    for (const std::string& required : commonCore) {
+        if (!contains(names, required)) {
+            summary.missingCoreFiles.push_back(required);
+        }
+    }
+    if (!hasLanguagePackage) {
+        summary.missingCoreFiles.push_back("language .pck (for example English(US).pck)");
+    }
+
+    if (summary.edition == GameEdition::DefinitiveEdition) {
+        const std::vector<std::string> definitiveCore = {
+            "sdhdship.exe", "gamehd.big", "gamehd.bix", "gamehd2.big", "gamehd2.bix",
+            "charactershd.big", "charactershd.bix", "animationnis.big", "animationnis.bix",
+        };
+        for (const std::string& required : definitiveCore) {
+            if (!contains(names, required)) {
+                summary.missingCoreFiles.push_back(required);
+            }
+        }
+    } else if (summary.edition == GameEdition::Original2012) {
+        if (!contains(names, "hkship.exe")) {
+            summary.missingCoreFiles.push_back("hkship.exe");
+        }
+    } else if (!definitiveExecutable && !originalExecutable) {
+        summary.missingCoreFiles.push_back("sdhdship.exe or hkship.exe");
+        summary.warnings.push_back("No known Sleeping Dogs PC executable was found.");
+    }
+
+    // Every BIG payload should have a paired BIX index with the same stem.
+    for (const std::string& name : names) {
+        if (name.size() > 4 && name.ends_with(".big")) {
+            const std::string indexName = name.substr(0, name.size() - 4) + ".bix";
+            if (!contains(names, indexName)) {
+                summary.warnings.push_back("BIG without paired BIX: " + name);
+            }
+        }
+        if (name.size() > 4 && name.ends_with(".bix")) {
+            const std::string archiveName = name.substr(0, name.size() - 4) + ".big";
+            if (!contains(names, archiveName)) {
+                summary.warnings.push_back("BIX without paired BIG: " + name);
+            }
+        }
+    }
+
+    std::sort(summary.missingCoreFiles.begin(), summary.missingCoreFiles.end());
+    summary.missingCoreFiles.erase(
+        std::unique(summary.missingCoreFiles.begin(), summary.missingCoreFiles.end()),
+        summary.missingCoreFiles.end());
+    std::sort(summary.warnings.begin(), summary.warnings.end());
+    summary.warnings.erase(std::unique(summary.warnings.begin(), summary.warnings.end()),
+                           summary.warnings.end());
+    return summary;
+}
+
+BixHeaderInfo parseBixHeader(const std::uint8_t* data,
+                             std::size_t dataSize,
+                             std::uint64_t actualFileSize) {
+    BixHeaderInfo info;
+    if (data == nullptr || dataSize < bixHeaderSize) {
+        info.error = "Header sample is smaller than the documented 192-byte BIX header.";
+        return info;
+    }
+
+    constexpr std::array<std::uint8_t, 4> magic{168, 64, 92, 44};
+    if (!std::equal(magic.begin(), magic.end(), data)) {
+        info.error = "BIX magic bytes do not match the publicly documented value.";
+        return info;
+    }
+
+    info.declaredLengthPlus16 = readLittleEndian32(data, 4);
+    const std::uint32_t repeatedLength = readLittleEndian32(data, 8);
+    info.entryCount = readLittleEndian32(data, 112);
+    info.minimumFileSize = static_cast<std::uint64_t>(bixHeaderSize) +
+                           static_cast<std::uint64_t>(info.entryCount) * bixEntrySize;
+
+    for (std::size_t offset = 68; offset < 104 && data[offset] != 0; ++offset) {
+        const unsigned char character = data[offset];
+        info.archiveName.push_back(character >= 32 && character < 127
+                                       ? static_cast<char>(character)
+                                       : '?');
+    }
+
+    if (info.declaredLengthPlus16 != repeatedLength) {
+        info.error = "The two documented BIX length fields differ.";
+        return info;
+    }
+    if (info.declaredLengthPlus16 < 16 ||
+        static_cast<std::uint64_t>(info.declaredLengthPlus16 - 16) != actualFileSize) {
+        info.error = "Declared BIX length does not match the actual file size.";
+        return info;
+    }
+    if (actualFileSize < info.minimumFileSize) {
+        info.error = "BIX file is too small for its declared entry count.";
+        return info;
+    }
+
+    info.valid = true;
+    return info;
+}
+
+} // namespace sdie
+
+extern "C" {
+
+int sdie_game_data_category(const char* relativePath) {
+    if (relativePath == nullptr) {
+        return static_cast<int>(sdie::GameDataCategory::Other);
+    }
+    return static_cast<int>(sdie::classifyGameDataPath(relativePath));
+}
+
+} // extern "C"

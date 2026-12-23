@@ -2,22 +2,23 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 2 provides:
+Milestone 3 provides:
 
-- A C++20 engine core with math, frame statistics, dynamic resolution and
-  world-streaming cell/LOD logic
+- A C++20 engine core with math, frame statistics, dynamic resolution,
+  world-streaming cell/LOD logic and game-data inventory validation
 - A SwiftUI iPad app shell
 - A native Metal renderer with directional shadows and materials
-- A streamed original city district made of 36 m cells in a radius of two
-  cells, with near/medium/far levels of detail
-- A two-axis road grid, deterministic buildings, neon signs, lamps, cars and
-  props generated per cell
-- An enterable open cafe interior in the central cell
-- Touch orbit, two-finger target movement and pinch zoom
-- Accelerated day/night cycle plus clear, rain and fog weather states
-- CPU/GPU, streaming, LOD, draw-call, time and weather performance HUD
+- A streamed original city district with near/medium/far levels of detail,
+  an enterable cafe interior, day/night cycle and weather states
+- Read-only import of the user's own Sleeping Dogs PC folder through the
+  iPadOS document picker, with a persistent security-scoped bookmark
+- Recursive file inventory, edition detection, missing-core-file checks,
+  BIG/BIX pairing warnings and conservative BIX header validation
 - CMake/Xcode project generation
 - GitHub Actions workflow for an unsigned device IPA and simulator app
+
+The game-data import only inventories and validates files in place. It does
+not copy, extract, upload or execute proprietary game data.
 
 This repository contains no proprietary Sleeping Dogs code or assets. It is an independent engine project and does not claim to be a complete port of the commercial game.
 

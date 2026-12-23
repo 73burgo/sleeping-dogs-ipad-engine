@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 @_silgen_name("sdie_engine_name")
 private func sdieEngineName() -> UnsafePointer<CChar>
@@ -11,6 +12,8 @@ private func sdieMilestoneName() -> UnsafePointer<CChar>
 
 struct ContentView: View {
     @StateObject private var performance = PerformanceModel()
+    @StateObject private var gameDataImporter = GameDataImportModel()
+    @State private var isGameDataPanelVisible = true
 
     private var engineName: String {
         String(cString: sdieEngineName())
@@ -54,6 +57,39 @@ struct ContentView: View {
             .padding(16)
             .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
             .padding(20)
+
+            if isGameDataPanelVisible {
+                HStack {
+                    Spacer()
+                    GameDataImportPanel(
+                        model: gameDataImporter,
+                        isVisible: $isGameDataPanelVisible)
+                }
+            } else {
+                HStack {
+                    Spacer()
+                    Button {
+                        isGameDataPanelVisible = true
+                    } label: {
+                        Label("Game Data", systemImage: "folder.badge.plus")
+                            .font(.headline)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .padding(20)
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $gameDataImporter.isImporterPresented,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            gameDataImporter.handleImporterResult(result)
+        }
+        .task {
+            gameDataImporter.restoreSavedFolderIfNeeded()
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)

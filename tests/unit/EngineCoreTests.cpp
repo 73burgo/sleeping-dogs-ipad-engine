@@ -1,10 +1,16 @@
 #include "sdie/DynamicResolution.hpp"
 #include "sdie/EngineInfo.hpp"
 #include "sdie/FrameStats.hpp"
+#include "sdie/GameDataInventory.hpp"
 #include "sdie/Math.hpp"
 #include "sdie/WorldStreaming.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
 #include <iostream>
 #include <string_view>
 
@@ -28,7 +34,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.3.0", "engine version is 0.3.0");
+    passed &= check(sdie::engineVersion() == "0.4.0", "engine version is 0.4.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -101,6 +107,82 @@ int main() {
                     "corner cell uses far LOD");
     passed &= check(sdie::CellCoordHash{}({1, 2}) != sdie::CellCoordHash{}({2, 1}),
                     "cell hash distinguishes axis order");
+
+    passed &= check(sdie::classifyGameDataPath("sdhdship.exe") == sdie::GameDataCategory::ExecutableOrLibrary,
+                    "game data executable classification");
+    passed &= check(sdie::classifyGameDataPath("Game.big") == sdie::GameDataCategory::BigArchive,
+                    "game data BIG classification");
+    passed &= check(sdie::classifyGameDataPath("data/Audio/SD2/SFX.pck") == sdie::GameDataCategory::WwisePackage,
+                    "game data PCK classification");
+    passed &= check(sdie_game_data_category("UI.bix") ==
+                        static_cast<int>(sdie::GameDataCategory::BixIndex),
+                    "game data C bridge classification");
+
+    const std::vector<sdie::GameDataFile> definitiveFiles = {
+        {"sdhdship.exe", 100}, {"Game.big", 1000}, {"Game.bix", 200},
+        {"Global.big", 300}, {"Global.bix", 200},
+        {"Characters.big", 400}, {"Characters.bix", 200},
+        {"Animation.big", 300}, {"Animation.bix", 200},
+        {"UI.big", 300}, {"UI.bix", 200},
+        {"Vehicles.big", 300}, {"Vehicles.bix", 200},
+        {"GameHD.big", 900}, {"GameHD.bix", 200},
+        {"GameHD2.big", 300}, {"GameHD2.bix", 200},
+        {"CharactersHD.big", 300}, {"CharactersHD.bix", 200},
+        {"AnimationNIS.big", 300}, {"AnimationNIS.bix", 200},
+        {"data/Audio/SD2/SFX.pck", 800},
+        {"data/Audio/SD2/English(US).pck", 700},
+        {"data/Movies/intro.bik", 600},
+    };
+    const sdie::GameDataSummary definitiveSummary = sdie::summarizeGameData(definitiveFiles);
+    passed &= check(definitiveSummary.edition == sdie::GameEdition::DefinitiveEdition,
+                    "Definitive Edition detection");
+    passed &= check(definitiveSummary.missingCoreFiles.empty(),
+                    "complete Definitive Edition inventory has no missing core files");
+    passed &= check(definitiveSummary.largestFiles.front().relativePath == "Game.big",
+                    "largest game data file");
+    passed &= check(definitiveSummary.categories[
+                        static_cast<std::size_t>(sdie::GameDataCategory::BigArchive)].fileCount == 10,
+                    "BIG category count");
+
+    const sdie::GameDataSummary incompleteSummary = sdie::summarizeGameData({
+        {"HKShip.exe", 100}, {"Game.big", 1000},
+    });
+    passed &= check(incompleteSummary.edition == sdie::GameEdition::Original2012,
+                    "original edition detection");
+    passed &= check(!incompleteSummary.missingCoreFiles.empty(),
+                    "incomplete inventory reports missing files");
+    passed &= check(!incompleteSummary.warnings.empty(),
+                    "unpaired BIG produces a warning");
+
+    std::array<std::uint8_t, sdie::bixHeaderSize> bixHeader{};
+    bixHeader[0] = 168;
+    bixHeader[1] = 64;
+    bixHeader[2] = 92;
+    bixHeader[3] = 44;
+    const std::uint32_t syntheticEntryCount = 3;
+    const std::uint32_t syntheticFileSize =
+        static_cast<std::uint32_t>(sdie::bixHeaderSize + syntheticEntryCount * sdie::bixEntrySize);
+    const std::uint32_t declaredLength = syntheticFileSize + 16;
+    for (int index = 0; index < 4; ++index) {
+        const auto byte = static_cast<std::uint8_t>((declaredLength >> (index * 8)) & 0xFFU);
+        bixHeader[static_cast<std::size_t>(4 + index)] = byte;
+        bixHeader[static_cast<std::size_t>(8 + index)] = byte;
+        bixHeader[static_cast<std::size_t>(112 + index)] =
+            static_cast<std::uint8_t>((syntheticEntryCount >> (index * 8)) & 0xFFU);
+    }
+    const std::string syntheticArchiveName = "Game";
+    std::copy(syntheticArchiveName.begin(), syntheticArchiveName.end(), bixHeader.begin() + 68);
+    const sdie::BixHeaderInfo bixInfo =
+        sdie::parseBixHeader(bixHeader.data(), bixHeader.size(), syntheticFileSize);
+    passed &= check(bixInfo.valid, "synthetic BIX header validation");
+    passed &= check(bixInfo.entryCount == syntheticEntryCount, "synthetic BIX entry count");
+    passed &= check(bixInfo.archiveName == syntheticArchiveName, "synthetic BIX archive name");
+    passed &= check(!sdie::parseBixHeader(bixHeader.data(), 16, syntheticFileSize).valid,
+                    "truncated BIX header rejection");
+    bixHeader[0] = 0;
+    passed &= check(!sdie::parseBixHeader(bixHeader.data(), bixHeader.size(), syntheticFileSize).valid,
+                    "invalid BIX magic rejection");
+
 
     if (!passed) {
         return 1;
