@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.2.0";
+    return "0.3.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 1: Metal renderer, shadows and dynamic resolution";
+    return "Milestone 2: Streaming city district, interior, day/night and weather";
 }
 
 } // namespace sdie

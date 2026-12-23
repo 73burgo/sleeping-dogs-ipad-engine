@@ -16,6 +16,7 @@ struct SceneUniforms {
     float4 lightColor;
     float4 ambientColor;
     float4 fog; // rgb color, density
+    float4 environment; // night factor, wetness, elapsed time, unused
 };
 
 struct VertexOutput {
@@ -105,10 +106,12 @@ fragment float4 sceneFragment(
     float3 albedo = input.color.rgb;
     float3 diffuse = albedo * diffuseAmount * (1.0 - metalness * 0.75);
     float3 specularColor = mix(float3(0.04), albedo, metalness);
-    float3 specular = specularColor * specularAmount * (0.35 + fresnel);
+    float wetness = clamp(uniforms.environment.y, 0.0, 1.0);
+    float3 specular = specularColor * specularAmount * (0.35 + fresnel) * (1.0 + wetness * 0.8);
     float3 direct = (diffuse + specular) * uniforms.lightColor.rgb * visibility;
     float3 ambient = albedo * uniforms.ambientColor.rgb;
-    float3 emissive = albedo * emissiveStrength;
+    float nightBoost = 1.0 + clamp(uniforms.environment.x, 0.0, 1.0) * 0.85;
+    float3 emissive = albedo * emissiveStrength * nightBoost;
     float3 color = ambient + direct + emissive;
 
     float distanceToCamera = length(uniforms.cameraPosition.xyz - input.worldPosition);
@@ -118,4 +121,26 @@ fragment float4 sceneFragment(
     // Gentle filmic-style roll-off; the drawable is not HDR.
     color = color / (color + 0.72);
     return float4(pow(color, float3(0.92)), 1.0);
+}
+
+struct RainVertexOutput {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex RainVertexOutput rainVertex(
+    const device SceneVertex* vertices [[buffer(0)]],
+    constant SceneUniforms& uniforms [[buffer(1)]],
+    uint vertexID [[vertex_id]])
+{
+    SceneVertex input = vertices[vertexID];
+    RainVertexOutput output;
+    output.position = uniforms.viewProjection * float4(input.position, 1.0);
+    output.color = input.color;
+    return output;
+}
+
+fragment float4 rainFragment(RainVertexOutput input [[stage_in]])
+{
+    return input.color;
 }

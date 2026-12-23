@@ -2,6 +2,7 @@
 #include "sdie/EngineInfo.hpp"
 #include "sdie/FrameStats.hpp"
 #include "sdie/Math.hpp"
+#include "sdie/WorldStreaming.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -27,7 +28,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.2.0", "engine version is 0.2.0");
+    passed &= check(sdie::engineVersion() == "0.3.0", "engine version is 0.3.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -75,6 +76,31 @@ int main() {
                     "dynamic resolution scale stays in range");
     resolution.reset();
     passed &= check(nearlyEqual(resolution.scale(), 1.0), "dynamic resolution reset");
+
+    const sdie::WorldStreaming streaming(36.0F, 2);
+    passed &= check(streaming.cellForPosition(0.0F, 0.0F) == sdie::CellCoord{0, 0},
+                    "origin belongs to central cell");
+    passed &= check(streaming.cellForPosition(17.9F, -17.9F) == sdie::CellCoord{0, 0},
+                    "central cell extends to half cell size");
+    passed &= check(streaming.cellForPosition(18.0F, -18.1F) == sdie::CellCoord{1, -1},
+                    "cell lookup handles positive and negative boundaries");
+    passed &= check(streaming.cellForPosition(-54.1F, 54.1F) == sdie::CellCoord{-2, 2},
+                    "cell lookup handles distant positions");
+    passed &= check(nearlyEqual(streaming.cellCenterX({2, -1}), 72.0), "cell center x");
+    passed &= check(nearlyEqual(streaming.cellCenterZ({2, -1}), -36.0), "cell center z");
+
+    const std::vector<sdie::CellCoord> cells = streaming.cellsInRadius({3, -2});
+    passed &= check(cells.size() == 25, "radius two streams twenty-five cells");
+    passed &= check(cells.front() == sdie::CellCoord{1, -4}, "streaming radius starts at minimum corner");
+    passed &= check(cells.back() == sdie::CellCoord{5, 0}, "streaming radius ends at maximum corner");
+    passed &= check(streaming.lodForDistance(0.0F) == sdie::LevelOfDetail::Near, "near LOD selection");
+    passed &= check(streaming.lodForDistance(60.0F) == sdie::LevelOfDetail::Medium, "medium LOD selection");
+    passed &= check(streaming.lodForDistance(100.0F) == sdie::LevelOfDetail::Far, "far LOD selection");
+    passed &= check(streaming.lodForDistance(140.0F) == sdie::LevelOfDetail::Culled, "culled LOD selection");
+    passed &= check(streaming.lodForCell({2, 2}, 0.0F, 0.0F) == sdie::LevelOfDetail::Far,
+                    "corner cell uses far LOD");
+    passed &= check(sdie::CellCoordHash{}({1, 2}) != sdie::CellCoordHash{}({2, 1}),
+                    "cell hash distinguishes axis order");
 
     if (!passed) {
         return 1;

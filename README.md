@@ -2,14 +2,20 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 1 provides:
+Milestone 2 provides:
 
-- A C++20 engine core with math, frame statistics and dynamic resolution
+- A C++20 engine core with math, frame statistics, dynamic resolution and
+  world-streaming cell/LOD logic
 - A SwiftUI iPad app shell
 - A native Metal renderer with directional shadows and materials
-- An original procedural neon-street test scene
-- Touch orbit/zoom camera controls
-- CPU/GPU performance HUD
+- A streamed original city district made of 36 m cells in a radius of two
+  cells, with near/medium/far levels of detail
+- A two-axis road grid, deterministic buildings, neon signs, lamps, cars and
+  props generated per cell
+- An enterable open cafe interior in the central cell
+- Touch orbit, two-finger target movement and pinch zoom
+- Accelerated day/night cycle plus clear, rain and fog weather states
+- CPU/GPU, streaming, LOD, draw-call, time and weather performance HUD
 - CMake/Xcode project generation
 - GitHub Actions workflow for an unsigned device IPA and simulator app
 

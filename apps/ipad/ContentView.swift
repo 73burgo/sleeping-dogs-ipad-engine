@@ -43,8 +43,11 @@ struct ContentView: View {
                 Text(String(format: "FPS: %.1f · Frame: %.2f ms", performance.framesPerSecond, performance.frameTimeMilliseconds))
                 Text(String(format: "CPU: %.2f ms · GPU: %.2f ms", performance.cpuTimeMilliseconds, performance.gpuTimeMilliseconds))
                 Text(String(format: "Drawable: %.0f × %.0f · Scale: %.0f%%", performance.drawableWidth, performance.drawableHeight, performance.renderScale * 100.0))
-                Text("Vertices: \(performance.vertexCount) · Shadow: 2048 × 2048")
-                Text("Drag: orbit · Pinch: zoom · Double-tap: reset")
+                Text("Vertices: \(performance.vertexCount) · Draw calls: \(performance.drawCallCount)")
+                Text("Cells: \(performance.loadedCellCount) · LOD near/mid/far: \(performance.nearCellCount)/\(performance.mediumCellCount)/\(performance.farCellCount)")
+                Text("Target cell: \(performance.targetCell) · Time: \(performance.timeOfDay) · Weather: \(performance.weather)")
+                Text("1 finger: orbit · 2 fingers: move · Pinch: zoom")
+                Text("Double-tap: reset · Triple-tap: weather · Hold: day/night")
             }
             .font(.system(.body, design: .monospaced))
             .foregroundStyle(.white)
