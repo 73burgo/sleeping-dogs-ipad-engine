@@ -200,7 +200,7 @@ final class GameDataImportModel: ObservableObject {
         return String(data: data, encoding: .utf8)
     }
 
-    private func scan(url: URL, saveBookmark: Bool) {
+    private func scan(url: URL, saveBookmark shouldSaveBookmark: Bool) {
         guard !isScanning else { return }
         isScanning = true
         errorMessage = nil
@@ -217,7 +217,7 @@ final class GameDataImportModel: ObservableObject {
                 result = scanResult
                 selectedFolderName = scanResult.folderName
                 status = "Scan complete. Files were read in place; nothing was copied or changed."
-                if saveBookmark {
+                if shouldSaveBookmark {
                     saveBookmark(for: url)
                 }
             case .failure(let message):
