@@ -5,11 +5,14 @@
 #include <string>
 #include <vector>
 namespace sdie {
-// Sleeping Dogs perm/temp resource parsing, implemented independently from
-// publicly documented format facts. The decompressed BIG entry is one buffer:
-// [0, permSize) is perm data, [permSize, end) is temp data. Perm contains
-// 16-byte chunk headers (type, size1, size2, fourth), a 7-word resource
-// header and a 36-byte name before type-specific fields.
+// Sleeping Dogs perm/temp resource parsing. Verified 2026-12-23 against
+// Burhan's real Global.big / SeekFreeBoot.big: perm and temp are SEPARATE
+// BIX entries. The whole decompressed perm entry is perm data (16-byte
+// chunk headers, 7-word resource header, 36-byte name, type fields); the
+// paired temp entry starts with a 16-byte 0x5E73CDD7 header and holds the
+// BC texture payloads at absolute descriptor offsets. Pairing rule:
+// max(vn[12] + vn[13]) over a perm entry's texture descriptors equals the
+// temp entry's decompressed size. There is no loadOffset split.
 struct PermTextureVariant {
     int score = 0;
     std::string interpretation;
@@ -21,7 +24,7 @@ struct PermTexture {
     std::uint32_t resourceId = 0;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    std::int32_t formatCode = 0; // 1=DXT1, 2=DXT3, 3=DXT5
+    std::int32_t formatCode = 0; // 0=RGBA32, 1=DXT1, 2=DXT3, 3=DXT5
     std::string name;
     int validationScore = 0; // 0..100, <50 treated as noise/invalid
     std::string interpretation;
@@ -53,6 +56,10 @@ struct PermTempResult {
     bool success = false;
     std::size_t permSize = 0;
     std::size_t tempSize = 0;
+    // max(vn[12] + vn[13]) over texture descriptors: the decompressed
+    // size of the paired temp entry (0 when the perm has no textures).
+    std::size_t tempRequiredSize = 0;
+    bool tempPaired = false;
     std::size_t chunkCount = 0;
     std::size_t textureDescriptors = 0;
     std::size_t materialChunks = 0;
@@ -67,20 +74,26 @@ struct PermTempResult {
     std::string summary;
 };
 struct PermTempLimits {
-    // Hard caps: 1.1.0 hung on device because one entry could decode
-    // 64 textures x hundreds of full-size transform hypotheses.
-    std::size_t maxTextures = 16;
+    // Hard caps keep the scan fast; decoding itself is now direct.
+    std::size_t maxTextures = 24;
     std::size_t maxMeshes = 24;
     std::size_t maxVertices = 80000;
     std::size_t maxIndices = 240000;
-    std::uint32_t maxTextureDimension = 1024;
+    std::uint32_t maxTextureDimension = 2048;
 };
 // Higher is more useful as a visible city/prop diffuse texture.
 [[nodiscard]] int textureNameScore(const std::string& name);
-[[nodiscard]] PermTempResult parsePermTemp(const std::uint8_t* data,
-                                           std::size_t dataSize,
-                                           std::size_t permSize,
-                                           const PermTempLimits& limits = {});
+// True when a decompressed entry is a temp payload (0x5E73CDD7 header).
+[[nodiscard]] bool isTempPayload(const std::uint8_t* data, std::size_t dataSize);
+// max(vn[12] + vn[13]) over the perm entry's texture descriptors, or 0.
+// Used to pair a perm entry with its separate temp entry by size.
+[[nodiscard]] std::size_t permTempRequiredSize(const std::uint8_t* perm,
+                                               std::size_t permSize);
+[[nodiscard]] PermTempResult parsePermTempPair(const std::uint8_t* perm,
+                                               std::size_t permSize,
+                                               const std::uint8_t* temp,
+                                               std::size_t tempSize,
+                                               const PermTempLimits& limits = {});
 // Serializes textures/meshes/stats into a compact little-endian blob for the
 // Swift bridge. Layout documented in PermTemp.cpp.
 [[nodiscard]] std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result);
@@ -88,8 +101,10 @@ struct PermTempLimits {
 extern "C" {
 // Returns 1 when a blob was produced (even if it only carries diagnostics).
 // Call with output=nullptr to query the blob size.
-int sdie_parse_perm_temp(const std::uint8_t* data, std::size_t dataSize,
-                         std::size_t permSize,
+std::size_t sdie_perm_temp_required_size(const std::uint8_t* perm,
+                                         std::size_t permSize);
+int sdie_parse_perm_temp(const std::uint8_t* perm, std::size_t permSize,
+                         const std::uint8_t* temp, std::size_t tempSize,
                          std::uint8_t* output, std::size_t outputCapacity,
                          std::size_t* outputSize,
                          char* summaryBuffer, std::size_t summaryCapacity);

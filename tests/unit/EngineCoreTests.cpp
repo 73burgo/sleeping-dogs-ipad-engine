@@ -150,7 +150,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.2.0", "engine version is 1.2.0");
+    passed &= check(sdie::engineVersion() == "1.3.0", "engine version is 1.3.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1070,12 +1070,13 @@ int main() {
             auto chunk = resourceChunk(0x6DF963B3U, 99, bytes);
             perm.insert(perm.end(), chunk.begin(), chunk.end());
         }
-        // Texture descriptor 42: DXT1, coded 64x64, temp offset 0.
+        // Texture descriptor 42: DXT1, vn[3] = 64 | 64<<16, payload at
+        // absolute temp offset 16 (after the 16-byte temp header).
         {
             std::vector<std::int32_t> vn(55, 0);
             vn[1] = 1;
-            vn[4] = 65541;
-            vn[12] = 0;
+            vn[3] = 64 | (64 << 16);
+            vn[12] = 16;
             vn[13] = 2048;
             auto fields = words(vn);
             fields.insert(fields.end(), 4, 0);
@@ -1083,10 +1084,22 @@ int main() {
             passed &= check(chunk.size() == 304, "texture descriptor is 304 bytes");
             perm.insert(perm.end(), chunk.begin(), chunk.end());
         }
-        std::vector<std::uint8_t> payload = perm;
-        payload.insert(payload.end(), 2048, 0xFF); // DXT1 blocks in temp
-        const auto result = sdie::parsePermTemp(payload.data(), payload.size(),
-                                                perm.size());
+        // Temp is a SEPARATE entry: 16-byte 0x5E73CDD7 header + DXT1.
+        std::vector<std::uint8_t> temp;
+        appendLe32(temp, 0x5E73CDD7U);
+        temp.insert(temp.end(), 12, 0);
+        temp.insert(temp.end(), 2048, 0xFF);
+        passed &= check(sdie::isTempPayload(temp.data(), temp.size()) &&
+                            !sdie::isTempPayload(perm.data(), perm.size()),
+                        "temp payload header recognized");
+        passed &= check(sdie::permTempRequiredSize(perm.data(), perm.size()) ==
+                            temp.size(),
+                        "perm/temp pairing size = max(vn12+vn13)");
+        const auto result = sdie::parsePermTempPair(
+            perm.data(), perm.size(), temp.data(), temp.size());
+        passed &= check(result.tempPaired &&
+                            result.tempRequiredSize == temp.size(),
+                        "perm/temp pair reported");
         passed &= check(result.success, "perm/temp parse succeeds");
         passed &= check(result.textureDescriptors == 1 &&
                             result.textures.size() == 1,
@@ -1127,18 +1140,25 @@ int main() {
         passed &= check(blob.size() > 4 && blob[0] == 'S' && blob[1] == 'D' &&
                             blob[2] == 'P' && blob[3] == 'T',
                         "perm/temp blob magic");
-        // Truncated temp must be reported, not crash.
-        const auto truncated = sdie::parsePermTemp(
-            payload.data(), perm.size() + 16, perm.size());
-        passed &= check(truncated.textures.empty() && !truncated.errors.empty(),
-                        "perm/temp truncated temp reported");
+        // Missing/truncated temp must be reported, not crash; the mesh
+        // still parses from perm alone.
+        const auto truncated = sdie::parsePermTempPair(
+            perm.data(), perm.size(), temp.data(), 16);
+        passed &= check(truncated.textures.empty() &&
+                            !truncated.errors.empty() &&
+                            truncated.meshes.size() == 1,
+                        "perm/temp truncated temp reported, mesh kept");
+        const auto noTemp = sdie::parsePermTempPair(
+            perm.data(), perm.size(), nullptr, 0);
+        passed &= check(noTemp.textures.empty() && !noTemp.tempPaired,
+                        "perm without temp entry yields no textures");
     }
 
     if (!passed) {
         return 1;
     }
 
-    // --- 1.1.0: texture transform search, ATI2, diffuse slot matching ---
+    // --- 1.3.0: separate perm/temp entries, direct BC decode ---
     {
         // ATI2/BC5 decodes to RG channels.
         std::vector<std::uint8_t> ati2(16, 0);
@@ -1170,26 +1190,9 @@ int main() {
                 appendLe32(bytes, static_cast<std::uint32_t>(value));
             return bytes;
         };
-        // Smooth BC1 gradient blocks (endpoint colour varies slowly).
-        std::vector<std::uint8_t> blocks;
-        for (int by = 0; by < 16; ++by)
-            for (int bx = 0; bx < 16; ++bx) {
-                const std::uint16_t red =
-                    static_cast<std::uint16_t>((8 + bx) << 11);
-                const std::uint16_t green =
-                    static_cast<std::uint16_t>((20 + by * 2) << 5);
-                const std::uint16_t c0 = red | green | 8;
-                blocks.push_back(std::uint8_t(c0));
-                blocks.push_back(std::uint8_t(c0 >> 8));
-                blocks.push_back(std::uint8_t(c0));
-                blocks.push_back(std::uint8_t(c0 >> 8));
-                blocks.insert(blocks.end(), 4, 0);
-            }
-        auto buildPayload = [&](const std::vector<std::uint8_t>& temp,
-                                std::int32_t tempOffset,
-                                std::int32_t tempLength) {
-            std::vector<std::uint8_t> perm;
-            // Material with template slot + descriptor-matching slot.
+        // Non-square DXT5 128x64: base mip 8192 bytes, mip chain 10904.
+        std::vector<std::uint8_t> perm;
+        {
             auto fields = words({0, 0, 0, 0, 2, 0, 0, 0});
             auto slotA = words({static_cast<std::int32_t>(0x5C19C934U),
                                 0, 0, 0, 0, 0, 999, 0, 0, 0, 0, 0});
@@ -1200,40 +1203,47 @@ int main() {
             auto material = resourceChunk(0xF5F8516FU, 77, "mat", fields);
             perm.insert(perm.end(), material.begin(), material.end());
             std::vector<std::int32_t> vn(55, 0);
-            vn[1] = 1; vn[4] = 65541; vn[12] = tempOffset; vn[13] = tempLength;
+            vn[1] = 3;                      // DXT5
+            vn[3] = 128 | (64 << 16);       // width | height << 16
+            vn[12] = 16;                    // after temp header
+            vn[13] = 10904;                 // base + mips
             auto texFields = words(vn);
             texFields.insert(texFields.end(), 4, 0);
             auto texture = resourceChunk(0xCDBFA090U, 42,
                                          "SRF_BRICKWALLOLD001_D", texFields);
             perm.insert(perm.end(), texture.begin(), texture.end());
-            std::vector<std::uint8_t> payload = perm;
-            payload.insert(payload.end(), temp.begin(), temp.end());
-            return std::pair(payload, perm.size());
-        };
-        // swap4-stored payload must be recovered by the transform search.
-        std::vector<std::uint8_t> swapped = blocks;
-        for (std::size_t i = 0; i + 4 <= swapped.size(); i += 4)
-            std::reverse(swapped.begin() + i, swapped.begin() + i + 4);
-        {
-            auto [payload, permSize] = buildPayload(swapped, 0, 2048);
-            const auto result =
-                sdie::parsePermTemp(payload.data(), payload.size(), permSize);
-            passed &= check(!result.textures.empty() &&
-                                result.textures[0].validationScore >= 60 &&
-                                result.textures[0].variants.size() == 3,
-                            "swap4 texture recovered with top-3 variants");
         }
-        // Offset brute force: descriptor points 64 bytes too early.
-        {
-            std::vector<std::uint8_t> temp(64, 0xAB);
-            temp.insert(temp.end(), blocks.begin(), blocks.end());
-            auto [payload, permSize] = buildPayload(temp, 0, 2048);
-            const auto result =
-                sdie::parsePermTemp(payload.data(), payload.size(), permSize);
-            passed &= check(!result.textures.empty() &&
-                                result.textures[0].validationScore >= 60,
-                            "temp offset brute force recovers texture");
-        }
+        std::vector<std::uint8_t> temp;
+        appendLe32(temp, 0x5E73CDD7U);
+        temp.insert(temp.end(), 12, 0);
+        // Smooth BC3 blocks: alpha endpoints + colour endpoints.
+        for (int by = 0; by < 16; ++by)
+            for (int bx = 0; bx < 32; ++bx) {
+                temp.push_back(255); temp.push_back(255);
+                temp.insert(temp.end(), 6, 0);
+                const std::uint16_t c0 = static_cast<std::uint16_t>(
+                    ((8 + bx / 2) << 11) | ((20 + by) << 5) | 8);
+                temp.push_back(std::uint8_t(c0));
+                temp.push_back(std::uint8_t(c0 >> 8));
+                temp.push_back(std::uint8_t(c0));
+                temp.push_back(std::uint8_t(c0 >> 8));
+                temp.insert(temp.end(), 4, 0);
+            }
+        temp.resize(16 + 10904, 0); // mip tail
+        passed &= check(sdie::permTempRequiredSize(perm.data(), perm.size()) ==
+                            temp.size(),
+                        "non-square pair size matches temp entry");
+        const auto result = sdie::parsePermTempPair(
+            perm.data(), perm.size(), temp.data(), temp.size());
+        passed &= check(result.textures.size() == 1 &&
+                            result.textures[0].width == 128 &&
+                            result.textures[0].height == 64 &&
+                            result.textures[0].formatCode == 3 &&
+                            result.textures[0].validationScore >= 90 &&
+                            result.textures[0].variants.size() == 1,
+                        "DXT5 non-square direct decode validated");
+        passed &= check(result.materialSlots.size() == 2,
+                        "material slots reported for diffuse choice");
     }
 
     {

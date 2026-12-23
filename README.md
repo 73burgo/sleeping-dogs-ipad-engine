@@ -2,7 +2,21 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 11 (version 1.2.0, build 17) provides:
+Milestone 12 (version 1.3.0, build 18) provides:
+
+- **Perm/temp breakthrough**, verified on the real Global/SeekFreeBoot
+  archives: perm and temp are separate BIX entries (no loadOffset
+  split), paired by `max(vn[12]+vn[13]) == temp decompressed size`;
+  texture dimensions from `vn[3]`, direct BC decode, no transform
+  search (377 textures decoded from Global, 9 from SeekFreeBoot,
+  LIMO01 mesh and 1.80 m ULTRALOWPED character recognized)
+- Real textures on real meshes via material diffuse slots resolved
+  globally by resource ID; ULTRALOWPED character as player, NPCs,
+  building fronts, LIMO01/CUNGSAU drivable car
+- Fast bounded scan with temp-entry cache and extraction cache v18;
+  gallery shows real named textures, HUD shows validated/diffuse
+
+Milestone 11 (version 1.2.0, build 17) provided:
 
 - Non-blocking scan with progress %, cancel button, hard per-archive
   budgets (Characters first) and an extraction cache in Documents, so the

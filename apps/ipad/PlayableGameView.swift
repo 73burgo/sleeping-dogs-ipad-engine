@@ -831,7 +831,8 @@ struct PlayableGameView: UIViewRepresentable {
                 let name = $0.name.uppercased()
                 return $0.archivePath.lowercased().contains("characters") ||
                     name.contains("SKIN_BODY") || name.contains("SKIN_HEAD") ||
-                    name.contains("WEI") || name.contains("SHEN")
+                    name.contains("WEI") || name.contains("SHEN") ||
+                    name.contains("ULTRALOWPED")
             }
             var byEntry: [String: [RealMesh]] = [:]
             for mesh in chars {
@@ -843,6 +844,7 @@ struct PlayableGameView: UIViewRepresentable {
                     let name = mesh.name.uppercased()
                     if name.contains("WEI") || name.contains("SHEN") ||
                         name.contains("PLAYER") || name.contains("HERO") { score += 1_000_000 }
+                    if name.contains("ULTRALOWPED") { score += 200_000 }
                     if name.contains("SKIN_BODY") { score += 100_000 }
                     if name.contains("SKIN_HEAD") { score += 50_000 }
                 }
@@ -862,12 +864,24 @@ struct PlayableGameView: UIViewRepresentable {
                           color: SIMD4(0.07, 0.07, 0.09, 1), solid: false),
                       into: &batches)
             if !groups.isEmpty {
-                let group = groups[groupIndex % groups.count]
+                var group = groups[groupIndex % groups.count]
+                // ULTRALOWPED ships animation frames as separate meshes
+                // in one entry; render a single frame, not all of them.
+                let frames = group.filter {
+                    $0.name.uppercased().contains("ULTRALOWPED_FRAME")
+                }
+                if !frames.isEmpty {
+                    group = [frames.first {
+                        $0.name.uppercased().contains("FRAME00")
+                    } ?? frames[0]]
+                }
                 for mesh in group {
                     let name = mesh.name.uppercased()
-                    let tint: SIMD4<Float> = name.contains("HEAD") || name.contains("FACE")
-                        ? SIMD4(1.35, 1.05, 0.85, 1)
-                        : shirt * 1.2
+                    let tint: SIMD4<Float> = mesh.textureIndex >= 0
+                        ? SIMD4(1.15, 1.15, 1.15, 1)
+                        : name.contains("HEAD") || name.contains("FACE")
+                            ? SIMD4(1.35, 1.05, 0.85, 1)
+                            : shirt * 1.2
                     appendRealMesh(mesh, origin: origin, targetHeight: 1.82,
                                    maxFootprint: 1.6, rotationY: facing,
                                    tint: tint, animPhase: phase,
@@ -913,16 +927,33 @@ struct PlayableGameView: UIViewRepresentable {
         private func appendCar(center: SIMD3<Float>, yaw: Float,
                                color: SIMD4<Float>,
                                into batches: inout [Int: [Vertex]]) {
-            // Real CUNGSAU pickup mesh when loaded.
+            // Real vehicle mesh when loaded: LIMO01 (SeekFreeBoot) or
+            // CUNGSAU pickup (Vehicles), all material submeshes of the
+            // chosen entry's _A variant.
             if let vehicle = realMeshes.first(where: {
-                $0.name.uppercased().contains("CUNGSAU") &&
-                $0.name.uppercased().contains("BODY")
+                let name = $0.name.uppercased()
+                return (name.contains("LIMO01") || name.contains("CUNGSAU")) &&
+                    name.contains("BODY")
             }) ?? realMeshes.first(where: {
                 $0.archivePath.lowercased().contains("vehicles")
             }) {
-                appendRealMesh(vehicle, origin: center, targetHeight: 1.75,
-                               maxFootprint: 5.2, rotationY: yaw,
-                               tint: color * 1.3, into: &batches)
+                let prefix = vehicle.name.uppercased().contains("LIMO01")
+                    ? "LIMO01" : "CUNGSAU"
+                let parts = realMeshes.filter {
+                    $0.archivePath == vehicle.archivePath &&
+                    $0.entryIndex == vehicle.entryIndex &&
+                    $0.name.uppercased().contains(prefix) &&
+                    ($0.name.uppercased().hasSuffix("_A") ||
+                     $0.name.uppercased().contains("TRUNK"))
+                }
+                for part in parts.isEmpty ? [vehicle] : parts {
+                    appendRealMesh(part, origin: center, targetHeight: 1.75,
+                                   maxFootprint: 5.4, rotationY: yaw,
+                                   tint: part.textureIndex >= 0
+                                       ? SIMD4(1.15, 1.15, 1.15, 1)
+                                       : color * 1.3,
+                                   into: &batches)
+                }
                 return
             }
             func part(_ offset: SIMD3<Float>, _ size: SIMD3<Float>,
@@ -1011,11 +1042,13 @@ struct PlayableGameView: UIViewRepresentable {
                 let name = mesh.name.uppercased()
                 return mesh.archivePath.lowercased().contains("characters") ||
                     name.contains("SKIN_") || name.contains("WEI") ||
-                    name.contains("SHEN")
+                    name.contains("SHEN") || name.contains("ULTRALOWPED")
             }
             func isVehicle(_ mesh: RealMesh) -> Bool {
                 mesh.archivePath.lowercased().contains("vehicles") ||
-                    mesh.name.uppercased().contains("CUNGSAU")
+                    mesh.name.uppercased().contains("CUNGSAU") ||
+                    mesh.name.uppercased().contains("LIMO01") ||
+                    mesh.name.uppercased().contains("WHEELSTYLE")
             }
             func isBuilding(_ mesh: RealMesh) -> Bool {
                 let name = mesh.name.uppercased()

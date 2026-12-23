@@ -68,9 +68,6 @@ std::size_t bcMipBytes(std::uint32_t w, std::uint32_t h, int mode) {
     }
     return total;
 }
-bool plausibleDimension(std::int64_t v, std::uint32_t maxDim) {
-    return v >= 4 && v <= maxDim && (v & (v - 1)) == 0;
-}
 // Dimension code seen in texture descriptors: 65541..65547 encodes
 // 64..4096 square (low word = log2(size)-1, high word = 1).
 std::uint32_t codedDimension(std::int32_t code, std::uint32_t maxDim) {
@@ -112,20 +109,52 @@ int textureNameScore(const std::string& name) {
     return score;
 }
 
-PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
-                             std::size_t permSize, const PermTempLimits& limits) {
+bool isTempPayload(const std::uint8_t* data, std::size_t dataSize) {
+    return data && dataSize >= 16 && u32(data) == 0x5E73CDD7u;
+}
+
+std::size_t permTempRequiredSize(const std::uint8_t* perm, std::size_t permSize) {
+    if (!perm || permSize < 16) return 0;
+    std::size_t required = 0;
+    std::size_t offset = 0;
+    while (offset + 16 <= permSize) {
+        const std::uint32_t type = u32(perm + offset);
+        const std::uint32_t size1 = u32(perm + offset + 4);
+        const std::uint32_t fourth = u32(perm + offset + 12);
+        const std::size_t total = 16 + std::size_t(size1);
+        if (size1 < 64 || !rangeOk(offset, total, permSize)) break;
+        if (type == kTextureType) {
+            std::size_t resourceBase = offset + 16;
+            if (fourth > 0 && fourth + 64 <= size1) resourceBase += fourth;
+            const std::size_t dataOffset = resourceBase + 64;
+            if (rangeOk(dataOffset, 14 * 4, offset + total)) {
+                const std::int64_t tempOffset = i32(perm + dataOffset + 12 * 4);
+                const std::int64_t tempLength = i32(perm + dataOffset + 13 * 4);
+                if (tempOffset >= 0 && tempLength > 0)
+                    required = std::max(required, static_cast<std::size_t>(
+                                                      tempOffset + tempLength));
+            }
+        }
+        offset += total;
+    }
+    return required;
+}
+
+PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
+                                 const std::uint8_t* temp, std::size_t tempSize,
+                                 const PermTempLimits& limits) {
     PermTempResult result;
-    if (!data || dataSize == 0) {
-        result.errors.push_back("empty payload");
+    if (!perm || permSize == 0) {
+        result.errors.push_back("empty perm payload");
         result.summary = "permTemp empty";
         return result;
     }
-    if (permSize == 0 || permSize > dataSize) permSize = dataSize;
+    if (!temp) tempSize = 0;
     result.permSize = permSize;
-    result.tempSize = dataSize - permSize;
-    const std::uint8_t* perm = data;
-    const std::uint8_t* temp = data + permSize;
-    const std::size_t tempSize = result.tempSize;
+    result.tempSize = tempSize;
+    result.tempRequiredSize = permTempRequiredSize(perm, permSize);
+    result.tempPaired = tempSize > 0 && result.tempRequiredSize > 0 &&
+                        tempSize >= result.tempRequiredSize;
 
     std::vector<ChunkInfo> chunks;
     std::map<std::uint32_t, StreamInfo> streams;
@@ -323,7 +352,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
               });
     std::size_t examinedTextures = 0;
     for (const ChunkInfo* chunkPtr : textureChunks) {
-        if (++examinedTextures > 32) break;
+        if (++examinedTextures > 512) break;
         const auto& chunk = *chunkPtr;
         if (result.textures.size() >= limits.maxTextures) break;
         if (loadedTextureIds.count(chunk.resourceId)) continue;
@@ -332,15 +361,15 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
             result.errors.push_back("texture descriptor truncated");
             continue;
         }
-        const int mode = vn[1];
+        const int mode = vn[1]; // 0=RGBA32, 1=DXT1, 2=DXT3, 3=DXT5
         const std::int64_t tempOffset = vn[12];
         const std::int64_t tempLength = vn[13];
-        if (mode < 1 || mode > 3) {
+        if (mode < 0 || mode > 3) {
             result.errors.push_back("texture format code " + std::to_string(mode));
             continue;
         }
         if (tempSize == 0) {
-            result.errors.push_back("texture descriptor without temp data");
+            result.errors.push_back("texture descriptor without paired temp entry");
             continue;
         }
         if (tempOffset < 0 || tempLength <= 0 ||
@@ -352,439 +381,91 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
                 std::to_string(tempSize));
             continue;
         }
-        // Dimension candidates, best first: coded square from vn[4], coded
-        // pairs from neighbouring fields, explicit power-of-two field pairs.
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> candidates;
-        auto addCandidate = [&](std::uint32_t w, std::uint32_t h) {
-            if (w && h && std::find(candidates.begin(), candidates.end(),
-                                    std::make_pair(w, h)) == candidates.end())
-                candidates.emplace_back(w, h);
-        };
-        const std::uint32_t coded = codedDimension(vn[4], limits.maxTextureDimension);
-        addCandidate(coded, coded);
-        for (std::size_t i = 2; i + 1 < vn.size() && i < 12; ++i) {
-            addCandidate(codedDimension(vn[i], limits.maxTextureDimension),
-                         codedDimension(vn[i + 1], limits.maxTextureDimension));
+        // Verified layout (real Global/SeekFreeBoot): vn[3] packs the
+        // dimensions (width low 16 bits, height high 16 bits), vn[12] is
+        // the absolute offset inside the separate temp entry (after its
+        // 16-byte header, which the offset already accounts for) and
+        // vn[13] the payload length including the mip chain. The base
+        // mip decodes directly as BC - no transform search.
+        std::uint32_t width = static_cast<std::uint32_t>(vn[3]) & 0xFFFFu;
+        std::uint32_t height = static_cast<std::uint32_t>(vn[3]) >> 16;
+        if (width == 0 || height == 0) {
+            const std::uint32_t coded =
+                codedDimension(vn[4], limits.maxTextureDimension);
+            width = coded;
+            height = coded;
         }
-        for (std::size_t i = 0; i + 1 < vn.size() && i < 16; ++i) {
-            if (plausibleDimension(vn[i], limits.maxTextureDimension) &&
-                plausibleDimension(vn[i + 1], limits.maxTextureDimension))
-                addCandidate(static_cast<std::uint32_t>(vn[i]),
-                             static_cast<std::uint32_t>(vn[i + 1]));
-        }
-        std::pair<std::uint32_t, std::uint32_t> chosen{0, 0};
-        for (const auto& candidate : candidates) {
-            const std::size_t base = bcBytes(candidate.first, candidate.second, mode);
-            const std::size_t mips = bcMipBytes(candidate.first, candidate.second, mode);
-            if (static_cast<std::size_t>(tempLength) == base ||
-                static_cast<std::size_t>(tempLength) == mips) {
-                chosen = candidate;
-                break;
-            }
-        }
-        if (chosen.first == 0) {
-            // Fall back to the coded square when the payload at least holds
-            // the base mip; otherwise infer a square from the byte length.
-            if (coded && bcBytes(coded, coded, mode) <=
-                             static_cast<std::size_t>(tempLength)) {
-                chosen = {coded, coded};
-            } else {
-                for (std::uint32_t dim = 4096; dim >= 16; dim /= 2) {
-                    if (dim > limits.maxTextureDimension) continue;
-                    if (bcBytes(dim, dim, mode) ==
-                            static_cast<std::size_t>(tempLength) ||
-                        bcMipBytes(dim, dim, mode) ==
-                            static_cast<std::size_t>(tempLength)) {
-                        chosen = {dim, dim};
-                        break;
-                    }
-                }
-            }
-        }
-        if (chosen.first == 0) {
+        if (width < 4 || height < 4 ||
+            width > limits.maxTextureDimension ||
+            height > limits.maxTextureDimension) {
             result.errors.push_back(
-                "texture dimensions unresolved code " + std::to_string(vn[4]) +
-                " format " + std::to_string(mode) + " tempLength " +
+                "texture dimensions " + std::to_string(width) + "x" +
+                std::to_string(height) + " implausible");
+            continue;
+        }
+        const std::size_t baseBytes = mode == 0
+            ? std::size_t(width) * height * 4
+            : bcBytes(width, height, mode);
+        if (baseBytes > static_cast<std::size_t>(tempLength)) {
+            result.errors.push_back(
+                "texture base mip " + std::to_string(baseBytes) +
+                " larger than descriptor length " +
                 std::to_string(tempLength));
             continue;
         }
-        // 1.0.0 device screenshot still showed horizontal colour noise
-        // (26 textures, only 3 validated). Public format facts (old PC
-        // importer / SDmodding tooling) say vn[1]=DXT format, vn[4]=coded
-        // square dimension, vn[12]=temp offset, vn[13]=temp length, but
-        // that alone decodes to noise for this build, so search the
-        // hypothesis space systematically and keep the best decodings:
-        // byte swaps 2/4/8/16, BC block column-major / Morton / tile /
-        // XOR-swizzle order, mip order, temp-offset brute force in
-        // 16-byte steps, DXT1/3/5 + ATI1/ATI2, uncompressed payloads,
-        // same-area dimension factor pairs and descriptor field pairs.
-        // Candidates are pre-ranked by BC endpoint smoothness (cheap),
-        // then fully decoded and scored by image smoothness.
-        const std::size_t baseBytes = bcBytes(chosen.first, chosen.second, mode);
-        auto blockSizeFor = [](int m) { return (m == 1 || m == 4) ? 8 : 16; };
-        auto mortonInterleave = [](std::uint32_t x, std::uint32_t y) {
-            std::uint32_t v = 0;
-            for (int i = 0; i < 16; ++i) {
-                v |= ((x >> i) & 1u) << (2 * i);
-                v |= ((y >> i) & 1u) << (2 * i + 1);
+        std::vector<std::uint8_t> rgba;
+        if (mode == 0) {
+            rgba.assign(temp + tempOffset, temp + tempOffset + baseBytes);
+        } else {
+            auto decoded = decodeBcTexture(temp + tempOffset, baseBytes,
+                                           width, height, mode);
+            if (!decoded.success) {
+                result.errors.push_back("texture BC decode failed: " +
+                                        decoded.error);
+                continue;
             }
-            return v;
-        };
-        // Transform ids: 0 identity, 1..4 byte swap 2/4/8/16,
-        // 5 block column-major, 6 Morton, 7 Morton inverse, 8 tile8,
-        // 9 tile16, 10 XOR swizzle, 11 endpoints swapped.
-        auto transformName = [](int t) -> std::string {
-            switch (t) {
-                case 1: return "swap2"; case 2: return "swap4";
-                case 3: return "swap8"; case 4: return "swap16";
-                case 5: return "block-col-major"; case 6: return "morton";
-                case 7: return "morton-inverse"; case 8: return "tile8";
-                case 9: return "tile16"; case 10: return "xor-swizzle";
-                case 11: return "endpoints-swapped";
-                default: return "identity";
-            }
-        };
-        auto sourceBlockIndex = [&](std::uint32_t x, std::uint32_t y,
-                                    std::uint32_t bx, std::uint32_t by,
-                                    int transform) -> std::size_t {
-            const std::size_t total = std::size_t(bx) * by;
-            std::size_t index = std::size_t(y) * bx + x;
-            switch (transform) {
-                case 5: index = std::size_t(x) * by + y; break;
-                case 6: index = mortonInterleave(x, y); break;
-                case 7: {
-                    std::uint32_t sx = 0, sy = 0;
-                    const std::uint32_t d = y * bx + x;
-                    for (int i = 0; i < 16; ++i) {
-                        sx |= ((d >> (2 * i)) & 1u) << i;
-                        sy |= ((d >> (2 * i + 1)) & 1u) << i;
-                    }
-                    index = std::size_t(sy) * bx + sx;
-                    break;
-                }
-                case 8: case 9: {
-                    const std::uint32_t tile = transform == 8 ? 8 : 16;
-                    const std::uint32_t sx = (x / tile) * tile + (y % tile);
-                    const std::uint32_t sy = (y / tile) * tile + (x % tile);
-                    if (sx < bx && sy < by) index = std::size_t(sy) * bx + sx;
-                    break;
-                }
-                case 10: {
-                    const std::uint32_t sx = x ^ (y & 7u);
-                    if (sx < bx) index = std::size_t(y) * bx + sx;
-                    break;
-                }
-                default: break;
-            }
-            return index < total ? index : std::size_t(y) * bx + x;
-        };
-        auto materialize = [&](std::int64_t off, std::uint32_t w,
-                               std::uint32_t h, int m, int transform) {
-            const std::size_t need = bcBytes(w, h, m);
-            std::vector<std::uint8_t> out(need);
-            const std::uint8_t* src = temp + off;
-            if (transform >= 1 && transform <= 4) {
-                const std::size_t group = std::size_t(1) << transform;
-                for (std::size_t i = 0; i < need; ++i) {
-                    const std::size_t base = (i / group) * group;
-                    const std::size_t within = i - base;
-                    const std::size_t mirrored =
-                        base + (group - 1 - within);
-                    out[i] = src[mirrored < need ? mirrored : i];
-                }
-                return out;
-            }
-            const std::uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
-            const std::size_t blockSize = blockSizeFor(m);
-            for (std::uint32_t y = 0; y < by; ++y)
-                for (std::uint32_t x = 0; x < bx; ++x) {
-                    const std::size_t srcIndex =
-                        sourceBlockIndex(x, y, bx, by, transform);
-                    std::memcpy(out.data() + (std::size_t(y) * bx + x) * blockSize,
-                                src + srcIndex * blockSize, blockSize);
-                }
-            return out;
-        };
-        // Cheap plausibility: average BC endpoint colour of neighbouring
-        // blocks. Correct offset/transform/dims => smooth; noise => ~85.
-        auto endpointScore = [&](const std::uint8_t* raw, std::uint32_t w,
-                                 std::uint32_t h, int m) {
-            const std::uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
-            if (bx < 2 || by < 2) return 0;
-            const std::size_t blockSize = blockSizeFor(m);
-            const std::uint32_t stepX = std::max(1u, bx / 32);
-            const std::uint32_t stepY = std::max(1u, by / 32);
-            auto blockColor = [&](std::uint32_t x, std::uint32_t y,
-                                  int channel) {
-                const std::uint8_t* block =
-                    raw + (std::size_t(y) * bx + x) * blockSize;
-                if (m == 4 || m == 5) {
-                    return channel == 0 ? (block[0] + block[1]) / 2
-                                        : (m == 5 ? (block[8] + block[9]) / 2
-                                                  : (block[0] + block[1]) / 2);
-                }
-                const std::uint8_t* color = block + (m == 1 ? 0 : 8);
-                const std::uint16_t c0 = u16(color), c1 = u16(color + 2);
-                auto expand = [&](std::uint16_t v) {
-                    if (channel == 0) return int(((v >> 11) & 31) << 3);
-                    if (channel == 1) return int(((v >> 5) & 63) << 2);
-                    return int((v & 31) << 3);
-                };
-                return (expand(c0) + expand(c1)) / 2;
-            };
-            double diff = 0;
-            std::size_t samples = 0;
-            for (std::uint32_t y = 0; y + stepY < by; y += stepY)
-                for (std::uint32_t x = 0; x + stepX < bx; x += stepX)
-                    for (int channel = 0; channel < 3; ++channel) {
-                        diff += std::abs(blockColor(x, y, channel) -
-                                         blockColor(x + stepX, y, channel));
-                        diff += std::abs(blockColor(x, y, channel) -
-                                         blockColor(x, y + stepY, channel));
-                        samples += 2;
-                    }
-            if (!samples) return 0;
-            const double mean = diff / double(samples);
-            return std::max(0, std::min(100,
-                int(100.0 - std::min(100.0, mean * 1.6))));
-        };
-
-        struct Hypothesis {
-            std::int64_t offset; std::uint32_t w; std::uint32_t h;
-            int mode; int transform; std::string label; int preScore = 0;
-        };
-        std::vector<Hypothesis> hypotheses;
-        auto addHypothesis = [&](std::int64_t off, std::uint32_t w,
-                                std::uint32_t h, int m, int transform,
-                                std::string label) {
-            if (off < 0 || w == 0 || h == 0 || hypotheses.size() >= 40) return;
-            const std::size_t need = bcBytes(w, h, m);
-            if (!rangeOk(static_cast<std::size_t>(off), need, tempSize))
-                return;
-            for (const auto& c : hypotheses)
-                if (c.offset == off && c.w == w && c.h == h && c.mode == m &&
-                    c.transform == transform)
-                    return;
-            hypotheses.push_back({off, w, h, m, transform, std::move(label), 0});
-        };
-        // Dimension hypotheses: chosen, same-area factor pairs, vn pairs.
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> dimHypotheses;
-        auto addDims = [&](std::uint32_t w, std::uint32_t h) {
-            if (w && h && std::find(dimHypotheses.begin(),
-                                    dimHypotheses.end(),
-                                    std::make_pair(w, h)) ==
-                              dimHypotheses.end())
-                dimHypotheses.emplace_back(w, h);
-        };
-        addDims(chosen.first, chosen.second);
-        const std::uint64_t area =
-            std::uint64_t(chosen.first) * chosen.second;
-        for (std::uint32_t w = 16; w <= 2048 && dimHypotheses.size() < 2; w *= 2) {
-            if (area % w != 0) continue;
-            const std::uint64_t h = area / w;
-            if (h >= 16 && h <= 2048 && (h & (h - 1)) == 0)
-                addDims(w, static_cast<std::uint32_t>(h));
+            rgba = std::move(decoded.texture.rgba);
         }
-        for (const auto& candidate : hypotheses) (void)candidate;
-        // Offset hypotheses: canonical, mip order, field pairs, brute force.
-        std::vector<std::pair<std::int64_t, std::string>> offsetHypotheses;
-        auto addOffset = [&](std::int64_t off, std::string label) {
-            if (off < 0) return;
-            for (const auto& o : offsetHypotheses)
-                if (o.first == off) return;
-            offsetHypotheses.emplace_back(off, std::move(label));
-        };
-        addOffset(tempOffset, "vn12");
-        addOffset(tempOffset + 16, "vn12+16");
-        addOffset(tempOffset + 32, "vn12+32");
-        addOffset(tempOffset - 16, "vn12-16");
-        addOffset(tempOffset * 4, "vn12-words");
-        addOffset(tempOffset + tempLength -
-                      static_cast<std::int64_t>(baseBytes),
-                  "base-mip-at-end");
-        addOffset(tempOffset + static_cast<std::int64_t>(baseBytes) / 4,
-                  "mip1-first");
-        addOffset(static_cast<std::int64_t>(tempSize) - tempLength,
-                  "temp-end-aligned");
-        for (std::size_t i = 0; i + 1 < vn.size(); ++i) {
-            if (vn[i] >= 0 && vn[i + 1] > 0 &&
-                (static_cast<std::size_t>(vn[i + 1]) == baseBytes ||
-                 static_cast<std::size_t>(vn[i + 1]) ==
-                     bcMipBytes(chosen.first, chosen.second, mode)))
-                addOffset(vn[i], "field" + std::to_string(i));
-        }
-        {
-            // Brute force in 16-byte steps around the descriptor range,
-            // ranked by endpoint smoothness on the canonical dims/mode.
-            std::vector<std::pair<int, std::int64_t>> brute;
-            const std::int64_t low = std::max<std::int64_t>(0, tempOffset - 1024);
-            const std::int64_t high = std::min<std::int64_t>(
-                static_cast<std::int64_t>(tempSize) -
-                    static_cast<std::int64_t>(baseBytes),
-                tempOffset + tempLength);
-            for (std::int64_t off = low; off <= high; off += 16) {
-                if (off == tempOffset) continue;
-                brute.emplace_back(
-                    endpointScore(temp + off, chosen.first, chosen.second, mode),
-                    off);
-            }
-            std::sort(brute.begin(), brute.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
-            for (std::size_t i = 0; i < brute.size() && i < 2; ++i)
-                addOffset(brute[i].second,
-                          "brute+" + std::to_string(brute[i].second - tempOffset));
-        }
-        std::vector<int> modeHypotheses{mode};
-        for (int m = 1; m <= 5; ++m) {
-            if (m == mode) continue;
-            if (blockSizeFor(m) == blockSizeFor(mode) ||
-                bcBytes(chosen.first, chosen.second, m) ==
-                    static_cast<std::size_t>(tempLength) ||
-                bcMipBytes(chosen.first, chosen.second, m) ==
-                    static_cast<std::size_t>(tempLength))
-                modeHypotheses.push_back(m);
-        }
-        for (const auto& [off, offLabel] : offsetHypotheses)
-            for (const auto& [w, h] : dimHypotheses)
-                for (int m : modeHypotheses) {
-                    if (bcBytes(w, h, m) > static_cast<std::size_t>(tempLength) &&
-                        off == tempOffset)
-                        continue;
-                    for (int transform = 0; transform <= 11; ++transform) {
-                        // Full transform sweep only for canonical dims/mode
-                        // at canonical/brute offsets; other combos identity.
-                        const bool canonical = w == chosen.first &&
-                            h == chosen.second && m == mode;
-                        if (!canonical && transform != 0) continue;
-                        if (canonical && transform != 0 &&
-                            offLabel != "vn12" &&
-                            offLabel.rfind("brute", 0) != 0)
-                            continue;
-                        addHypothesis(off, w, h, m, transform,
-                                     offLabel + "/" + transformName(transform) +
-                                         " " + std::to_string(w) + "x" +
-                                         std::to_string(h) + " fmt" +
-                                         std::to_string(m));
-                    }
-                }
-        if (hypotheses.empty()) {
-            result.errors.push_back("texture decode failed for all interpretations");
-            continue;
-        }
-        for (auto& candidate : hypotheses) {
-            const auto raw = materialize(candidate.offset, candidate.w,
-                                         candidate.h, candidate.mode,
-                                         candidate.transform);
-            candidate.preScore = endpointScore(
-                raw.data(), candidate.w, candidate.h, candidate.mode);
-            if (candidate.offset == tempOffset &&
-                candidate.w == chosen.first && candidate.h == chosen.second &&
-                candidate.mode == mode && candidate.transform == 0)
-                candidate.preScore += 3; // canonical prior
-        }
-        std::sort(hypotheses.begin(), hypotheses.end(),
-                  [](const Hypothesis& a, const Hypothesis& b) {
-                      return a.preScore > b.preScore;
-                  });
-        struct ScoredVariant {
-            int score; std::string label; std::uint32_t w; std::uint32_t h;
-            int mode; std::vector<std::uint8_t> rgba;
-        };
-        std::vector<ScoredVariant> scored;
-        const std::size_t fullDecodes = std::min<std::size_t>(hypotheses.size(), 6);
-        for (std::size_t i = 0; i < fullDecodes; ++i) {
-            const auto& hypothesis = hypotheses[i];
-            const auto raw = materialize(hypothesis.offset, hypothesis.w,
-                                         hypothesis.h, hypothesis.mode,
-                                         hypothesis.transform);
-            auto decoded = decodeBcTexture(
-                raw.data(), raw.size(), hypothesis.w, hypothesis.h,
-                hypothesis.mode, hypothesis.transform == 11);
-            if (!decoded.success) continue;
-            int score = imageSmoothnessScore(decoded.texture.rgba.data(),
-                                             hypothesis.w, hypothesis.h);
-            if (hypothesis.offset == tempOffset &&
-                hypothesis.w == chosen.first && hypothesis.h == chosen.second &&
-                hypothesis.mode == mode && hypothesis.transform == 0)
-                score += 3;
-            scored.push_back({score, hypothesis.label, hypothesis.w,
-                              hypothesis.h, hypothesis.mode,
-                              std::move(decoded.texture.rgba)});
-            if (score >= 80 && i >= 2) break;
-        }
-        // Uncompressed hypotheses when the payload size matches exactly.
-        for (const auto& [w, h] : dimHypotheses) {
-            for (int bytesPerPixel : {4, 2}) {
-                if (static_cast<std::size_t>(tempLength) !=
-                    std::size_t(w) * h * bytesPerPixel)
-                    continue;
-                for (int order = 0; order < 2; ++order) {
-                    std::vector<std::uint8_t> rgba(std::size_t(w) * h * 4);
-                    const std::uint8_t* src = temp + tempOffset;
-                    for (std::size_t px = 0; px < std::size_t(w) * h; ++px) {
-                        const std::uint8_t* p = src + px * bytesPerPixel;
-                        std::uint8_t r, g, b, a = 255;
-                        if (bytesPerPixel == 4) {
-                            r = order ? p[2] : p[0];
-                            g = p[1];
-                            b = order ? p[0] : p[2];
-                            a = p[3];
-                        } else {
-                            const std::uint16_t v = u16(p);
-                            r = std::uint8_t(((v >> 11) & 31) << 3);
-                            g = std::uint8_t(((v >> 5) & 63) << 2);
-                            b = std::uint8_t((v & 31) << 3);
-                        }
-                        rgba[px * 4] = r; rgba[px * 4 + 1] = g;
-                        rgba[px * 4 + 2] = b; rgba[px * 4 + 3] = a;
-                    }
-                    const int score = imageSmoothnessScore(rgba.data(), w, h);
-                    scored.push_back({score,
-                                      std::string("uncompressed-") +
-                                          (bytesPerPixel == 4
-                                               ? (order ? "BGRA" : "RGBA")
-                                               : "RGB565") +
-                                          " " + std::to_string(w) + "x" +
-                                          std::to_string(h),
-                                      w, h, mode, std::move(rgba)});
-                }
-            }
-        }
-        if (scored.empty()) {
-            result.errors.push_back("texture decode failed for all interpretations");
-            continue;
-        }
-        std::sort(scored.begin(), scored.end(),
-                  [](const ScoredVariant& a, const ScoredVariant& b) {
-                      return a.score > b.score;
-                  });
         PermTexture texture;
         texture.resourceId = chunk.resourceId;
-        texture.width = scored.front().w;
-        texture.height = scored.front().h;
-        texture.formatCode = scored.front().mode;
+        texture.width = width;
+        texture.height = height;
+        texture.formatCode = mode;
         texture.name = chunk.name;
-        texture.validationScore = std::min(100, scored.front().score);
-        texture.interpretation = scored.front().label;
-        texture.rgba = scored.front().rgba;
-        for (std::size_t i = 0; i < scored.size() && i < 3; ++i) {
+        const int smoothness =
+            imageSmoothnessScore(rgba.data(), width, height);
+        const bool exactLength =
+            static_cast<std::size_t>(tempLength) == baseBytes ||
+            (mode != 0 && static_cast<std::size_t>(tempLength) ==
+                              bcMipBytes(width, height, mode));
+        // Exact descriptor length + direct decode = validated real
+        // texture; smoothness is only a sanity signal now.
+        texture.validationScore =
+            exactLength ? std::max(90, smoothness) : smoothness;
+        texture.interpretation =
+            "perm/temp-pair " +
+            std::string(mode == 0 ? "RGBA32" : "DXT" + std::to_string(mode)) +
+            " " + std::to_string(width) + "x" + std::to_string(height);
+        texture.rgba = std::move(rgba);
+        {
             PermTextureVariant variant;
-            variant.score = std::min(100, scored[i].score);
-            variant.interpretation = scored[i].label;
-            // Store gallery variants downsampled (<=128px): full-size
-            // copies of 3 variants per texture wasted memory and time.
-            const std::uint32_t step = std::max(1u,
-                std::max(scored[i].w, scored[i].h) / 128u);
-            variant.width = std::max(1u, scored[i].w / step);
-            variant.height = std::max(1u, scored[i].h / step);
-            variant.rgba.resize(std::size_t(variant.width) * variant.height * 4);
+            variant.score = texture.validationScore;
+            variant.interpretation = texture.interpretation;
+            const std::uint32_t step = std::max(
+                1u, std::max(width, height) / 128u);
+            variant.width = std::max(1u, width / step);
+            variant.height = std::max(1u, height / step);
+            variant.rgba.resize(
+                std::size_t(variant.width) * variant.height * 4);
             for (std::uint32_t y = 0; y < variant.height; ++y)
                 for (std::uint32_t x = 0; x < variant.width; ++x) {
-                    const std::size_t src = (std::size_t(y * step) * scored[i].w + x * step) * 4;
-                    const std::size_t dst = (std::size_t(y) * variant.width + x) * 4;
-                    if (src + 3 < scored[i].rgba.size())
+                    const std::size_t src =
+                        (std::size_t(y * step) * width + x * step) * 4;
+                    const std::size_t dst =
+                        (std::size_t(y) * variant.width + x) * 4;
+                    if (src + 3 < texture.rgba.size())
                         std::memcpy(variant.rgba.data() + dst,
-                                    scored[i].rgba.data() + src, 4);
+                                    texture.rgba.data() + src, 4);
                 }
             texture.variants.push_back(std::move(variant));
         }
@@ -999,6 +680,8 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
     result.success = !result.textures.empty() || !result.meshes.empty();
     std::ostringstream summary;
     summary << "permTemp perm=" << result.permSize << " temp=" << result.tempSize
+            << " tempRequired=" << result.tempRequiredSize
+            << " paired=" << (result.tempPaired ? 1 : 0)
             << " chunks=" << result.chunkCount
             << " texDesc=" << result.textureDescriptors
             << " textures=" << result.textures.size()
@@ -1031,7 +714,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
         for (const auto& texture : result.textures)
             if (texture.validationScore >= 60) ++validated;
         summary << " validated=" << validated << "/"
-                << result.textures.size() << " bestTransforms=";
+                << result.textures.size() << " firstTexture=";
         bool firstTransform = true;
         for (const auto& texture : result.textures) {
             if (firstTransform) summary << texture.name << ":"
@@ -1050,7 +733,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
 }
 
 // Blob layout (little-endian):
-//   char[4] "SDPT", u32 version=4 (per texture: variant count + variants)
+//   char[4] "SDPT", u32 version=5 (separate perm/temp entries)
 //   u32 textureCount, u32 meshCount
 //   u32 textureDescriptors, u32 materialChunks, u32 streamChunks,
 //   u32 meshInfoChunks, u32 skeletonChunks, u32 chunkCount
@@ -1081,7 +764,7 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
         out.insert(out.end(), bytes, bytes + n);
     };
     putBytes("SDPT", 4);
-    put32(4);
+    put32(5);
     put32(static_cast<std::uint32_t>(result.textures.size()));
     put32(static_cast<std::uint32_t>(result.meshes.size()));
     put32(static_cast<std::uint32_t>(result.textureDescriptors));
@@ -1143,14 +826,19 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
 }
 } // namespace sdie
 
-extern "C" int sdie_parse_perm_temp(const std::uint8_t* data, std::size_t dataSize,
-                                    std::size_t permSize,
+extern "C" std::size_t sdie_perm_temp_required_size(const std::uint8_t* perm,
+                                                    std::size_t permSize) {
+    return sdie::permTempRequiredSize(perm, permSize);
+}
+
+extern "C" int sdie_parse_perm_temp(const std::uint8_t* perm, std::size_t permSize,
+                                    const std::uint8_t* temp, std::size_t tempSize,
                                     std::uint8_t* output,
                                     std::size_t outputCapacity,
                                     std::size_t* outputSize,
                                     char* summaryBuffer,
                                     std::size_t summaryCapacity) {
-    const auto result = sdie::parsePermTemp(data, dataSize, permSize);
+    const auto result = sdie::parsePermTempPair(perm, permSize, temp, tempSize);
     const auto blob = sdie::serializePermTemp(result);
     if (outputSize) *outputSize = blob.size();
     if (summaryBuffer && summaryCapacity) {

@@ -195,7 +195,7 @@ struct ContentView: View {
     private var textureGallery: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Real textures — best 3 transformations each (score >= 60 = validated)")
+                Text("Real textures from perm/temp pairs (score >= 90 = exact decode)")
                     .font(.headline)
                 Spacer()
                 Button("Close") { isTextureGalleryVisible = false }
@@ -207,7 +207,7 @@ struct ContentView: View {
                         VStack(spacing: 4) {
                             Text(texture.name.isEmpty ? texture.format : texture.name)
                                 .font(.caption.bold()).lineLimit(2)
-                            ForEach(Array(texture.variants.prefix(3).enumerated()),
+                            ForEach(Array(texture.variants.prefix(1).enumerated()),
                                     id: \.offset) { _, variant in
                                 VStack(spacing: 2) {
                                     if let image = uiImage(
@@ -219,7 +219,7 @@ struct ContentView: View {
                                             .interpolation(.none)
                                             .aspectRatio(contentMode: .fit)
                                             .frame(height: 84)
-                                            .border(variant.score >= 60
+                                            .border(variant.score >= 90
                                                 ? Color.green : Color.red,
                                                 width: 3)
                                     }
@@ -305,6 +305,8 @@ struct ContentView: View {
             let name = $0.name.uppercased()
             return name.contains("WEI") || name.contains("SHEN") ||
                 name.contains("PLAYER") || name.contains("HERO")
+        } ?? meshes.first {
+            $0.name.uppercased().contains("ULTRALOWPED")
         } ?? meshes.first {
             $0.archivePath.lowercased().contains("characters") &&
             $0.name.uppercased().contains("SKIN")
