@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 7 (version 0.8.0, build 13) provides:
+Milestone 8 (version 0.9.0, build 14) provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -73,8 +73,16 @@ Milestone 7 (version 0.8.0, build 13) provides:
   The diagnostic panel stays available via the Game Data button.
 - Chunk-tree analysis of decompressed payloads: nested chunk parsing
   with type-ID statistics and vertex/index model-candidate heuristics
-  in the diagnostic report. Candidates are reported, not claimed as
-  extracted original models
+  in the diagnostic report
+- Perm/temp extraction (Milestone 8): decompressed entries split at
+  `loadOffset` into perm (chunk/resource headers) and temp (texture
+  payload). Texture descriptors (`0xCDBFA090`, DXT1/3/5) decode from temp
+  into Metal textures; material (`0xF5F8516F`), stream (`0x7A971479`) and
+  mesh-info (`0x6DF963B3`) chunks yield real submeshes with UVs and
+  diffuse-texture mapping, rendered normalized on a pedestal in the test
+  zone. The zone also gained NPCs, a driving car, Punch with hit
+  feedback, a minimap with target marker and a Day/Night toggle.
+  See `docs/MILESTONE-8.md`
 - CMake/Xcode project generation
 - GitHub Actions workflow for an unsigned device IPA and simulator app
 

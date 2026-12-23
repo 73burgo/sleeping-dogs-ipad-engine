@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.8.0";
+    return "0.9.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 7: Playable test zone with real extracted textures";
+    return "Milestone 8: Real perm/temp textures and meshes";
 }
 
 } // namespace sdie

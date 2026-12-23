@@ -10,6 +10,12 @@ final class PlayableInputModel: ObservableObject {
     @Published var isRunning = false
     @Published var jumpPressed = false
     @Published var interactPressed = false
+    @Published var punchPressed = false
+    @Published var isNight = false
+    @Published var npcPositions: [SIMD3<Float>] = []
+    @Published var carPosition = SIMD3<Float>(-2.5, 0, -30)
+    @Published var targetPosition = SIMD3<Float>(8, 0, -18)
+    @Published var hitFlash = false
     @Published var cameraYaw: Float = 0.6
     @Published var cameraPitch: Float = 0.42
     @Published var cameraDistance: Float = 9
@@ -25,6 +31,7 @@ final class PlayableInputModel: ObservableObject {
 /// stylized capsule figure, not an original model.
 struct PlayableGameView: UIViewRepresentable {
     let textures: [RealTexturePreview]
+    var meshes: [RealMesh] = []
     let input: PlayableInputModel
 
     func makeCoordinator() -> Coordinator { Coordinator(input: input) }
@@ -40,11 +47,13 @@ struct PlayableGameView: UIViewRepresentable {
         view.isPaused = false
         view.enableSetNeedsDisplay = false
         context.coordinator.setTextures(textures)
+        context.coordinator.setMeshes(meshes)
         return view
     }
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.setTextures(textures)
+        context.coordinator.setMeshes(meshes)
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -55,6 +64,13 @@ struct PlayableGameView: UIViewRepresentable {
         private var depthState: MTLDepthStencilState?
         private var metalTextures: [MTLTexture] = []
         private var textureKey = ""
+        private var realMeshes: [RealMesh] = []
+        private var meshKey = ""
+        private var elapsed: Float = 0
+        private var punchTime: Float = -10
+        private var wasPunchPressed = false
+        private var npcKnockback: [Float] = [0, 0, 0, 0]
+        private var carZ: Float = -34
         private var vertexBuffers: [MTLBuffer] = []
         private var bufferIndex = 0
         private let semaphore = DispatchSemaphore(value: 3)
@@ -159,7 +175,7 @@ struct PlayableGameView: UIViewRepresentable {
 
             for _ in 0..<3 {
                 if let buffer = device.makeBuffer(
-                    length: 48 * 60_000, options: .storageModeShared) {
+                    length: 48 * 260_000, options: .storageModeShared) {
                     vertexBuffers.append(buffer)
                 }
             }
@@ -174,7 +190,7 @@ struct PlayableGameView: UIViewRepresentable {
             guard key != textureKey, let device else { return }
             textureKey = key
             var uploaded: [MTLTexture] = []
-            for preview in previews.prefix(12) {
+            for preview in previews.prefix(24) {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: preview.bc7Data != nil ? .bc7_rgbaUnorm : .rgba8Unorm,
                     width: preview.width, height: preview.height,
@@ -212,6 +228,15 @@ struct PlayableGameView: UIViewRepresentable {
             metalTextures = uploaded
         }
 
+        func setMeshes(_ meshes: [RealMesh]) {
+            let key = meshes.map {
+                "\($0.archivePath)#\($0.entryIndex)#\($0.vertexCount)#\($0.indices.count)"
+            }.joined(separator: "|")
+            guard key != meshKey else { return }
+            meshKey = key
+            realMeshes = meshes
+        }
+
         private func makeSolidTexture(red: UInt8, green: UInt8, blue: UInt8) -> MTLTexture? {
             guard let device else { return nil }
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -232,16 +257,16 @@ struct PlayableGameView: UIViewRepresentable {
             func tex(_ index: Int) -> Int { index % count }
             var boxes: [Box] = []
             // Ground, road and sidewalks.
-            boxes.append(Box(center: SIMD3(0, -0.25, 0), size: SIMD3(64, 0.5, 64),
+            boxes.append(Box(center: SIMD3(0, -0.25, 0), size: SIMD3(110, 0.5, 110),
                              texture: tex(0), color: SIMD4(0.55, 0.58, 0.6, 1),
                              solid: false, uvScale: 16))
-            boxes.append(Box(center: SIMD3(0, 0.02, 0), size: SIMD3(10, 0.08, 64),
+            boxes.append(Box(center: SIMD3(0, 0.02, 0), size: SIMD3(10, 0.08, 110),
                              texture: tex(1), color: SIMD4(0.22, 0.22, 0.25, 1),
                              solid: false, uvScale: 10))
-            boxes.append(Box(center: SIMD3(-7, 0.06, 0), size: SIMD3(4, 0.12, 64),
+            boxes.append(Box(center: SIMD3(-7, 0.06, 0), size: SIMD3(4, 0.12, 110),
                              texture: tex(2), color: SIMD4(0.75, 0.72, 0.68, 1),
                              solid: false, uvScale: 12))
-            boxes.append(Box(center: SIMD3(7, 0.06, 0), size: SIMD3(4, 0.12, 64),
+            boxes.append(Box(center: SIMD3(7, 0.06, 0), size: SIMD3(4, 0.12, 110),
                              texture: tex(2), color: SIMD4(0.75, 0.72, 0.68, 1),
                              solid: false, uvScale: 12))
             // Buildings on both sides with gaps/alleys.
@@ -258,6 +283,30 @@ struct PlayableGameView: UIViewRepresentable {
                     texture: tex(index + 1),
                     color: SIMD4(0.9, 0.85, 0.8, 1), uvScale: 3))
             }
+            // Cross street and extra blocks for a larger zone.
+            boxes.append(Box(center: SIMD3(0, 0.03, -18), size: SIMD3(90, 0.08, 9),
+                             texture: tex(1), color: SIMD4(0.3, 0.3, 0.33, 1),
+                             solid: false, uvScale: 12))
+            for index in 0..<8 {
+                let x = Float(index) * 13 - 45
+                if abs(x) < 12 { continue }
+                boxes.append(Box(center: SIMD3(x, 7, -30),
+                                 size: SIMD3(11, 14 + Float(index % 3) * 4, 11),
+                                 texture: tex(index + 2),
+                                 color: SIMD4(0.95, 0.9, 0.85, 1), uvScale: 3))
+                boxes.append(Box(center: SIMD3(x, 6, 38),
+                                 size: SIMD3(11, 12 + Float(index % 4) * 3, 11),
+                                 texture: tex(index + 4),
+                                 color: SIMD4(0.9, 0.88, 0.84, 1), uvScale: 3))
+            }
+            // Target marker pillar.
+            boxes.append(Box(center: SIMD3(8, 3, -18), size: SIMD3(0.5, 6, 0.5),
+                             texture: tex(3), color: SIMD4(1.6, 1.2, 0.2, 1),
+                             solid: false))
+            // Real-model pedestal.
+            boxes.append(Box(center: SIMD3(0, 0.25, -14), size: SIMD3(8, 0.5, 8),
+                             texture: tex(2), color: SIMD4(0.8, 0.8, 0.85, 1),
+                             solid: false, uvScale: 2))
             // Signs, awnings and props.
             for index in 0..<6 {
                 let side: Float = index % 2 == 0 ? -9.8 : 9.8
@@ -305,7 +354,49 @@ struct PlayableGameView: UIViewRepresentable {
             return boxes
         }
 
+        private func npcPosition(_ index: Int) -> SIMD3<Float> {
+            // Deterministic sidewalk loops.
+            let speed: Float = 1.1 + Float(index) * 0.23
+            let phase = elapsed * speed + Float(index) * 17
+            let span: Float = 72
+            let t = phase.truncatingRemainder(dividingBy: span * 2)
+            let z = t < span ? -36 + t : 36 - (t - span)
+            let x: Float = index % 2 == 0 ? -6.8 : 6.8
+            return SIMD3(x + npcKnockback[index], 0, z)
+        }
+
         private func update(dt: Float) {
+            elapsed += dt
+            carZ += dt * 11
+            if carZ > 52 { carZ = -52 }
+            // Simple car collision: push the player aside.
+            if abs(player.x + 2.5) < 1.6 && abs(player.z - carZ) < 2.6 && player.y < 1 {
+                player.x = player.x < -2.5 ? -4.4 : -0.6
+                input.infoText = "Watch the traffic!"
+            }
+            if input.punchPressed && !wasPunchPressed {
+                punchTime = elapsed
+                var hit = false
+                for index in 0..<4 {
+                    let npc = npcPosition(index)
+                    if simd_length(SIMD2(player.x - npc.x, player.z - npc.z)) < 1.9 {
+                        npcKnockback[index] += npc.x >= player.x ? 1.6 : -1.6
+                        hit = true
+                    }
+                }
+                input.hitFlash = true
+                input.infoText = hit ? "Punch landed! NPC knocked back."
+                                     : "Punch! Move close to an NPC."
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [input] in
+                    input.hitFlash = false
+                }
+            }
+            wasPunchPressed = input.punchPressed
+            for index in npcKnockback.indices {
+                npcKnockback[index] *= max(0, 1 - dt * 2.5)
+            }
+            input.npcPositions = (0..<4).map { npcPosition($0) }
+            input.carPosition = SIMD3(-2.5, 0, carZ)
             var move = SIMD2<Float>(Float(input.joystick.dx), Float(input.joystick.dy))
             var running = input.isRunning
             var jump = input.jumpPressed
@@ -348,8 +439,8 @@ struct PlayableGameView: UIViewRepresentable {
                 grounded = true
             }
             // Collision: circle vs solid AABBs, world bounds.
-            player.x = min(28, max(-28, player.x))
-            player.z = min(30, max(-30, player.z))
+            player.x = min(42, max(-42, player.x))
+            player.z = min(48, max(-48, player.z))
             for box in sceneBoxes() where box.solid && box.size.y > 0.4 {
                 let half = box.size / 2
                 let closestX = min(max(player.x, box.center.x - half.x), box.center.x + half.x)
@@ -467,7 +558,125 @@ struct PlayableGameView: UIViewRepresentable {
                               texture: texture % count, color: color, solid: false),
                           rotationY: facing, into: &batches)
             }
+            // Walking NPCs (stylized figures with real textures).
+            for index in 0..<4 {
+                let npc = npcPosition(index)
+                let walkBob = abs(sin(elapsed * 6 + Float(index))) * 0.08
+                let knocked = abs(npcKnockback[index]) > 0.4
+                let torsoColor: SIMD4<Float> = [
+                    SIMD4(0.2, 0.4, 0.9, 1), SIMD4(0.9, 0.7, 0.2, 1),
+                    SIMD4(0.3, 0.8, 0.4, 1), SIMD4(0.8, 0.3, 0.7, 1)][index]
+                let parts: [(SIMD3<Float>, SIMD3<Float>, SIMD4<Float>)] = [
+                    (SIMD3(-0.16, 0.4, 0), SIMD3(0.26, 0.8, 0.3), SIMD4(0.2, 0.2, 0.25, 1)),
+                    (SIMD3(0.16, 0.4, 0), SIMD3(0.26, 0.8, 0.3), SIMD4(0.2, 0.2, 0.25, 1)),
+                    (SIMD3(0, 1.15 + walkBob, 0), SIMD3(0.68, 0.85, 0.4), torsoColor),
+                    (SIMD3(0, 1.82 + walkBob, 0), SIMD3(0.44, 0.48, 0.44), SIMD4(0.9, 0.68, 0.52, 1)),
+                ]
+                for (offset, size, color) in parts {
+                    appendBox(Box(center: npc + offset + SIMD3(0, knocked ? -0.25 : 0, 0),
+                                  size: size, texture: (index + 2) % count,
+                                  color: color, solid: false),
+                              rotationY: knocked ? 0.7 : 0, into: &batches)
+                }
+            }
+            // Driving car on the road.
+            let carCenter = SIMD3<Float>(-2.5, 0, carZ)
+            appendBox(Box(center: carCenter + SIMD3(0, 0.55, 0),
+                          size: SIMD3(1.9, 0.7, 4.4), texture: 1 % count,
+                          color: SIMD4(0.85, 0.15, 0.12, 1), solid: false),
+                      into: &batches)
+            appendBox(Box(center: carCenter + SIMD3(0, 1.15, -0.2),
+                          size: SIMD3(1.7, 0.6, 2.2), texture: 2 % count,
+                          color: SIMD4(0.15, 0.2, 0.3, 1), solid: false),
+                      into: &batches)
+            for wheelX: Float in [-0.85, 0.85] {
+                for wheelZ: Float in [-1.5, 1.5] {
+                    appendBox(Box(center: carCenter + SIMD3(wheelX, 0.32, wheelZ),
+                                  size: SIMD3(0.3, 0.64, 0.64), texture: 0,
+                                  color: SIMD4(0.08, 0.08, 0.08, 1), solid: false),
+                              into: &batches)
+                }
+            }
+            // Punch arm swing.
+            let punchPhase = elapsed - punchTime
+            if punchPhase >= 0 && punchPhase < 0.35 {
+                let reach = sin(punchPhase / 0.35 * Float.pi) * 0.9
+                let forward = SIMD3<Float>(sin(facing), 0, cos(facing))
+                appendBox(Box(center: player + SIMD3(0, 1.35, 0) + forward * (0.5 + reach),
+                              size: SIMD3(0.24, 0.24, 0.7), texture: 3 % count,
+                              color: SIMD4(0.95, 0.75, 0.55, 1), solid: false),
+                          rotationY: facing, into: &batches)
+            }
+            appendRealMeshes(into: &batches)
             return batches
+        }
+
+        /// Renders extracted original submeshes on the pedestal, normalized
+        /// to a 6 m footprint and slowly rotating, with their real diffuse
+        /// texture when material mapping succeeded.
+        private func appendRealMeshes(into batches: inout [Int: [Vertex]]) {
+            guard !realMeshes.isEmpty else { return }
+            var boundsMin = realMeshes[0].boundsMin
+            var boundsMax = realMeshes[0].boundsMax
+            for mesh in realMeshes {
+                boundsMin = simd_min(boundsMin, mesh.boundsMin)
+                boundsMax = simd_max(boundsMax, mesh.boundsMax)
+            }
+            let extent = boundsMax - boundsMin
+            let maxExtent = max(extent.x, max(extent.y, extent.z))
+            guard maxExtent > 0.0001 else { return }
+            let scale = 6.0 / maxExtent
+            let center = (boundsMin + boundsMax) / 2
+            let angle = elapsed * 0.35
+            let cosA = cos(angle)
+            let sinA = sin(angle)
+            let origin = SIMD3<Float>(0, 0.5 + (center.y - boundsMin.y) * scale, -14)
+            for mesh in realMeshes {
+                let textureIndex = mesh.textureIndex >= 0
+                    ? min(mesh.textureIndex, metalTextures.count - 1) : 0
+                var floats = [Float](
+                    repeating: 0, count: mesh.vertexData.count / 4)
+                _ = floats.withUnsafeMutableBytes { destination in
+                    mesh.vertexData.copyBytes(to: destination)
+                }
+                guard floats.count >= mesh.vertexCount * 8 else { continue }
+                func vertex(_ index: UInt32) -> Vertex? {
+                    let base = Int(index) * 8
+                    guard base + 7 < floats.count else { return nil }
+                    let local = SIMD3<Float>(floats[base], floats[base + 1],
+                                             floats[base + 2]) - center
+                    let scaled = local * scale
+                    let rotated = SIMD3<Float>(
+                        scaled.x * cosA + scaled.z * sinA,
+                        scaled.y,
+                        -scaled.x * sinA + scaled.z * cosA)
+                    let normal = SIMD3<Float>(floats[base + 5], floats[base + 6],
+                                              floats[base + 7])
+                    let rotatedNormal = SIMD3<Float>(
+                        normal.x * cosA + normal.z * sinA, normal.y,
+                        -normal.x * sinA + normal.z * cosA)
+let position = origin + rotated
+                    return Vertex(
+                        px: position.x, py: position.y, pz: position.z,
+                        nx: rotatedNormal.x, ny: rotatedNormal.y,
+                        nz: rotatedNormal.z,
+                        u: floats[base + 3], v: 1 - floats[base + 4],
+                        r: 1, g: 1, b: 1, a: 1)
+                }
+                var triangle: [Vertex] = []
+                triangle.reserveCapacity(3)
+                for index in mesh.indices {
+                    if let vertex = vertex(index) {
+                        triangle.append(vertex)
+                    } else {
+                        triangle.removeAll()
+                    }
+                    if triangle.count == 3 {
+                        batches[textureIndex, default: []].append(contentsOf: triangle)
+                        triangle.removeAll(keepingCapacity: true)
+                    }
+                }
+            }
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -535,9 +744,14 @@ struct PlayableGameView: UIViewRepresentable {
             let viewMatrix = lookAt(
                 eye: target + cameraOffset, center: target,
                 up: SIMD3<Float>(0, 1, 0))
+            view.clearColor = input.isNight
+                ? MTLClearColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1)
+                : MTLClearColor(red: 0.35, green: 0.55, blue: 0.75, alpha: 1)
             var uniforms = Uniforms(
                 mvp: projection * viewMatrix,
-                lightDirection: simd_normalize(SIMD3<Float>(-0.4, 0.85, 0.35)))
+                lightDirection: simd_normalize(input.isNight
+                    ? SIMD3<Float>(0.3, 0.9, -0.2)
+                    : SIMD3<Float>(-0.4, 0.85, 0.35)))
 
             guard let commandBuffer = queue.makeCommandBuffer(),
                   let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)

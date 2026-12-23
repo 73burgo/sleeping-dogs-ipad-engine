@@ -5,6 +5,7 @@
 #include "sdie/FrameStats.hpp"
 #include "sdie/GameDataInventory.hpp"
 #include "sdie/Math.hpp"
+#include "sdie/PermTemp.hpp"
 #include "sdie/Qcmp.hpp"
 #include "sdie/ResourceSignature.hpp"
 #include "sdie/WorldStreaming.hpp"
@@ -148,7 +149,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.8.0", "engine version is 0.8.0");
+    passed &= check(sdie::engineVersion() == "0.9.0", "engine version is 0.9.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -990,6 +991,136 @@ int main() {
             sdie::parseChunkTree(hugeIndexChunk.data(), hugeIndexChunk.size());
         passed &= check(hugeIndexTree.success && hugeIndexTree.indexCandidateCount == 0,
                         "implausible max index is not an index candidate");
+    }
+
+
+    // --- Perm/temp synthetic fixture (no game data) ---
+    {
+        auto resourceChunk = [](std::uint32_t type, std::uint32_t resourceId,
+                                const std::vector<std::uint8_t>& fields) {
+            std::vector<std::uint8_t> payload;
+            for (int i = 0; i < 7; ++i)
+                appendLe32(payload, i == 3 ? resourceId : 0);
+            const char name[36] = "synthetic";
+            payload.insert(payload.end(), name, name + 36);
+            payload.insert(payload.end(), fields.begin(), fields.end());
+            return makeChunk(type, payload);
+        };
+        auto words = [](const std::vector<std::int32_t>& values) {
+            std::vector<std::uint8_t> bytes;
+            for (auto value : values)
+                appendLe32(bytes, static_cast<std::uint32_t>(value));
+            return bytes;
+        };
+        std::vector<std::uint8_t> perm;
+        // Material 77 -> diffuse texture 42.
+        {
+            auto fields = words({0, 0, 0, 0, 1, 0, 0, 0});
+            auto slot = words({static_cast<std::int32_t>(0xDCE06689U),
+                               0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0});
+            fields.insert(fields.end(), slot.begin(), slot.end());
+            auto chunk = resourceChunk(0xF5F8516FU, 77, fields);
+            perm.insert(perm.end(), chunk.begin(), chunk.end());
+        }
+        // Streams: vertex 10 (stride 16, int16 scaled), uv 11, index 12.
+        auto streamChunk = [&](std::uint32_t id, std::int32_t stride,
+                               std::int32_t count,
+                               const std::vector<std::uint8_t>& data) {
+            std::vector<std::int32_t> header(32, 0);
+            header[3] = stride;
+            header[4] = count;
+            auto fields = words(header);
+            fields.insert(fields.end(), data.begin(), data.end());
+            auto chunk = resourceChunk(0x7A971479U, id, fields);
+            perm.insert(perm.end(), chunk.begin(), chunk.end());
+        };
+        std::vector<std::uint8_t> vertexData;
+        const std::int16_t positions[3][3] = {{0, 0, 0}, {16384, 0, 0}, {0, 16384, 0}};
+        for (auto& position : positions) {
+            for (auto component : position) {
+                const auto raw = static_cast<std::uint16_t>(component);
+                vertexData.push_back(static_cast<std::uint8_t>(raw));
+                vertexData.push_back(static_cast<std::uint8_t>(raw >> 8));
+            }
+            vertexData.insert(vertexData.end(), 10, 0);
+        }
+        streamChunk(10, 16, 3, vertexData);
+        std::vector<std::uint8_t> uvData;
+        for (int i = 0; i < 3; ++i) {
+            uvData.insert(uvData.end(), {0, 0, 0, 0x3C}); // half 0, half 1
+        }
+        streamChunk(11, 4, 3, uvData);
+        streamChunk(12, 2, 3, {0, 0, 1, 0, 2, 0});
+        // MeshInfo: one mesh, material 77, streams 12/10/11, one triangle.
+        {
+            std::vector<std::int32_t> fields(15 + 17, 0);
+            fields[15 + 1] = 1;
+            auto bytes = words(fields);
+            appendLe32(bytes, 4); // offset to entry after the offset list
+            std::vector<std::int32_t> entry(36, 0);
+            entry[3] = 77;
+            entry[11] = 12;
+            entry[15] = 10;
+            entry[23] = 11;
+            entry[29] = 0;
+            entry[30] = 1;
+            auto entryBytes = words(entry);
+            bytes.insert(bytes.end(), entryBytes.begin(), entryBytes.end());
+            auto chunk = resourceChunk(0x6DF963B3U, 99, bytes);
+            perm.insert(perm.end(), chunk.begin(), chunk.end());
+        }
+        // Texture descriptor 42: DXT1, coded 64x64, temp offset 0.
+        {
+            std::vector<std::int32_t> vn(55, 0);
+            vn[1] = 1;
+            vn[4] = 65541;
+            vn[12] = 0;
+            vn[13] = 2048;
+            auto fields = words(vn);
+            fields.insert(fields.end(), 4, 0);
+            auto chunk = resourceChunk(0xCDBFA090U, 42, fields);
+            passed &= check(chunk.size() == 304, "texture descriptor is 304 bytes");
+            perm.insert(perm.end(), chunk.begin(), chunk.end());
+        }
+        std::vector<std::uint8_t> payload = perm;
+        payload.insert(payload.end(), 2048, 0xFF); // DXT1 blocks in temp
+        const auto result = sdie::parsePermTemp(payload.data(), payload.size(),
+                                                perm.size());
+        passed &= check(result.success, "perm/temp parse succeeds");
+        passed &= check(result.textureDescriptors == 1 &&
+                            result.textures.size() == 1,
+                        "perm/temp texture extracted");
+        if (!result.textures.empty()) {
+            passed &= check(result.textures[0].width == 64 &&
+                                result.textures[0].height == 64 &&
+                                result.textures[0].rgba.size() == 64 * 64 * 4,
+                            "perm/temp texture dimensions and RGBA size");
+        }
+        passed &= check(result.materialChunks == 1 && result.streamChunks == 3 &&
+                            result.meshInfoChunks == 1,
+                        "perm/temp chunk counts");
+        passed &= check(result.meshes.size() == 1, "perm/temp mesh extracted");
+        if (!result.meshes.empty()) {
+            const auto& mesh = result.meshes[0];
+            passed &= check(mesh.vertices.size() == 3 &&
+                                mesh.indices.size() == 3 &&
+                                mesh.textureIndex == 0 &&
+                                mesh.diffuseTextureId == 42,
+                            "perm/temp mesh streams and material mapping");
+            passed &= check(nearlyEqual(mesh.vertices[1].position[0], 1.0) &&
+                                nearlyEqual(mesh.vertices[2].position[1], 1.0) &&
+                                nearlyEqual(mesh.vertices[0].uv[1], 1.0),
+                            "perm/temp vertex and UV decoding");
+        }
+        const auto blob = sdie::serializePermTemp(result);
+        passed &= check(blob.size() > 4 && blob[0] == 'S' && blob[1] == 'D' &&
+                            blob[2] == 'P' && blob[3] == 'T',
+                        "perm/temp blob magic");
+        // Truncated temp must be reported, not crash.
+        const auto truncated = sdie::parsePermTemp(
+            payload.data(), perm.size() + 16, perm.size());
+        passed &= check(truncated.textures.empty() && !truncated.errors.empty(),
+                        "perm/temp truncated temp reported");
     }
 
     if (!passed) {

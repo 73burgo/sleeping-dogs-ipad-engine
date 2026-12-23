@@ -21,6 +21,11 @@ struct DdsDecodeResult {
 };
 [[nodiscard]] DdsDecodeResult decodeDdsTexture(const std::uint8_t* data, std::size_t dataSize,
                                                std::uint32_t maxDimension = 8192);
+// Decodes a headerless BC block payload (mode 1=BC1/DXT1, 2=BC2/DXT3,
+// 3=BC3/DXT5), as stored in Sleeping Dogs temp data.
+[[nodiscard]] DdsDecodeResult decodeBcTexture(const std::uint8_t* data, std::size_t dataSize,
+                                              std::uint32_t width, std::uint32_t height,
+                                              int mode);
 } // namespace sdie
 extern "C" {
 // Returns 1 on success. output must hold width*height*4 bytes for CPU formats,

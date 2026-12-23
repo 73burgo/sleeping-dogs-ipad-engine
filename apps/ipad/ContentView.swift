@@ -31,7 +31,9 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            PlayableGameView(textures: gameDataImporter.realTextures, input: input)
+            PlayableGameView(textures: gameDataImporter.realTextures,
+                             meshes: gameDataImporter.extractionStats.realMeshes,
+                             input: input)
                 .ignoresSafeArea()
                 .gesture(cameraDragGesture)
                 .gesture(pinchGesture)
@@ -51,6 +53,11 @@ struct ContentView: View {
                     }
                 }
                 .padding(16)
+                HStack {
+                    Spacer()
+                    minimap
+                        .padding(.trailing, 16)
+                }
                 Spacer()
                 HStack(alignment: .bottom) {
                     joystick
@@ -65,6 +72,18 @@ struct ContentView: View {
                                         in: RoundedRectangle(cornerRadius: 12))
                             .foregroundStyle(.white)
                         HStack(spacing: 12) {
+                            controlButton("Punch", systemImage: "hand.raised.fill",
+                                          isActive: input.hitFlash) {
+                                input.punchPressed = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    input.punchPressed = false
+                                }
+                            }
+                            controlButton(input.isNight ? "Day" : "Night",
+                                          systemImage: input.isNight ? "sun.max.fill" : "moon.fill",
+                                          isActive: input.isNight) {
+                                input.isNight.toggle()
+                            }
                             controlButton("Run", systemImage: "figure.run",
                                           isActive: input.isRunning) {
                                 input.isRunning.toggle()
@@ -134,8 +153,11 @@ struct ContentView: View {
             Text(String(format: "Position %.1f, %.1f",
                         input.playerPosition.x, input.playerPosition.z))
             Text("Real textures: \(gameDataImporter.realTextures.count) · " +
-                 "QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses) · " +
-                 "Model candidates: \(gameDataImporter.extractionStats.modelCandidates)")
+                 "Real meshes: \(gameDataImporter.extractionStats.realMeshes.count) " +
+                 "(\(gameDataImporter.extractionStats.realVertices) verts) · " +
+                 "QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses)")
+            Text("Target: \(Int(simdLength(input.playerPosition, input.targetPosition))) m · " +
+                 "NPCs: 4 · Car on road · Model on pedestal at 0,-14")
             if let first = gameDataImporter.realTextures.first {
                 Text("First: \(first.archivePath) #\(first.entryIndex) " +
                      "\(first.width)×\(first.height) \(first.format)")
@@ -149,6 +171,40 @@ struct ContentView: View {
         .padding(12)
         .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
         .frame(maxWidth: 520, alignment: .leading)
+    }
+
+    private func simdLength(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
+        let dx = a.x - b.x
+        let dz = a.z - b.z
+        return sqrt(dx * dx + dz * dz)
+    }
+
+    private var minimap: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12)
+                .fill(.black.opacity(0.55))
+                .frame(width: 150, height: 150)
+            // Roads
+            Rectangle().fill(.white.opacity(0.35)).frame(width: 14, height: 140)
+            Rectangle().fill(.white.opacity(0.35)).frame(width: 140, height: 12)
+                .offset(y: 27)
+            ForEach(Array(input.npcPositions.enumerated()), id: \.offset) { _, npc in
+                Circle().fill(.cyan).frame(width: 7, height: 7)
+                    .offset(x: CGFloat(npc.x) * 1.5, y: CGFloat(npc.z) * 1.5)
+            }
+            Circle().fill(.red).frame(width: 9, height: 9)
+                .offset(x: CGFloat(input.carPosition.x) * 1.5,
+                        y: CGFloat(input.carPosition.z) * 1.5)
+            Image(systemName: "star.fill").foregroundStyle(.yellow)
+                .offset(x: CGFloat(input.targetPosition.x) * 1.5,
+                        y: CGFloat(input.targetPosition.z) * 1.5)
+            Circle().fill(.green).frame(width: 11, height: 11)
+                .overlay(Circle().stroke(.white, lineWidth: 2))
+                .offset(x: CGFloat(input.playerPosition.x) * 1.5,
+                        y: CGFloat(input.playerPosition.z) * 1.5)
+        }
+        .frame(width: 150, height: 150)
+        .clipped()
     }
 
     private var joystick: some View {

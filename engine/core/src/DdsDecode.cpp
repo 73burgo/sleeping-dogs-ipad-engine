@@ -35,6 +35,13 @@ bool decodeBc(const std::uint8_t* src,std::size_t size,std::uint32_t w,std::uint
  return true;
 }
 } // namespace
+DdsDecodeResult decodeBcTexture(const std::uint8_t* data,std::size_t dataSize,std::uint32_t width,std::uint32_t height,int mode){
+ if(!data||width==0||height==0||width>8192||height>8192||mode<1||mode>3)return fail("Invalid BC texture parameters.");
+ DdsDecodeResult result;result.texture.width=width;result.texture.height=height;
+ result.texture.format=mode==1?"BC1/DXT1":mode==2?"BC2/DXT3":"BC3/DXT5";
+ if(!decodeBc(data,dataSize,width,height,mode,result.texture.rgba,result.error))return result;
+ result.success=true;return result;
+}
 DdsDecodeResult decodeDdsTexture(const std::uint8_t* data,std::size_t dataSize,std::uint32_t maxDimension){
  auto info=parseDdsHeader(data,dataSize); if(!info||!info->valid)return fail("Not a valid DDS texture.");
  if(info->width==0||info->height==0||info->width>maxDimension||info->height>maxDimension)return fail("DDS dimensions are unsupported.");
