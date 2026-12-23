@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 4.3 provides:
+Milestone 5 (version 0.6.0, build 9) provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -35,13 +35,28 @@ Milestone 4.3 provides:
 - Read-only BIX directory diagnostics with raw entry words, derived payload
   ranges, duplicate/outside-BIG checks and shareable text/JSON reports
   containing metadata only, never asset contents
+- Real asset sampling: for every BIX/BIG pair the scan reads a bounded
+  selection of actual entries from the BIG (UI archive first, at most
+  8 samples there and 4 elsewhere, each at most 1 MiB compressed /
+  4 MiB decompressed, at most 4 MiB read per archive), decompresses QCMP
+  payloads with a bounds-checked C++20 implementation and classifies the
+  result by signature (DDS/PNG/JPEG/XML/JSON/text/Bink/RIFF-WAVE/Wwise).
+  Recognized DDS payloads report header metadata (dimensions, mipmaps,
+  FourCC, DXGI format). Reports contain sample metadata and at most
+  16 payload bytes as hex per sample, never asset contents. No texture or
+  model is rendered yet, and no real asset has been verified until
+  Burhan's diagnostic report from his iPad arrives
 - Touch-first input direction for the eventual game; Bluetooth controller
   support is optional
 - CMake/Xcode project generation
 - GitHub Actions workflow for an unsigned device IPA and simulator app
 
-The game-data import only inventories and validates files in place. It does
-not copy, extract, upload or execute proprietary game data.
+The game-data import inventories, validates and samples files in place. It
+does not copy, extract to disk, upload or execute proprietary game data.
+
+QCMP format handling was adapted from Gibbed.SleepingDogs by Rick
+("gibbed"), distributed under the zlib licence; see
+`docs/GAME-DATA-RESEARCH.md` for attribution.
 
 This repository contains no proprietary Sleeping Dogs code or assets. It is an independent engine project and does not claim to be a complete port of the commercial game.
 

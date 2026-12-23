@@ -76,20 +76,21 @@ inline constexpr std::size_t bixEntrySize = 24;
                                            std::uint64_t actualFileSize);
 
 // One 24-byte BIX directory record: six little-endian 32-bit words.
-// Field names follow the public Watto/Game Extractor Archive_BIG_5
-// specification. `unknown` is deliberately not given an invented meaning.
-// The derived payload offset (word 1 * 4) and compressed length
-// (word 2 + word 3) are the two derivations stated by that specification;
-// they still require verification against Burhan's real PC files.
+// Field names follow Gibbed.SleepingDogs (BigFileIndex.Entry/BigFileSize,
+// zlib licence, Rick/"gibbed"): id, offsetRaw (payload offset = raw << 2),
+// loadOffset, compressedSize, compressedExtra, uncompressedSize. This
+// replaces the earlier Watto-derived reading (compressed length as a sum of
+// two words), which would have read the wrong byte count from the BIG.
+// Verification against Burhan's real files is still pending.
 struct BixDirectoryEntry {
     std::array<std::uint32_t, 6> rawWords{};
     std::uint32_t hash = 0;
     std::uint32_t payloadOffsetWords = 0;
     std::uint64_t payloadOffsetBytes = 0;
-    std::uint32_t compressedLength1 = 0;
-    std::uint32_t compressedLength2 = 0;
+    std::uint32_t loadOffset = 0;
+    std::uint32_t compressedLength = 0;
     std::uint64_t compressedLengthBytes = 0;
-    std::uint32_t unknown = 0;
+    std::uint32_t compressedExtra = 0;
     std::uint32_t decompressedLength = 0;
     bool payloadRangeWithinBig = false;
 };

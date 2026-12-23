@@ -3,6 +3,8 @@
 #include "sdie/FrameStats.hpp"
 #include "sdie/GameDataInventory.hpp"
 #include "sdie/Math.hpp"
+#include "sdie/Qcmp.hpp"
+#include "sdie/ResourceSignature.hpp"
 #include "sdie/WorldStreaming.hpp"
 
 #include <algorithm>
@@ -28,13 +30,64 @@ bool check(bool condition, std::string_view message) {
     return true;
 }
 
+
+// Builds a synthetic QCMP entry. `bigEndian` selects the stored "QCMP"
+// magic with big-endian fields; otherwise stored "PMC Q" (little-endian
+// 0x51434D50) with little-endian fields.
+std::vector<std::uint8_t> makeQcmp(const std::vector<std::uint8_t>& stream,
+                                   std::int64_t uncompressedSize,
+                                   bool bigEndian = true,
+                                   std::uint16_t type = 1,
+                                   std::uint16_t version = 1,
+                                   std::uint32_t dataOffset = 64) {
+    std::vector<std::uint8_t> entry(64, 0);
+    const char* magic = bigEndian ? "QCMP" : "PMCQ";
+    std::copy(magic, magic + 4, entry.begin());
+    auto put16 = [&](std::size_t offset, std::uint16_t value) {
+        if (bigEndian) {
+            entry[offset] = static_cast<std::uint8_t>(value >> 8);
+            entry[offset + 1] = static_cast<std::uint8_t>(value);
+        } else {
+            entry[offset] = static_cast<std::uint8_t>(value);
+            entry[offset + 1] = static_cast<std::uint8_t>(value >> 8);
+        }
+    };
+    auto put32 = [&](std::size_t offset, std::uint32_t value) {
+        for (int index = 0; index < 4; ++index) {
+            const int shift = bigEndian ? (3 - index) * 8 : index * 8;
+            entry[offset + static_cast<std::size_t>(index)] =
+                static_cast<std::uint8_t>(value >> shift);
+        }
+    };
+    auto put64 = [&](std::size_t offset, std::uint64_t value) {
+        for (int index = 0; index < 8; ++index) {
+            const int shift = bigEndian ? (7 - index) * 8 : index * 8;
+            entry[offset + static_cast<std::size_t>(index)] =
+                static_cast<std::uint8_t>(value >> shift);
+        }
+    };
+    put16(4, type);
+    put16(6, version);
+    put32(8, dataOffset);
+    put32(12, 0);
+    put64(16, static_cast<std::uint64_t>(64 + stream.size()));
+    put64(24, static_cast<std::uint64_t>(uncompressedSize));
+    put64(32, 0x1122334455667788ULL);
+    entry.insert(entry.end(), stream.begin(), stream.end());
+    return entry;
+}
+
+std::string asString(const std::vector<std::uint8_t>& bytes) {
+    return {bytes.begin(), bytes.end()};
+}
+
 } // namespace
 
 int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.5.3", "engine version is 0.5.3");
+    passed &= check(sdie::engineVersion() == "0.6.0", "engine version is 0.6.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -258,14 +311,16 @@ int main() {
     passed &= check(directory.entries.size() == 3, "synthetic BIX stored entries");
     passed &= check(directory.entries[0].hash == 0x11111111U, "BIX raw hash word");
     passed &= check(directory.entries[0].payloadOffsetBytes == 0, "BIX derived payload offset");
-    passed &= check(directory.entries[0].compressedLengthBytes == 15,
-                    "BIX derived compressed length sum");
-    passed &= check(directory.entries[0].unknown == 0xABCDEF01U, "BIX unknown word preserved");
+    passed &= check(directory.entries[0].loadOffset == 10U, "BIX load offset word");
+    passed &= check(directory.entries[0].compressedLengthBytes == 5,
+                    "BIX compressed size is word 3, not a sum");
+    passed &= check(directory.entries[0].compressedExtra == 0xABCDEF01U,
+                    "BIX compressed extra word preserved");
     passed &= check(directory.entries[0].payloadRangeWithinBig, "BIX payload range inside BIG");
     passed &= check(directory.entries[1].payloadOffsetBytes == 100, "BIX offset word multiplied by four");
-    passed &= check(directory.entries[1].compressedLengthBytes == 0x100000001ULL,
-                    "BIX compressed length sum does not overflow 32 bits");
-    passed &= check(directory.entriesOutsideBig == 2, "BIX outside-BIG diagnostics");
+    passed &= check(directory.entries[1].compressedLengthBytes == 2,
+                    "BIX compressed size ignores load offset word");
+    passed &= check(directory.entriesOutsideBig == 1, "BIX outside-BIG diagnostics");
     passed &= check(directory.duplicateHashEntries == 1, "BIX duplicate hash diagnostics");
     passed &= check(directory.zeroCompressedLengthEntries == 1, "BIX zero compressed length diagnostics");
     passed &= check(directory.zeroDecompressedLengthEntries == 1,
@@ -295,6 +350,183 @@ int main() {
         trailingBix.data(), trailingBix.size(), trailingBix.size(), 1000);
     passed &= check(trailingDirectory.valid, "BIX trailing bytes do not invalidate directory");
     passed &= check(trailingDirectory.trailingBytes == 1, "BIX trailing byte count");
+
+
+    // --- QCMP decompression (synthetic fixtures only; no game data) ---
+    {
+        // Literal run: op 2 => 3 literal bytes.
+        const auto entry = makeQcmp({2, 'A', 'B', 'C'}, 3);
+        const sdie::QcmpResult result = sdie::decompressQcmp(entry.data(), entry.size());
+        passed &= check(result.success, "QCMP literal decompression");
+        passed &= check(asString(result.data) == "ABC", "QCMP literal output");
+        passed &= check(result.header.endian == sdie::QcmpEndian::Big,
+                        "QCMP big-endian magic detection");
+        passed &= check(result.header.uncompressedHash == 0x1122334455667788ULL,
+                        "QCMP header hash preserved");
+    }
+    {
+        // Little-endian variant of the same literal payload.
+        const auto entry = makeQcmp({2, 'A', 'B', 'C'}, 3, false);
+        const sdie::QcmpResult result = sdie::decompressQcmp(entry.data(), entry.size());
+        passed &= check(result.success && asString(result.data) == "ABC",
+                        "QCMP little-endian decompression");
+        passed &= check(result.header.endian == sdie::QcmpEndian::Little,
+                        "QCMP little-endian magic detection");
+    }
+    {
+        // Literal "ABCD", back-reference mode 2 (length 3, offset 4),
+        // then mode 1 reusing ring slot 0 (length 3, offset 4).
+        const auto entry = makeQcmp(
+            {3, 'A', 'B', 'C', 'D', static_cast<std::uint8_t>(2 << 5), 4,
+             static_cast<std::uint8_t>(1 << 5)}, 10);
+        const sdie::QcmpResult result = sdie::decompressQcmp(entry.data(), entry.size());
+        passed &= check(result.success, "QCMP back-reference decompression");
+        passed &= check(asString(result.data) == "ABCDABCDAB",
+                        "QCMP back-reference and ring reuse output");
+    }
+    {
+        // Overlapping back-reference with explicit length byte (mode 7):
+        // literal "A", then length 6 at offset 1 repeats "A".
+        const auto entry = makeQcmp(
+            {0, 'A', static_cast<std::uint8_t>(7 << 5), 1, 5}, 7);
+        const sdie::QcmpResult result = sdie::decompressQcmp(entry.data(), entry.size());
+        passed &= check(result.success && asString(result.data) == "AAAAAAA",
+                        "QCMP overlapping mode-7 back-reference");
+    }
+    {
+        // Ring wraparound: 32 length-3 references fill the ring, the 33rd
+        // (length 4) overwrites slot 0, and a mode-1 opcode must then use
+        // the length-4 entry. Total: 4 + 32*3 + 4 + 4 = 108 bytes.
+        std::vector<std::uint8_t> stream = {3, 'A', 'B', 'C', 'D'};
+        for (int index = 0; index < 32; ++index) {
+            stream.push_back(static_cast<std::uint8_t>(2 << 5));
+            stream.push_back(4);
+        }
+        stream.push_back(static_cast<std::uint8_t>(3 << 5));
+        stream.push_back(4);
+        stream.push_back(static_cast<std::uint8_t>(1 << 5));
+        const auto entry = makeQcmp(stream, 108);
+        const sdie::QcmpResult result = sdie::decompressQcmp(entry.data(), entry.size());
+        passed &= check(result.success && result.data.size() == 108,
+                        "QCMP ring buffer wraparound");
+        passed &= check(result.success &&
+                            asString({result.data.end() - 4, result.data.end()}) == "ABCD",
+                        "QCMP ring wraparound output pattern");
+    }
+    {
+        // Corrupt inputs must fail cleanly, never read out of bounds.
+        const auto truncated = makeQcmp({2, 'A'}, 3);
+        passed &= check(!sdie::decompressQcmp(truncated.data(), 40).success,
+                        "QCMP truncated header rejection");
+        const auto badType = makeQcmp({0, 'A'}, 1, true, 2, 1);
+        passed &= check(!sdie::decompressQcmp(badType.data(), badType.size()).success,
+                        "QCMP unsupported type rejection");
+        const auto badOffset = makeQcmp({0, 'A'}, 1, true, 1, 1, 32);
+        passed &= check(!sdie::decompressQcmp(badOffset.data(), badOffset.size()).success,
+                        "QCMP unsupported data offset rejection");
+        auto oversized = makeQcmp({0, 'A'}, 1);
+        oversized[23] = 0xFF; // compressedSize low byte (big-endian) -> huge
+        passed &= check(!sdie::decompressQcmp(oversized.data(), oversized.size()).success,
+                        "QCMP compressed size beyond input rejection");
+        const auto capped = makeQcmp({2, 'A', 'B', 'C'}, 3);
+        passed &= check(!sdie::decompressQcmp(capped.data(), capped.size(), 2).success,
+                        "QCMP output safety cap");
+        const auto literalOverrun = makeQcmp({5, 'A', 'B'}, 6);
+        passed &= check(!sdie::decompressQcmp(literalOverrun.data(),
+                                              literalOverrun.size()).success,
+                        "QCMP literal overrun rejection");
+        const auto badBackref = makeQcmp(
+            {0, 'A', static_cast<std::uint8_t>(2 << 5), 4}, 4);
+        passed &= check(!sdie::decompressQcmp(badBackref.data(), badBackref.size()).success,
+                        "QCMP back-reference before output start rejection");
+        const auto undefinedRing = makeQcmp({static_cast<std::uint8_t>(1 << 5)}, 3);
+        passed &= check(!sdie::decompressQcmp(undefinedRing.data(),
+                                              undefinedRing.size()).success,
+                        "QCMP undefined ring entry rejection");
+        const auto missingLength = makeQcmp(
+            {0, 'A', static_cast<std::uint8_t>(7 << 5), 1}, 4);
+        passed &= check(!sdie::decompressQcmp(missingLength.data(),
+                                              missingLength.size()).success,
+                        "QCMP missing length byte rejection");
+        const std::vector<std::uint8_t> notQcmp = {'N', 'O', 'P', 'E'};
+        passed &= check(!sdie::hasQcmpMagic(notQcmp.data(), notQcmp.size()),
+                        "QCMP magic negative check");
+        passed &= check(!sdie::decompressQcmp(nullptr, 0).success,
+                        "QCMP null input rejection");
+    }
+
+    // --- Resource signature classification ---
+    {
+        auto classify = [](const std::vector<std::uint8_t>& bytes) {
+            return sdie::classifyResource(bytes.data(), bytes.size()).kind;
+        };
+        passed &= check(classify({0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}) ==
+                            sdie::ResourceKind::PngImage,
+                        "PNG signature");
+        passed &= check(classify({0xFF, 0xD8, 0xFF, 0xE0}) ==
+                            sdie::ResourceKind::JpegImage,
+                        "JPEG signature");
+        const std::string xml = "<?xml version=\"1.0\"?><root/>";
+        passed &= check(classify({xml.begin(), xml.end()}) == sdie::ResourceKind::XmlText,
+                        "XML signature");
+        const std::string json = "  {\"key\": 1}";
+        passed &= check(classify({json.begin(), json.end()}) == sdie::ResourceKind::JsonText,
+                        "JSON signature");
+        const std::string text = "plain readable text\n";
+        passed &= check(classify({text.begin(), text.end()}) ==
+                            sdie::ResourceKind::PlainText,
+                        "plain text signature");
+        passed &= check(classify({'B', 'I', 'K', 'i', 0, 0}) ==
+                            sdie::ResourceKind::BinkVideo,
+                        "Bink signature");
+        passed &= check(classify({'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'}) ==
+                            sdie::ResourceKind::RiffWaveAudio,
+                        "RIFF/WAVE signature");
+        passed &= check(classify({'B', 'K', 'H', 'D', 0, 0}) ==
+                            sdie::ResourceKind::WwiseSoundBank,
+                        "Wwise BKHD signature");
+        passed &= check(classify({'A', 'K', 'P', 'K', 0, 0}) ==
+                            sdie::ResourceKind::WwisePackage,
+                        "Wwise AKPK signature");
+        passed &= check(classify({0x01, 0x02, 0x03, 0x04}) ==
+                            sdie::ResourceKind::Unknown,
+                        "unknown signature");
+        passed &= check(classify({}) == sdie::ResourceKind::Unknown,
+                        "empty payload signature");
+
+        // Synthetic DDS with DX10 extension header.
+        std::vector<std::uint8_t> dds(148, 0);
+        std::copy_n("DDS ", 4, dds.begin());
+        auto putLe32 = [&](std::size_t offset, std::uint32_t value) {
+            for (int index = 0; index < 4; ++index) {
+                dds[offset + static_cast<std::size_t>(index)] =
+                    static_cast<std::uint8_t>(value >> (index * 8));
+            }
+        };
+        putLe32(4, 124);
+        putLe32(12, 256); // height
+        putLe32(16, 512); // width
+        putLe32(28, 9);   // mipmaps
+        putLe32(76, 32);  // pixel format size
+        std::copy_n("DX10", 4, dds.begin() + 84);
+        putLe32(128, 98); // DXGI_FORMAT_BC7_UNORM
+        putLe32(132, 3);  // TEXTURE2D
+        putLe32(140, 1);  // array size
+        const sdie::ResourceClassification ddsResult =
+            sdie::classifyResource(dds.data(), dds.size());
+        passed &= check(ddsResult.kind == sdie::ResourceKind::DdsTexture, "DDS signature");
+        passed &= check(ddsResult.dds.has_value() && ddsResult.dds->width == 512 &&
+                            ddsResult.dds->height == 256 &&
+                            ddsResult.dds->mipMapCount == 9 &&
+                            ddsResult.dds->fourCc == "DX10" &&
+                            ddsResult.dds->hasDx10Header &&
+                            ddsResult.dds->dxgiFormat == 98,
+                        "DDS header metadata");
+        std::vector<std::uint8_t> badDds = dds;
+        badDds[4] = 0;
+        passed &= check(classify(badDds) != sdie::ResourceKind::DdsTexture,
+                        "DDS invalid header size rejection");
+    }
 
 
     if (!passed) {

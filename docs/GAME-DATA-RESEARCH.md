@@ -147,37 +147,70 @@ family states:
 - A 36-byte null-terminated archive-name field starts at offset 68.
 - The number of files is a little-endian 32-bit value at offset 112.
 - The documented header layout totals 192 bytes.
-- Each directory entry is 24 bytes and contains a hash, an offset multiplier,
-  compressed-length fields, an unknown field and a decompressed length.
+- Each directory entry is 24 bytes (six little-endian 32-bit words).
 
-Milestone 3 implemented conservative BIX header validation from those
-documented fields. Milestone 4 adds a read-only directory parser that keeps
-all six raw 32-bit words per entry and exposes the two derivations stated by
-the specification: payload offset is the offset word multiplied by four, and
-compressed length is compressed length 1 plus compressed length 2. The fifth
-word remains unknown. These labels and derivations are treated as documented
-hypotheses until they are verified against Burhan's real BIX/BIG pairs.
+Entry field semantics were corrected in Milestone 5 using
+Gibbed.SleepingDogs (`BigFileIndex.Entry` / `BigFileSize`, zlib licence,
+Rick/"gibbed"), read as text reference only:
 
-The parser does not decompress QCMP1 data, extract assets, resolve hashes to
-filenames or claim that a valid directory proves the payload is intact. A
-search on 23 December 2026 found the QCMP1 name and the directory layout in
-the Watto/Game Extractor specification, but no sufficiently reliable public
-QCMP1 bitstream/algorithm specification or clearly licensed reference
-implementation suitable for copying. QCMP1 decompression therefore remains
-unimplemented rather than guessed.
+1. `id` (hash)
+2. `offsetRaw` — payload offset in the BIG is `offsetRaw << 2`
+3. `loadOffset`
+4. `compressedSize` — the exact byte count stored in the BIG
+5. `compressedExtra`
+6. `uncompressedSize`
 
-Licence note: the Watto page is used only as a factual format specification
-reference. No Watto/Game Extractor code was copied. SDmodding/TheoryEngine
-code was likewise not copied because no conventional open-source licence was
+The earlier Watto-derived reading (compressed length = word 2 + word 3,
+fifth word unknown) was wrong and would have read the wrong number of
+bytes from the BIG; it has been replaced in code, UI and reports. Raw
+words are still preserved in diagnostics. Verification against Burhan's
+real BIX/BIG pairs is still pending — his files exist only on his iPad and
+no diagnostic report has been received yet.
+
+### QCMP decompression
+
+Milestone 5 implements QCMP decompression in C++20
+(`engine/core/include/sdie/Qcmp.hpp`). The format description and LZ
+opcode semantics were adapted from Gibbed.SleepingDogs
+(`QuickCompression.cs`) by Rick ("gibbed"), distributed under the zlib
+licence. This project does not claim the algorithm as its own original
+work; attribution is kept in code and documentation, as the licence
+requires. The implementation itself is an independent, strictly
+bounds-checked reimplementation with explicit error reporting:
+
+- 64-byte header; magic `QCMP` (big-endian fields) or byte-reversed
+  `PMCQ` (little-endian fields) are both recognized
+- `type` and `version` must be 1, `dataOffset` must be 64
+- Header carries `extraSize`, compressed size, uncompressed size and an
+  uncompressed-data hash (preserved, not verified — the hash algorithm is
+  not documented in the reference)
+- Opcodes below 32 are literal runs of `opcode + 1` bytes
+- Opcodes from 32 are back-references: mode 1 reuses one of 32 ring-buffer
+  entries, other modes read a new offset (and, for mode 7, an explicit
+  length byte) and store it in the next ring slot
+- Every size, literal, offset, ring entry and output bound is checked
+  before use; malformed streams fail with a message instead of reading
+  out of bounds, and output is refused above a caller-set safety cap
+
+Decompressed payloads are classified by magic bytes only (DDS, PNG, JPEG,
+XML/JSON/plain text, Bink, RIFF/WAVE, Wwise BKHD/AKPK, otherwise
+unknown). A DDS match additionally parses header metadata (dimensions,
+mipmaps, FourCC, DX10/DXGI format). Classification does not prove a
+payload is complete or renderable, and no asset is rendered yet.
+
+Licence note: Gibbed.SleepingDogs is zlib-licensed; the Watto page is used
+only as a factual format specification reference. SDmodding/TheoryEngine
+code was not copied because no conventional open-source licence was
 established for it.
 
 No equally clear public specification for a standalone BIG header was found.
 The app therefore reads only the first bytes of a `.big` file for display and
 does not invent a BIG header parser.
 
-Source:
+Sources:
 
 - https://mg.watto.org/specs.html?specs=Archive_BIG_5
+- Gibbed.SleepingDogs by Rick ("gibbed"), zlib licence (format reference)
 
 ### Wwise PCK
 

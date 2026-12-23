@@ -360,12 +360,10 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
         entry.payloadOffsetWords = entry.rawWords[1];
         entry.payloadOffsetBytes =
             static_cast<std::uint64_t>(entry.payloadOffsetWords) * 4ULL;
-        entry.compressedLength1 = entry.rawWords[2];
-        entry.compressedLength2 = entry.rawWords[3];
-        entry.compressedLengthBytes =
-            static_cast<std::uint64_t>(entry.compressedLength1) +
-            static_cast<std::uint64_t>(entry.compressedLength2);
-        entry.unknown = entry.rawWords[4];
+        entry.loadOffset = entry.rawWords[2];
+        entry.compressedLength = entry.rawWords[3];
+        entry.compressedLengthBytes = entry.compressedLength;
+        entry.compressedExtra = entry.rawWords[4];
         entry.decompressedLength = entry.rawWords[5];
 
         if (entry.compressedLengthBytes == 0) {

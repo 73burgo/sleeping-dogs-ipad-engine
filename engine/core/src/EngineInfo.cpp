@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.5.3";
+    return "0.6.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 4.3: Robust game-data import fallbacks";
+    return "Milestone 5: QCMP decompression and real asset sampling";
 }
 
 } // namespace sdie

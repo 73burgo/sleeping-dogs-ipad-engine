@@ -72,6 +72,9 @@ the next steps can be based on verified real-file metadata.
   compressed length 2, unknown, decompressed length
 - Derived payload offset (`offsetWords * 4`) and compressed length
   (`compressedLength1 + compressedLength2`) using 64-bit arithmetic
+  — **superseded by Milestone 5**: Gibbed.SleepingDogs field semantics
+  (`loadOffset`, `compressedSize`, `compressedExtra`, `uncompressedSize`)
+  replaced this reading; see `docs/MILESTONE-5.md`
 - Swift import panel shows, for each BIX:
   - declared and parsed entry counts
   - archive name, directory size and trailing bytes
