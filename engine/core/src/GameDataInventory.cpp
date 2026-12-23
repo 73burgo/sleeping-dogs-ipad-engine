@@ -245,6 +245,106 @@ BixHeaderInfo parseBixHeader(const std::uint8_t* data,
     return info;
 }
 
+BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
+                                   std::size_t dataSize,
+                                   std::uint64_t actualBixFileSize,
+                                   std::optional<std::uint64_t> pairedBigFileSize,
+                                   std::size_t maxEntriesToReturn) {
+    BixDirectoryInfo info;
+    info.header = parseBixHeader(data, dataSize, actualBixFileSize);
+    if (!info.header.valid) {
+        info.error = info.header.error;
+        return info;
+    }
+
+    const std::uint64_t entryCount = info.header.entryCount;
+    info.directoryBytes = entryCount * static_cast<std::uint64_t>(bixEntrySize);
+    const std::uint64_t directoryEnd =
+        static_cast<std::uint64_t>(bixHeaderSize) + info.directoryBytes;
+    if (directoryEnd > actualBixFileSize) {
+        info.error = "BIX directory extends beyond the actual file size.";
+        return info;
+    }
+    info.trailingBytes = actualBixFileSize - directoryEnd;
+    if (info.trailingBytes != 0) {
+        info.warnings.push_back(
+            "BIX has trailing bytes after the documented directory; their meaning is unknown.");
+    }
+
+    const std::size_t availableDirectoryBytes =
+        dataSize > bixHeaderSize ? dataSize - bixHeaderSize : 0;
+    const std::uint64_t completeEntriesInSample =
+        availableDirectoryBytes / bixEntrySize;
+    const std::uint64_t entriesToParse = std::min(entryCount, completeEntriesInSample);
+    info.parsedEntryCount = static_cast<std::size_t>(entriesToParse);
+    if (entriesToParse < entryCount) {
+        info.warnings.push_back(
+            "Byte sample contains only a prefix of the BIX directory.");
+    }
+
+    const std::size_t entriesToStore = static_cast<std::size_t>(
+        std::min<std::uint64_t>(entriesToParse, maxEntriesToReturn));
+    info.entryListTruncated = entriesToParse > entriesToStore;
+    info.entries.reserve(entriesToStore);
+
+    std::set<std::uint32_t> seenHashes;
+    for (std::uint64_t index = 0; index < entriesToParse; ++index) {
+        const std::size_t offset = bixHeaderSize +
+            static_cast<std::size_t>(index) * bixEntrySize;
+        BixDirectoryEntry entry;
+        for (std::size_t word = 0; word < entry.rawWords.size(); ++word) {
+            entry.rawWords[word] = readLittleEndian32(data, offset + word * 4);
+        }
+        entry.hash = entry.rawWords[0];
+        entry.payloadOffsetWords = entry.rawWords[1];
+        entry.payloadOffsetBytes =
+            static_cast<std::uint64_t>(entry.payloadOffsetWords) * 4ULL;
+        entry.compressedLength1 = entry.rawWords[2];
+        entry.compressedLength2 = entry.rawWords[3];
+        entry.compressedLengthBytes =
+            static_cast<std::uint64_t>(entry.compressedLength1) +
+            static_cast<std::uint64_t>(entry.compressedLength2);
+        entry.unknown = entry.rawWords[4];
+        entry.decompressedLength = entry.rawWords[5];
+
+        if (entry.compressedLengthBytes == 0) {
+            ++info.zeroCompressedLengthEntries;
+        }
+        if (entry.decompressedLength == 0) {
+            ++info.zeroDecompressedLengthEntries;
+        }
+        if (!seenHashes.insert(entry.hash).second) {
+            ++info.duplicateHashEntries;
+        }
+
+        if (pairedBigFileSize.has_value()) {
+            const std::uint64_t bigSize = *pairedBigFileSize;
+            entry.payloadRangeWithinBig =
+                entry.payloadOffsetBytes <= bigSize &&
+                entry.compressedLengthBytes <= bigSize - entry.payloadOffsetBytes;
+            if (!entry.payloadRangeWithinBig) {
+                ++info.entriesOutsideBig;
+            }
+        }
+
+        if (index < entriesToStore) {
+            info.entries.push_back(entry);
+        }
+    }
+
+    if (info.entriesOutsideBig != 0) {
+        info.warnings.push_back(
+            "Some derived payload ranges fall outside the paired BIG file; "
+            "the offset/length interpretation needs verification on real files.");
+    }
+    if (info.duplicateHashEntries != 0) {
+        info.warnings.push_back("Duplicate BIX hash values were found.");
+    }
+
+    info.valid = true;
+    return info;
+}
+
 } // namespace sdie
 
 extern "C" {

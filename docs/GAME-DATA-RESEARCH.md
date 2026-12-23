@@ -96,9 +96,26 @@ family states:
 - Each directory entry is 24 bytes and contains a hash, an offset multiplier,
   compressed-length fields, an unknown field and a decompressed length.
 
-Milestone 3 implements only conservative BIX header validation from those
-documented fields. It does not decompress QCMP1 data, extract assets, resolve
-hashes to filenames or claim that a valid header proves the payload is intact.
+Milestone 3 implemented conservative BIX header validation from those
+documented fields. Milestone 4 adds a read-only directory parser that keeps
+all six raw 32-bit words per entry and exposes the two derivations stated by
+the specification: payload offset is the offset word multiplied by four, and
+compressed length is compressed length 1 plus compressed length 2. The fifth
+word remains unknown. These labels and derivations are treated as documented
+hypotheses until they are verified against Burhan's real BIX/BIG pairs.
+
+The parser does not decompress QCMP1 data, extract assets, resolve hashes to
+filenames or claim that a valid directory proves the payload is intact. A
+search on 23 December 2026 found the QCMP1 name and the directory layout in
+the Watto/Game Extractor specification, but no sufficiently reliable public
+QCMP1 bitstream/algorithm specification or clearly licensed reference
+implementation suitable for copying. QCMP1 decompression therefore remains
+unimplemented rather than guessed.
+
+Licence note: the Watto page is used only as a factual format specification
+reference. No Watto/Game Extractor code was copied. SDmodding/TheoryEngine
+code was likewise not copied because no conventional open-source licence was
+established for it.
 
 No equally clear public specification for a standalone BIG header was found.
 The app therefore reads only the first bytes of a `.big` file for display and
@@ -129,6 +146,9 @@ Sources:
 - Public file lists do not prove that every store/language build has identical
   names or sizes.
 - BIX directory entries use hashes; a complete filename table is not assumed.
+- The BIX field labels and derived offset/length formulas need verification
+  against real BIX/BIG pairs, ideally starting with the diagnostic report and
+  then one small pair such as `UI.bix`/`UI.big` if ambiguity remains.
 - QCMP1 decompression and the internal resource formats inside BIG archives
   remain separate research tasks.
 - A valid inventory does not mean the Windows executable can run on iPadOS.

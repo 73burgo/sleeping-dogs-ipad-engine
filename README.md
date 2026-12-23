@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 3 provides:
+Milestone 4 provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -14,6 +14,11 @@ Milestone 3 provides:
   iPadOS document picker, with a persistent security-scoped bookmark
 - Recursive file inventory, edition detection, missing-core-file checks,
   BIG/BIX pairing warnings and conservative BIX header validation
+- Read-only BIX directory diagnostics with raw entry words, derived payload
+  ranges, duplicate/outside-BIG checks and shareable text/JSON reports
+  containing metadata only, never asset contents
+- Touch-first input direction for the eventual game; Bluetooth controller
+  support is optional
 - CMake/Xcode project generation
 - GitHub Actions workflow for an unsigned device IPA and simulator app
 

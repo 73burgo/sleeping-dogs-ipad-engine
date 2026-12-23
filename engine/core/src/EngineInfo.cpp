@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.4.0";
+    return "0.5.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 3: Real PC game-data import and validation";
+    return "Milestone 4: BIX directory diagnostics for real PC data";
 }
 
 } // namespace sdie

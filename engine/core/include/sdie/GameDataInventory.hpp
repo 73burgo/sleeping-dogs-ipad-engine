@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -69,6 +70,55 @@ inline constexpr std::size_t bixEntrySize = 24;
 [[nodiscard]] BixHeaderInfo parseBixHeader(const std::uint8_t* data,
                                            std::size_t dataSize,
                                            std::uint64_t actualFileSize);
+
+// One 24-byte BIX directory record: six little-endian 32-bit words.
+// Field names follow the public Watto/Game Extractor Archive_BIG_5
+// specification. `unknown` is deliberately not given an invented meaning.
+// The derived payload offset (word 1 * 4) and compressed length
+// (word 2 + word 3) are the two derivations stated by that specification;
+// they still require verification against Burhan's real PC files.
+struct BixDirectoryEntry {
+    std::array<std::uint32_t, 6> rawWords{};
+    std::uint32_t hash = 0;
+    std::uint32_t payloadOffsetWords = 0;
+    std::uint64_t payloadOffsetBytes = 0;
+    std::uint32_t compressedLength1 = 0;
+    std::uint32_t compressedLength2 = 0;
+    std::uint64_t compressedLengthBytes = 0;
+    std::uint32_t unknown = 0;
+    std::uint32_t decompressedLength = 0;
+    bool payloadRangeWithinBig = false;
+};
+
+struct BixDirectoryInfo {
+    bool valid = false;
+    BixHeaderInfo header;
+    std::uint64_t directoryOffset = bixHeaderSize;
+    std::uint64_t directoryBytes = 0;
+    std::uint64_t trailingBytes = 0;
+    std::size_t parsedEntryCount = 0;
+    bool entryListTruncated = false;
+    std::uint64_t entriesOutsideBig = 0;
+    std::uint64_t zeroCompressedLengthEntries = 0;
+    std::uint64_t zeroDecompressedLengthEntries = 0;
+    std::uint64_t duplicateHashEntries = 0;
+    std::vector<BixDirectoryEntry> entries;
+    std::vector<std::string> warnings;
+    std::string error;
+};
+
+// Parses a BIX byte sample that starts at the beginning of the file. The
+// sample may contain only the header and a prefix of the directory; in that
+// case `parsedEntryCount` reports how many complete entries were available.
+// `actualBixFileSize` is used for header/trailing-byte validation, and the
+// optional paired BIG size enables payload-range diagnostics without reading
+// any BIG payload bytes. At most `maxEntriesToReturn` entries are stored.
+[[nodiscard]] BixDirectoryInfo parseBixDirectory(
+    const std::uint8_t* data,
+    std::size_t dataSize,
+    std::uint64_t actualBixFileSize,
+    std::optional<std::uint64_t> pairedBigFileSize = std::nullopt,
+    std::size_t maxEntriesToReturn = 1024);
 
 } // namespace sdie
 

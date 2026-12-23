@@ -34,7 +34,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.4.0", "engine version is 0.4.0");
+    passed &= check(sdie::engineVersion() == "0.5.0", "engine version is 0.5.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -182,6 +182,70 @@ int main() {
     bixHeader[0] = 0;
     passed &= check(!sdie::parseBixHeader(bixHeader.data(), bixHeader.size(), syntheticFileSize).valid,
                     "invalid BIX magic rejection");
+    bixHeader[0] = 168;
+
+    std::vector<std::uint8_t> bixFile(syntheticFileSize, 0);
+    std::copy(bixHeader.begin(), bixHeader.end(), bixFile.begin());
+    const std::array<std::array<std::uint32_t, 6>, 3> syntheticEntries{{
+        {{0x11111111U, 0U, 10U, 5U, 0xABCDEF01U, 100U}},
+        {{0x22222222U, 25U, 0xFFFFFFFFU, 2U, 7U, 200U}},
+        {{0x11111111U, 1000U, 0U, 0U, 0U, 0U}},
+    }};
+    for (std::size_t entryIndex = 0; entryIndex < syntheticEntries.size(); ++entryIndex) {
+        for (std::size_t word = 0; word < syntheticEntries[entryIndex].size(); ++word) {
+            const std::size_t offset = sdie::bixHeaderSize + entryIndex * sdie::bixEntrySize + word * 4;
+            const std::uint32_t value = syntheticEntries[entryIndex][word];
+            for (int byteIndex = 0; byteIndex < 4; ++byteIndex) {
+                bixFile[offset + static_cast<std::size_t>(byteIndex)] =
+                    static_cast<std::uint8_t>((value >> (byteIndex * 8)) & 0xFFU);
+            }
+        }
+    }
+
+    const sdie::BixDirectoryInfo directory =
+        sdie::parseBixDirectory(bixFile.data(), bixFile.size(), bixFile.size(), 1000);
+    passed &= check(directory.valid, "synthetic BIX directory validation");
+    passed &= check(directory.parsedEntryCount == 3, "synthetic BIX parsed entry count");
+    passed &= check(directory.entries.size() == 3, "synthetic BIX stored entries");
+    passed &= check(directory.entries[0].hash == 0x11111111U, "BIX raw hash word");
+    passed &= check(directory.entries[0].payloadOffsetBytes == 0, "BIX derived payload offset");
+    passed &= check(directory.entries[0].compressedLengthBytes == 15,
+                    "BIX derived compressed length sum");
+    passed &= check(directory.entries[0].unknown == 0xABCDEF01U, "BIX unknown word preserved");
+    passed &= check(directory.entries[0].payloadRangeWithinBig, "BIX payload range inside BIG");
+    passed &= check(directory.entries[1].payloadOffsetBytes == 100, "BIX offset word multiplied by four");
+    passed &= check(directory.entries[1].compressedLengthBytes == 0x100000001ULL,
+                    "BIX compressed length sum does not overflow 32 bits");
+    passed &= check(directory.entriesOutsideBig == 2, "BIX outside-BIG diagnostics");
+    passed &= check(directory.duplicateHashEntries == 1, "BIX duplicate hash diagnostics");
+    passed &= check(directory.zeroCompressedLengthEntries == 1, "BIX zero compressed length diagnostics");
+    passed &= check(directory.zeroDecompressedLengthEntries == 1,
+                    "BIX zero decompressed length diagnostics");
+
+    const sdie::BixDirectoryInfo prefixDirectory = sdie::parseBixDirectory(
+        bixFile.data(), sdie::bixHeaderSize + sdie::bixEntrySize, bixFile.size(), 1000, 1);
+    passed &= check(prefixDirectory.valid, "BIX directory prefix sample validation");
+    passed &= check(prefixDirectory.parsedEntryCount == 1, "BIX directory prefix parsed count");
+    passed &= check(!prefixDirectory.warnings.empty(), "BIX directory prefix warning");
+
+    const sdie::BixDirectoryInfo truncatedDirectory = sdie::parseBixDirectory(
+        bixFile.data(), sdie::bixHeaderSize + 10, bixFile.size(), 1000);
+    passed &= check(truncatedDirectory.valid, "BIX partial entry bytes are ignored safely");
+    passed &= check(truncatedDirectory.parsedEntryCount == 0, "BIX partial entry is not parsed");
+
+    std::vector<std::uint8_t> trailingBix = bixFile;
+    trailingBix.push_back(0x7F);
+    const std::uint32_t trailingDeclaredLength =
+        static_cast<std::uint32_t>(trailingBix.size() + 16);
+    for (int index = 0; index < 4; ++index) {
+        const auto byte = static_cast<std::uint8_t>((trailingDeclaredLength >> (index * 8)) & 0xFFU);
+        trailingBix[static_cast<std::size_t>(4 + index)] = byte;
+        trailingBix[static_cast<std::size_t>(8 + index)] = byte;
+    }
+    const sdie::BixDirectoryInfo trailingDirectory = sdie::parseBixDirectory(
+        trailingBix.data(), trailingBix.size(), trailingBix.size(), 1000);
+    passed &= check(trailingDirectory.valid, "BIX trailing bytes do not invalidate directory");
+    passed &= check(trailingDirectory.trailingBytes == 1, "BIX trailing byte count");
 
 
     if (!passed) {
