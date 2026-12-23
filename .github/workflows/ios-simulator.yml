@@ -1,0 +1,48 @@
+name: iOS Simulator Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build unsigned iPad simulator app
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Generate app icon
+        run: python3 tools/generate_app_icon.py
+
+      - name: Show Xcode version
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+          cmake --version
+
+      - name: Configure CMake/Xcode project
+        run: |
+          cmake -S . -B build/ios-simulator -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphonesimulator \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DSDIE_BUILD_IPAD_APP=ON \
+            -DSDIE_BUILD_TESTS=OFF
+
+      - name: Build unsigned simulator app
+        run: |
+          cmake --build build/ios-simulator --config Debug -- \
+            -sdk iphonesimulator \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload simulator app
+        uses: actions/upload-artifact@v4
+        with:
+          name: SleepingDogsIPadEngine-simulator
+          path: build/ios-simulator/Debug-iphonesimulator/SleepingDogsIPadEngine.app
+          if-no-files-found: error
