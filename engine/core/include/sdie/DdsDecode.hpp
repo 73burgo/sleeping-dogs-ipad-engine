@@ -22,7 +22,7 @@ struct DdsDecodeResult {
 [[nodiscard]] DdsDecodeResult decodeDdsTexture(const std::uint8_t* data, std::size_t dataSize,
                                                std::uint32_t maxDimension = 8192);
 // Decodes a headerless BC block payload (mode 1=BC1/DXT1, 2=BC2/DXT3,
-// 3=BC3/DXT5), as stored in Sleeping Dogs temp data.
+// 3=BC3/DXT5, 4=ATI1/BC4, 5=ATI2/BC5), as stored in Sleeping Dogs temp data.
 [[nodiscard]] DdsDecodeResult decodeBcTexture(const std::uint8_t* data, std::size_t dataSize,
                                               std::uint32_t width, std::uint32_t height,
                                               int mode, bool swapEndpointBytes = false);

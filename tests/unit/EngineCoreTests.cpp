@@ -150,7 +150,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.0.0", "engine version is 1.0.0");
+    passed &= check(sdie::engineVersion() == "1.1.0", "engine version is 1.1.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1136,6 +1136,104 @@ int main() {
 
     if (!passed) {
         return 1;
+    }
+
+    // --- 1.1.0: texture transform search, ATI2, diffuse slot matching ---
+    {
+        // ATI2/BC5 decodes to RG channels.
+        std::vector<std::uint8_t> ati2(16, 0);
+        ati2[0] = 200; ati2[1] = 200; ati2[8] = 40; ati2[9] = 40;
+        const auto decodedAti2 =
+            sdie::decodeBcTexture(ati2.data(), ati2.size(), 4, 4, 5);
+        passed &= check(decodedAti2.success &&
+                            decodedAti2.texture.rgba.size() == 4 * 4 * 4 &&
+                            decodedAti2.texture.rgba[0] == 200 &&
+                            decodedAti2.texture.rgba[1] == 40,
+                        "ATI2/BC5 decode");
+
+        auto resourceChunk = [](std::uint32_t type, std::uint32_t resourceId,
+                                const std::string& name,
+                                const std::vector<std::uint8_t>& fields) {
+            std::vector<std::uint8_t> payload;
+            for (int i = 0; i < 7; ++i)
+                appendLe32(payload, i == 3 ? resourceId : 0);
+            char nameBuffer[36] = {};
+            std::memcpy(nameBuffer, name.data(),
+                        std::min(name.size(), std::size_t(35)));
+            payload.insert(payload.end(), nameBuffer, nameBuffer + 36);
+            payload.insert(payload.end(), fields.begin(), fields.end());
+            return makeChunk(type, payload);
+        };
+        auto words = [](const std::vector<std::int32_t>& values) {
+            std::vector<std::uint8_t> bytes;
+            for (auto value : values)
+                appendLe32(bytes, static_cast<std::uint32_t>(value));
+            return bytes;
+        };
+        // Smooth BC1 gradient blocks (endpoint colour varies slowly).
+        std::vector<std::uint8_t> blocks;
+        for (int by = 0; by < 16; ++by)
+            for (int bx = 0; bx < 16; ++bx) {
+                const std::uint16_t red =
+                    static_cast<std::uint16_t>((8 + bx) << 11);
+                const std::uint16_t green =
+                    static_cast<std::uint16_t>((20 + by * 2) << 5);
+                const std::uint16_t c0 = red | green | 8;
+                blocks.push_back(std::uint8_t(c0));
+                blocks.push_back(std::uint8_t(c0 >> 8));
+                blocks.push_back(std::uint8_t(c0));
+                blocks.push_back(std::uint8_t(c0 >> 8));
+                blocks.insert(blocks.end(), 4, 0);
+            }
+        auto buildPayload = [&](const std::vector<std::uint8_t>& temp,
+                                std::int32_t tempOffset,
+                                std::int32_t tempLength) {
+            std::vector<std::uint8_t> perm;
+            // Material with template slot + descriptor-matching slot.
+            auto fields = words({0, 0, 0, 0, 2, 0, 0, 0});
+            auto slotA = words({static_cast<std::int32_t>(0x5C19C934U),
+                                0, 0, 0, 0, 0, 999, 0, 0, 0, 0, 0});
+            auto slotB = words({static_cast<std::int32_t>(0x63E8D31BU),
+                                0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0});
+            fields.insert(fields.end(), slotA.begin(), slotA.end());
+            fields.insert(fields.end(), slotB.begin(), slotB.end());
+            auto material = resourceChunk(0xF5F8516FU, 77, "mat", fields);
+            perm.insert(perm.end(), material.begin(), material.end());
+            std::vector<std::int32_t> vn(55, 0);
+            vn[1] = 1; vn[4] = 65541; vn[12] = tempOffset; vn[13] = tempLength;
+            auto texFields = words(vn);
+            texFields.insert(texFields.end(), 4, 0);
+            auto texture = resourceChunk(0xCDBFA090U, 42,
+                                         "SRF_BRICKWALLOLD001_D", texFields);
+            perm.insert(perm.end(), texture.begin(), texture.end());
+            std::vector<std::uint8_t> payload = perm;
+            payload.insert(payload.end(), temp.begin(), temp.end());
+            return std::pair(payload, perm.size());
+        };
+        // swap4-stored payload must be recovered by the transform search.
+        std::vector<std::uint8_t> swapped = blocks;
+        for (std::size_t i = 0; i + 4 <= swapped.size(); i += 4)
+            std::reverse(swapped.begin() + i, swapped.begin() + i + 4);
+        {
+            auto [payload, permSize] = buildPayload(swapped, 0, 2048);
+            const auto result =
+                sdie::parsePermTemp(payload.data(), payload.size(), permSize);
+            passed &= check(!result.textures.empty() &&
+                                result.textures[0].validationScore >= 60 &&
+                                result.textures[0].variants.size() == 3,
+                            "swap4 texture recovered with top-3 variants");
+        }
+        // Offset brute force: descriptor points 64 bytes too early.
+        {
+            std::vector<std::uint8_t> temp(64, 0xAB);
+            temp.insert(temp.end(), blocks.begin(), blocks.end());
+            auto [payload, permSize] = buildPayload(temp, 0, 2048);
+            const auto result =
+                sdie::parsePermTemp(payload.data(), payload.size(), permSize);
+            passed &= check(!result.textures.empty() &&
+                                result.textures[0].validationScore >= 60,
+                            "temp offset brute force recovers texture");
+        }
     }
 
     {

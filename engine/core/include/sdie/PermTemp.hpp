@@ -10,6 +10,13 @@ namespace sdie {
 // [0, permSize) is perm data, [permSize, end) is temp data. Perm contains
 // 16-byte chunk headers (type, size1, size2, fourth), a 7-word resource
 // header and a 36-byte name before type-specific fields.
+struct PermTextureVariant {
+    int score = 0;
+    std::string interpretation;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<std::uint8_t> rgba;
+};
 struct PermTexture {
     std::uint32_t resourceId = 0;
     std::uint32_t width = 0;
@@ -19,6 +26,8 @@ struct PermTexture {
     int validationScore = 0; // 0..100, <50 treated as noise/invalid
     std::string interpretation;
     std::vector<std::uint8_t> rgba;
+    // Best alternative decodings (including the chosen one), best first.
+    std::vector<PermTextureVariant> variants;
 };
 struct PermVertex {
     std::array<float, 3> position{};

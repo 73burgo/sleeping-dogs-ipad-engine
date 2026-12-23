@@ -17,8 +17,8 @@ final class PlayableInputModel: ObservableObject {
     @Published var targetPosition = SIMD3<Float>(8, 0, -18)
     @Published var hitFlash = false
     @Published var cameraYaw: Float = 0.12
-    @Published var cameraPitch: Float = 0.34
-    @Published var cameraDistance: Float = 9
+    @Published var cameraPitch: Float = 0.30
+    @Published var cameraDistance: Float = 7.4
     @Published var framesPerSecond: Double = 0
     @Published var renderScale: Double = 1
     @Published var playerPosition = SIMD3<Float>(0, 0, 12)
@@ -45,6 +45,7 @@ struct PlayableGameView: UIViewRepresentable {
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = MTLClearColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1)
         view.preferredFramesPerSecond = 60
+        view.sampleCount = 4 // MSAA anti-aliasing
         view.isPaused = false
         view.enableSetNeedsDisplay = false
         context.coordinator.setTextures(textures)
@@ -65,7 +66,8 @@ struct PlayableGameView: UIViewRepresentable {
         private var depthState: MTLDepthStencilState?
         private var metalTextures: [MTLTexture] = []
         private var textureNames: [String] = []
-    private var textureScores: [Int] = []
+        private var textureScores: [Int] = []
+        private var proceduralIndices: [String: Int] = [:]
         private var textureKey = ""
         private var realMeshes: [RealMesh] = []
         private var meshKey = ""
@@ -125,6 +127,7 @@ struct PlayableGameView: UIViewRepresentable {
             struct Uniforms {
                 float4x4 mvp; float3 lightDirection; float night;
                 float3 cameraPosition; float fogDensity;
+                float2 viewport; float time; float pad;
             };
             vertex VertexOut gameVertex(VertexIn in [[stage_in]],
                                         constant Uniforms& uniforms [[buffer(1)]]) {
@@ -141,18 +144,42 @@ struct PlayableGameView: UIViewRepresentable {
                                          texture2d<float> image [[texture(0)]]) {
                 constexpr sampler linearSampler(
                     mag_filter::linear, min_filter::linear,
+                    mip_filter::linear, max_anisotropy(8),
                     address::repeat);
                 float3 n = normalize(in.normal);
                 float diffuse = max(dot(n, normalize(uniforms.lightDirection)), 0.0);
                 float4 tex = image.sample(linearSampler, in.uv);
-                float ambient = mix(0.42, 0.20, uniforms.night);
-                float3 rgb = tex.rgb * in.color.rgb * (ambient + 0.85 * diffuse);
+                float ambient = mix(0.46, 0.34, uniforms.night);
+                // Soft ambient occlusion near the ground on vertical faces.
+                float ao = mix(0.55, 1.0, clamp(in.world.y / 3.5, 0.0, 1.0));
+                if (abs(n.y) > 0.7) ao = 1.0;
+                float3 rgb = tex.rgb * in.color.rgb *
+                    (ambient + 0.9 * diffuse) * ao;
+                // Wet-street sheen: grazing view on upward faces.
+                float3 viewDir = normalize(uniforms.cameraPosition - in.world);
+                float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
+                if (n.y > 0.7 && in.world.y < 0.4) {
+                    rgb += float3(0.10, 0.14, 0.22) * fresnel *
+                        (0.7 + 0.3 * sin(uniforms.time * 2.0 + in.world.z));
+                }
+                // Neon glow: colours above 1.0 bloom into the scene.
+                float emissive = max(max(in.color.r, in.color.g), in.color.b);
+                if (emissive > 1.0) {
+                    rgb += tex.rgb * in.color.rgb * (emissive - 1.0) * 0.9;
+                }
                 float distance = length(in.world - uniforms.cameraPosition);
                 float fog = 1.0 - exp(-distance * uniforms.fogDensity);
                 float3 fogColor = mix(float3(0.35,0.55,0.75),
-                                      float3(0.03,0.05,0.12), uniforms.night);
+                                      float3(0.04,0.06,0.14), uniforms.night);
                 rgb = mix(rgb, fogColor, clamp(fog, 0.0, 0.92));
-                return float4(rgb, 1.0);
+                // Colour grading + vignette.
+                float luma = dot(rgb, float3(0.299, 0.587, 0.114));
+                rgb = mix(float3(luma), rgb, 1.18);
+                rgb = (rgb - 0.5) * 1.06 + 0.5;
+                float2 uv = in.position.xy / uniforms.viewport;
+                float vignette = 1.0 - 0.38 * pow(length(uv - 0.5) * 1.35, 2.0);
+                rgb *= clamp(vignette, 0.55, 1.0);
+                return float4(clamp(rgb, 0.0, 1.6), 1.0);
             }
             """
             guard let library = try? device.makeLibrary(source: source, options: nil),
@@ -180,6 +207,7 @@ struct PlayableGameView: UIViewRepresentable {
             descriptor.vertexDescriptor = vertexDescriptor
             descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
             descriptor.depthAttachmentPixelFormat = .depth32Float
+            descriptor.rasterSampleCount = 4
             pipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
 
             let depthDescriptor = MTLDepthStencilDescriptor()
@@ -205,12 +233,13 @@ struct PlayableGameView: UIViewRepresentable {
             textureKey = key
             var uploaded: [MTLTexture] = []
             var uploadedNames: [String] = []
+            var uploadedScores: [Int] = []
             for preview in previews.prefix(48) {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: preview.bc7Data != nil ? .bc7_rgbaUnorm : .rgba8Unorm,
                     width: preview.width, height: preview.height,
-                    mipmapped: false)
-                descriptor.usage = .shaderRead
+                    mipmapped: true)
+                descriptor.usage = [.shaderRead, .renderTarget]
                 descriptor.storageMode = .shared
                 guard let texture = device.makeTexture(descriptor: descriptor)
                 else { continue }
@@ -236,22 +265,183 @@ struct PlayableGameView: UIViewRepresentable {
                 }
                 uploaded.append(texture)
                 uploadedNames.append(preview.name.uppercased())
+                uploadedScores.append(preview.validationScore)
             }
             if uploaded.isEmpty,
                let white = makeSolidTexture(red: 255, green: 255, blue: 255) {
                 uploaded = [white]
+                uploadedNames = [""]
+                uploadedScores = [0]
+            }
+            // High-quality procedural night-city materials guarantee the
+            // start view looks modern even before real textures validate;
+            // validated real textures replace them by name below.
+            proceduralIndices = [:]
+            for kind in ["asphalt", "concrete", "brick", "plaster", "facade",
+                         "neonPink", "neonCyan", "shutter", "wood", "tile",
+                         "paintRed", "paintDark"] {
+                if let texture = makeProceduralTexture(kind: kind) {
+                    proceduralIndices[kind] = uploaded.count
+                    uploaded.append(texture)
+                    uploadedNames.append("PROCEDURAL_" + kind.uppercased())
+                    uploadedScores.append(100)
+                }
             }
             metalTextures = uploaded
             textureNames = uploadedNames
+            textureScores = uploadedScores
+            generateMipmaps(for: uploaded)
         }
 
-        private func namedTexture(_ keywords: [String], fallback: Int) -> Int {
+        private func proceduralIndex(_ kind: String) -> Int {
+            proceduralIndices[kind] ?? 0
+        }
+
+        /// Only validated real textures (score >= 65) cover the city;
+        /// otherwise a procedural material is used - never noise.
+        private func namedTexture(_ keywords: [String],
+                                  procedural: String) -> Int {
             for keyword in keywords {
-                if let index = textureNames.firstIndex(where: { $0.contains(keyword) }) {
+                if let index = textureNames.indices.first(where: {
+                    textureNames[$0].contains(keyword) &&
+                    !textureNames[$0].hasPrefix("PROCEDURAL_") &&
+                    $0 < textureScores.count && textureScores[$0] >= 65
+                }) {
                     return index
                 }
             }
-            return metalTextures.isEmpty ? 0 : fallback % metalTextures.count
+            return proceduralIndex(procedural)
+        }
+
+        private func generateMipmaps(for textures: [MTLTexture]) {
+            guard let queue,
+                  let commandBuffer = queue.makeCommandBuffer(),
+                  let blit = commandBuffer.makeBlitCommandEncoder()
+            else { return }
+            for texture in textures where texture.mipmapLevelCount > 1 {
+                blit.generateMipmaps(for: texture)
+            }
+            blit.endEncoding()
+            commandBuffer.commit()
+        }
+
+        /// Deterministic 256x256 procedural materials: wet asphalt,
+        /// concrete, brick, plaster, window facade, neon signs, shutter,
+        /// wood, tile and car paint.
+        private func makeProceduralTexture(kind: String) -> MTLTexture? {
+            guard let device else { return nil }
+            let size = 256
+            var pixels = [UInt8](repeating: 255, count: size * size * 4)
+            func hash(_ x: Int, _ y: Int) -> Int {
+                var value = (x &* 374761393) &+ (y &* 668265263)
+                value = (value ^ (value >> 13)) &* 1274126177
+                return (value ^ (value >> 16)) & 0xFF
+            }
+            func setPixel(_ x: Int, _ y: Int, _ r: Int, _ g: Int, _ b: Int) {
+                let offset = (y * size + x) * 4
+                pixels[offset] = UInt8(max(0, min(255, r)))
+                pixels[offset + 1] = UInt8(max(0, min(255, g)))
+                pixels[offset + 2] = UInt8(max(0, min(255, b)))
+                pixels[offset + 3] = 255
+            }
+            for y in 0..<size {
+                for x in 0..<size {
+                    let noise = hash(x, y) % 28 - 14
+                    let grain = hash(x / 4, y / 4) % 20 - 10
+                    switch kind {
+                    case "asphalt":
+                        let crack = (x + y * 3) % 97 == 0 ? -25 : 0
+                        setPixel(x, y, 34 + noise + crack, 36 + noise + crack,
+                                 42 + noise + crack)
+                    case "concrete":
+                        let joint = x % 64 == 0 || y % 64 == 0 ? -30 : 0
+                        setPixel(x, y, 118 + noise + grain + joint,
+                                 120 + noise + grain + joint,
+                                 124 + noise + grain + joint)
+                    case "brick":
+                        let row = y / 16
+                        let offsetX = row % 2 == 0 ? 0 : 32
+                        let mortar = y % 16 == 0 || (x + offsetX) % 64 == 0
+                        if mortar {
+                            setPixel(x, y, 150 + noise, 142 + noise, 132 + noise)
+                        } else {
+                            setPixel(x, y, 128 + noise + grain, 62 + noise,
+                                     48 + noise)
+                        }
+                    case "plaster":
+                        let stain = hash(x / 32, y / 32) % 36 - 18
+                        setPixel(x, y, 172 + noise + stain, 158 + noise + stain,
+                                 138 + noise + stain)
+                    case "facade":
+                        let windowX = x % 42, windowY = y % 52
+                        let inWindow = windowX > 8 && windowX < 34 &&
+                            windowY > 10 && windowY < 42
+                        if inWindow {
+                            let lit = hash(x / 42, y / 52) % 3 != 0
+                            if lit {
+                                setPixel(x, y, 235, 196, 120)
+                            } else {
+                                setPixel(x, y, 26, 38, 56)
+                            }
+                        } else {
+                            setPixel(x, y, 104 + noise + grain,
+                                     96 + noise + grain, 88 + noise + grain)
+                        }
+                    case "neonPink", "neonCyan":
+                        let stroke = (x % 36 > 6 && x % 36 < 12) ||
+                            (y % 44 > 8 && y % 44 < 14) ||
+                            (abs(x - y) % 72 < 6)
+                        if stroke {
+                            if kind == "neonPink" {
+                                setPixel(x, y, 255, 70, 170)
+                            } else {
+                                setPixel(x, y, 60, 220, 255)
+                            }
+                        } else {
+                            setPixel(x, y, 18, 16, 28)
+                        }
+                    case "shutter":
+                        let slat = y % 12 < 3 ? -42 : 0
+                        setPixel(x, y, 96 + noise + slat, 104 + noise + slat,
+                                 112 + noise + slat)
+                    case "wood":
+                        let plank = x % 36 == 0 ? -36 : 0
+                        let ring = Int(sin(Double(y) * 0.35 +
+                            Double(hash(x / 36, 0) % 10)) * 12)
+                        setPixel(x, y, 122 + noise + ring + plank,
+                                 84 + noise + ring + plank,
+                                 52 + noise + plank)
+                    case "tile":
+                        let grout = x % 32 == 0 || y % 32 == 0
+                        if grout {
+                            setPixel(x, y, 70, 74, 78)
+                        } else {
+                            setPixel(x, y, 168 + noise, 178 + noise,
+                                     180 + noise)
+                        }
+                    case "paintRed":
+                        setPixel(x, y, 168 + grain, 28, 30)
+                    default: // paintDark
+                        setPixel(x, y, 30 + grain, 34 + grain, 44 + grain)
+                    }
+                }
+            }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm, width: size, height: size,
+                mipmapped: true)
+            descriptor.usage = [.shaderRead, .renderTarget]
+            descriptor.storageMode = .shared
+            guard let texture = device.makeTexture(descriptor: descriptor)
+            else { return nil }
+            pixels.withUnsafeBytes { buffer in
+                if let base = buffer.baseAddress {
+                    texture.replace(
+                        region: MTLRegionMake2D(0, 0, size, size),
+                        mipmapLevel: 0, withBytes: base,
+                        bytesPerRow: size * 4)
+                }
+            }
+            return texture
         }
 
         func setMeshes(_ meshes: [RealMesh]) {
@@ -279,16 +469,19 @@ struct PlayableGameView: UIViewRepresentable {
         }
 
         private func sceneBoxes() -> [Box] {
-            let count = max(metalTextures.count, 1)
-            func tex(_ index: Int) -> Int { index % count }
-            let roadTex = namedTexture(["ASPHALT","ROAD","STREET"], fallback: 1)
-            let pavementTex = namedTexture(["PARKPAVERS","PAVER","SIDEWALK","CONCRETE"], fallback: 2)
-            let buildingTex = namedTexture(["BUILDING","FACADE","WALL","BRICK","SHOP"], fallback: 3)
-            let signTex = namedTexture(["SIGN","SHOP","NEON"], fallback: 4)
-            let lanternTex = namedTexture(["LANTERNRED","LANTERN"], fallback: 5)
-            let shrineTex = namedTexture(["SHRINE"], fallback: 6)
-            let lockboxTex = namedTexture(["LOCKBOX"], fallback: 7)
-            let bodybagTex = namedTexture(["BODYBAG001_D","BODYBAG"], fallback: 8)
+            let proceduralCycle = ["brick", "plaster", "concrete", "tile",
+                                   "shutter", "wood", "facade"]
+            func tex(_ index: Int) -> Int {
+                proceduralIndex(proceduralCycle[abs(index) % proceduralCycle.count])
+            }
+            let roadTex = namedTexture(["ASPHALT","ROAD","STREET"], procedural: "asphalt")
+            let pavementTex = namedTexture(["PARKPAVERS","PAVER","SIDEWALK","CONCRETE"], procedural: "concrete")
+            let buildingTex = namedTexture(["BRICKWALL","ALLEYGREYWALL","CONCRETEWALL","BUILDING","FACADE"], procedural: "facade")
+            let signTex = namedTexture(["SIGN","SHOP","NEON"], procedural: "neonPink")
+            let lanternTex = namedTexture(["LANTERNRED","LANTERN"], procedural: "neonPink")
+            let shrineTex = namedTexture(["SHRINE"], procedural: "wood")
+            let lockboxTex = namedTexture(["LOCKBOX"], procedural: "shutter")
+            let bodybagTex = namedTexture(["BODYBAG001_D","BODYBAG"], procedural: "paintDark")
             var boxes: [Box] = []
             // Ground, road and sidewalks.
             boxes.append(Box(center: SIMD3(0, -0.25, 0), size: SIMD3(110, 0.5, 110),
@@ -392,14 +585,21 @@ struct PlayableGameView: UIViewRepresentable {
             }
             // Texture gallery wall: every loaded real texture, large and
             // unmissable, along the left facade.
-            for index in 0..<min(metalTextures.count, 16) {
+            let validatedIndices = textureNames.indices.filter {
+                !textureNames[$0].hasPrefix("PROCEDURAL_") &&
+                $0 < textureScores.count && textureScores[$0] >= 65
+            }
+            for index in 0..<16 {
                 let column = index % 8
                 let row = index / 8
+                let texture = index < validatedIndices.count
+                    ? validatedIndices[index]
+                    : proceduralIndex(index % 2 == 0 ? "neonPink" : "neonCyan")
                 boxes.append(Box(
                     center: SIMD3(-9.85, 2.2 + Float(row) * 2.3,
                                   -24 + Float(column) * 3.1),
-                    size: SIMD3(0.18, 2.0, 2.7), texture: index,
-                    color: SIMD4(1.35, 1.35, 1.35, 1), solid: false))
+                    size: SIMD3(0.18, 2.0, 2.7), texture: texture,
+                    color: SIMD4(1.5, 1.5, 1.5, 1), solid: false))
             }
             // Night-market stalls with awnings, counters and lanterns.
             for index in 0..<6 {
@@ -427,6 +627,97 @@ struct PlayableGameView: UIViewRepresentable {
                              texture: lockboxTex, color: SIMD4(1.35, 1.35, 1.35, 1)))
             boxes.append(Box(center: SIMD3(-6.0, 0.32, 6), size: SIMD3(0.9, 0.64, 2.2),
                              texture: bodybagTex, color: SIMD4(1.25, 1.25, 1.25, 1)))
+            // Dense facade detail: lit windows, AC units, pipes, signs,
+            // awnings - no giant empty walls.
+            for sideIndex in 0..<2 {
+                let side: Float = sideIndex == 0 ? -9.9 : 9.9
+                for floor in 0..<5 {
+                    for bay in 0..<9 {
+                        let z = Float(bay) * 7.5 - 30
+                        let y = 3.2 + Float(floor) * 3.1
+                        let lit = (bay * 7 + floor * 3 + sideIndex) % 3 != 0
+                        boxes.append(Box(
+                            center: SIMD3(side, y, z),
+                            size: SIMD3(0.16, 1.7, 1.5),
+                            texture: proceduralIndex("facade"),
+                            color: lit ? SIMD4(1.9, 1.45, 0.8, 1)
+                                       : SIMD4(0.35, 0.5, 0.75, 1),
+                            solid: false))
+                        if (bay + floor) % 3 == 0 {
+                            boxes.append(Box(
+                                center: SIMD3(side * 0.97, y - 1.25, z + 1.4),
+                                size: SIMD3(0.7, 0.65, 1.0),
+                                texture: proceduralIndex("shutter"),
+                                color: SIMD4(0.95, 0.98, 1.0, 1),
+                                solid: false))
+                        }
+                    }
+                }
+                for pipe in 0..<7 {
+                    boxes.append(Box(
+                        center: SIMD3(side * 0.985, 7,
+                                      Float(pipe) * 10 - 30),
+                        size: SIMD3(0.22, 14, 0.22),
+                        texture: proceduralIndex("shutter"),
+                        color: SIMD4(0.55, 0.58, 0.62, 1), solid: false))
+                }
+                // Vertical neon signs with wet-road reflection streaks.
+                for sign in 0..<6 {
+                    let z = Float(sign) * 11 - 27
+                    let pink = (sign + sideIndex) % 2 == 0
+                    boxes.append(Box(
+                        center: SIMD3(side * 0.94, 5.6, z),
+                        size: SIMD3(0.3, 4.6, 1.2),
+                        texture: proceduralIndex(pink ? "neonPink" : "neonCyan"),
+                        color: pink ? SIMD4(2.4, 0.7, 1.4, 1)
+                                    : SIMD4(0.6, 2.0, 2.4, 1),
+                        solid: false))
+                    boxes.append(Box(
+                        center: SIMD3(side * 0.55, 0.1, z),
+                        size: SIMD3(2.6, 0.03, 1.1),
+                        texture: proceduralIndex(pink ? "neonPink" : "neonCyan"),
+                        color: pink ? SIMD4(1.15, 0.35, 0.7, 1)
+                                    : SIMD4(0.3, 0.95, 1.15, 1),
+                        solid: false))
+                    boxes.append(Box(
+                        center: SIMD3(side * 0.92, 2.7, z + 2.8),
+                        size: SIMD3(2.4, 0.16, 4.6),
+                        texture: proceduralIndex("tile"),
+                        color: pink ? SIMD4(1.25, 0.3, 0.32, 1)
+                                    : SIMD4(0.25, 0.9, 1.0, 1),
+                        solid: false))
+                }
+            }
+            // Bins, crates, scooter and parked props.
+            for index in 0..<12 {
+                let side: Float = index % 2 == 0 ? -6.1 : 6.1
+                let z = Float(index) * 6.5 - 34
+                boxes.append(Box(
+                    center: SIMD3(side, 0.55, z),
+                    size: SIMD3(0.85, 1.1, 0.85),
+                    texture: proceduralIndex("shutter"),
+                    color: SIMD4(0.4, 0.65, 0.45, 1)))
+                boxes.append(Box(
+                    center: SIMD3(-side, 0.4, z + 2.2),
+                    size: SIMD3(0.9, 0.8, 0.9),
+                    texture: proceduralIndex("wood"),
+                    color: SIMD4(1.0, 0.85, 0.65, 1)))
+            }
+            // Parked scooter near spawn.
+            boxes.append(Box(center: SIMD3(5.6, 0.55, 16),
+                             size: SIMD3(0.55, 0.7, 1.9),
+                             texture: proceduralIndex("paintRed"),
+                             color: SIMD4(1.5, 0.5, 0.5, 1)))
+            boxes.append(Box(center: SIMD3(5.6, 1.05, 16.7),
+                             size: SIMD3(0.5, 0.55, 0.35),
+                             texture: proceduralIndex("paintDark"),
+                             color: SIMD4(0.5, 0.6, 0.8, 1), solid: false))
+            for wheelZ: Float in [15.25, 16.75] {
+                boxes.append(Box(center: SIMD3(5.6, 0.3, wheelZ),
+                                 size: SIMD3(0.22, 0.6, 0.6),
+                                 texture: proceduralIndex("paintDark"),
+                                 color: SIMD4(0.12, 0.12, 0.12, 1)))
+            }
             // Interactable door on the right sidewalk.
             let doorX: Float = 9.7 - sin(doorAngle) * 0.9
             let doorZ: Float = 4 + (1 - cos(doorAngle)) * 0.9
@@ -621,7 +912,6 @@ struct PlayableGameView: UIViewRepresentable {
             }
             // Stylized capsule/block player (not an original model):
             // legs, torso, arms, head, cap.
-            let count = max(metalTextures.count, 1)
             let bob: Float = grounded ? 0 : 0.05
             let parts: [(SIMD3<Float>, SIMD3<Float>, SIMD4<Float>, Int)] = [
                 (SIMD3(-0.18, 0.4, 0), SIMD3(0.28, 0.8, 0.32), SIMD4(0.15, 0.15, 0.3, 1), 1),
@@ -638,7 +928,7 @@ struct PlayableGameView: UIViewRepresentable {
                     offset.y,
                     -offset.x * sin(facing) + offset.z * cos(facing))
                 appendBox(Box(center: player + rotatedOffset, size: size,
-                              texture: texture % count, color: color, solid: false),
+                              texture: proceduralIndex(texture == 2 ? "paintRed" : "paintDark"), color: color * 1.25, solid: false),
                           rotationY: facing, into: &batches)
             }
             // Walking NPCs (stylized figures with real textures).
@@ -657,7 +947,7 @@ struct PlayableGameView: UIViewRepresentable {
                 ]
                 for (offset, size, color) in parts {
                     appendBox(Box(center: npc + offset + SIMD3(0, knocked ? -0.25 : 0, 0),
-                                  size: size, texture: (index + 2) % count,
+                                  size: size, texture: proceduralIndex("plaster"),
                                   color: color, solid: false),
                               rotationY: knocked ? 0.7 : 0, into: &batches)
                 }
@@ -665,17 +955,17 @@ struct PlayableGameView: UIViewRepresentable {
             // Driving car on the road.
             let carCenter = SIMD3<Float>(-2.5, 0, carZ)
             appendBox(Box(center: carCenter + SIMD3(0, 0.55, 0),
-                          size: SIMD3(1.9, 0.7, 4.4), texture: 1 % count,
+                          size: SIMD3(1.9, 0.7, 4.4), texture: proceduralIndex("paintRed"),
                           color: SIMD4(0.85, 0.15, 0.12, 1), solid: false),
                       into: &batches)
             appendBox(Box(center: carCenter + SIMD3(0, 1.15, -0.2),
-                          size: SIMD3(1.7, 0.6, 2.2), texture: 2 % count,
+                          size: SIMD3(1.7, 0.6, 2.2), texture: proceduralIndex("paintDark"),
                           color: SIMD4(0.15, 0.2, 0.3, 1), solid: false),
                       into: &batches)
             for wheelX: Float in [-0.85, 0.85] {
                 for wheelZ: Float in [-1.5, 1.5] {
                     appendBox(Box(center: carCenter + SIMD3(wheelX, 0.32, wheelZ),
-                                  size: SIMD3(0.3, 0.64, 0.64), texture: 0,
+                                  size: SIMD3(0.3, 0.64, 0.64), texture: proceduralIndex("paintDark"),
                                   color: SIMD4(0.08, 0.08, 0.08, 1), solid: false),
                               into: &batches)
                 }
@@ -686,7 +976,7 @@ struct PlayableGameView: UIViewRepresentable {
                 let reach = sin(punchPhase / 0.35 * Float.pi) * 0.9
                 let forward = SIMD3<Float>(sin(facing), 0, cos(facing))
                 appendBox(Box(center: player + SIMD3(0, 1.35, 0) + forward * (0.5 + reach),
-                              size: SIMD3(0.24, 0.24, 0.7), texture: 3 % count,
+                              size: SIMD3(0.24, 0.24, 0.7), texture: proceduralIndex("plaster"),
                               color: SIMD4(0.95, 0.75, 0.55, 1), solid: false),
                           rotationY: facing, into: &batches)
             }
@@ -708,11 +998,20 @@ struct PlayableGameView: UIViewRepresentable {
                 if path.contains("game") { return 2 }
                 return 3
             }
+            func meshCategory(_ mesh: RealMesh) -> Int {
+                let name = mesh.name.uppercased()
+                if name.contains("BLD") || name.contains("STRFRNTS") ||
+                    name.contains("ALLEYBASE") { return 0 }
+                if name.contains("PICKUP") || name.contains("BODY") &&
+                    mesh.archivePath.lowercased().contains("vehicles") { return 1 }
+                if mesh.archivePath.lowercased().contains("characters") { return 2 }
+                return 3
+            }
             let selected = Array(realMeshes.sorted {
-                let left = archiveRank($0), right = archiveRank($1)
+                let left = meshCategory($0), right = meshCategory($1)
                 if left != right { return left < right }
                 return $0.indices.count > $1.indices.count
-            }.prefix(20))
+            }.prefix(24))
             let propSpots: [SIMD3<Float>] = [
                 SIMD3(-6.4, 0, -8), SIMD3(6.4, 0, -4), SIMD3(-6.4, 0, 2),
                 SIMD3(6.4, 0, 14), SIMD3(-6.4, 0, 18), SIMD3(6.4, 0, 24),
@@ -721,30 +1020,55 @@ struct PlayableGameView: UIViewRepresentable {
                 SIMD3(6.4, 0, -32), SIMD3(-12, 0, 8), SIMD3(12, 0, 8),
                 SIMD3(-6.4, 0, -32),
             ]
+            let frontSpots: [(SIMD3<Float>, Float)] = [
+                (SIMD3(-11.5, 0, -16), Float.pi / 2),
+                (SIMD3(11.5, 0, -6), -Float.pi / 2),
+                (SIMD3(-11.5, 0, 6), Float.pi / 2),
+                (SIMD3(11.5, 0, 18), -Float.pi / 2),
+                (SIMD3(-11.5, 0, 28), Float.pi / 2),
+                (SIMD3(11.5, 0, -28), -Float.pi / 2),
+            ]
             var characterSlot = 0
             var vehiclePlaced = false
             var propSlot = 0
+            var frontSlot = 0
             var nearestLabel = ""
-            var nearestDistance: Float = 6
+            var nearestDistance: Float = 9
             for mesh in selected {
-                let path = mesh.archivePath.lowercased()
+                let category = meshCategory(mesh)
                 let origin: SIMD3<Float>
                 let targetHeight: Float
+                let maxFootprint: Float
+                let rotationY: Float
                 let label: String
-                if path.contains("characters") && characterSlot < 4 {
+                if category == 0 && frontSlot < frontSpots.count {
+                    // Original building fronts line the street.
+                    origin = frontSpots[frontSlot].0
+                    rotationY = frontSpots[frontSlot].1
+                    frontSlot += 1
+                    targetHeight = 9
+                    maxFootprint = 16
+                    label = "Original building front \(mesh.name)"
+                } else if category == 2 && characterSlot < 4 {
                     origin = npcPosition(characterSlot)
                     characterSlot += 1
                     targetHeight = 1.8
-                    label = "Original character mesh"
-                } else if path.contains("vehicles") && !vehiclePlaced {
+                    maxFootprint = 2
+                    rotationY = 0
+                    label = "Original character mesh \(mesh.name)"
+                } else if category == 1 && !vehiclePlaced {
                     origin = SIMD3(-2.5, 0, carZ)
                     vehiclePlaced = true
-                    targetHeight = 1.6
-                    label = "Original vehicle mesh"
+                    targetHeight = 1.7
+                    maxFootprint = 5.5
+                    rotationY = 0
+                    label = "Original pickup mesh \(mesh.name)"
                 } else {
                     origin = propSpots[propSlot % propSpots.count]
                     propSlot += 1
-                    targetHeight = path.contains("game") ? 2.6 : 1.6
+                    targetHeight = 2.6
+                    maxFootprint = 6
+                    rotationY = 0
                     label = mesh.name.isEmpty
                         ? "Original mesh \(mesh.archivePath)#\(mesh.entryIndex)"
                         : "Original mesh \(mesh.name)"
@@ -757,7 +1081,9 @@ struct PlayableGameView: UIViewRepresentable {
                         (mesh.textureIndex >= 0 ? " · diffuse mapped" : "")
                 }
                 appendRealMesh(mesh, origin: origin,
-                               targetHeight: targetHeight, into: &batches)
+                               targetHeight: targetHeight,
+                               maxFootprint: maxFootprint,
+                               rotationY: rotationY, into: &batches)
             }
             if nearestLabel != input.nearbyText {
                 DispatchQueue.main.async { [input] in
@@ -768,6 +1094,7 @@ struct PlayableGameView: UIViewRepresentable {
 
         private func appendRealMesh(
             _ mesh: RealMesh, origin: SIMD3<Float>, targetHeight: Float,
+            maxFootprint: Float = 6, rotationY: Float = 0,
             into batches: inout [Int: [Vertex]])
         {
             let extent = mesh.boundsMax - mesh.boundsMin
@@ -793,12 +1120,17 @@ struct PlayableGameView: UIViewRepresentable {
             guard remappedExtent.y > 0.0001 else { return }
             var scale = targetHeight / remappedExtent.y
             let footprint = max(remappedExtent.x, remappedExtent.z)
-            if footprint * scale > 6 { scale = 6 / footprint }
+            if footprint * scale > maxFootprint { scale = maxFootprint / footprint }
             let center = remap((mesh.boundsMin + mesh.boundsMax) / 2)
             let groundOffset = (center.y - min(remappedMin.y, remappedMax.y)) * scale
-            let textureIndex = mesh.textureIndex >= 0
-                ? min(mesh.textureIndex, metalTextures.count - 1)
-                : namedTexture(["BUILDING","WALL","OBJ_","_D"], fallback: 0)
+            let mappedValid = mesh.textureIndex >= 0 &&
+                mesh.textureIndex < textureScores.count &&
+                textureScores[mesh.textureIndex] >= 65
+            let textureIndex = mappedValid
+                ? mesh.textureIndex
+                : namedTexture(["BRICKWALL","ALLEYGREYWALL","CONCRETEWALL","OBJ_","_D"],
+                               procedural: mesh.archivePath.lowercased().contains("vehicles")
+                                   ? "paintRed" : "brick")
             var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
             _ = floats.withUnsafeMutableBytes { destination in
                 mesh.vertexData.copyBytes(to: destination)
@@ -812,9 +1144,14 @@ struct PlayableGameView: UIViewRepresentable {
                 let normal = remap(SIMD3<Float>(floats[base + 5],
                                                 floats[base + 6],
                                                 floats[base + 7]))
-                let position = origin + SIMD3(local.x * scale,
-                                              local.y * scale + groundOffset,
-                                              local.z * scale)
+                let scaled = SIMD3(local.x * scale,
+                                   local.y * scale + groundOffset,
+                                   local.z * scale)
+                let rotated = SIMD3(
+                    scaled.x * cos(rotationY) + scaled.z * sin(rotationY),
+                    scaled.y,
+                    -scaled.x * sin(rotationY) + scaled.z * cos(rotationY))
+                let position = origin + rotated
                 return Vertex(
                     px: position.x, py: position.y, pz: position.z,
                     nx: normal.x, ny: normal.y, nz: normal.z,
@@ -864,7 +1201,7 @@ struct PlayableGameView: UIViewRepresentable {
                 let fps = Double(frameCount) / max(fpsAccumulator, 0.001)
                 frameCount = 0
                 fpsAccumulator = 0
-                if fps < 50 && currentScale > 0.6 {
+                if fps < 45 && currentScale > 0.6 {
                     currentScale = max(0.6, currentScale - 0.1)
                     view.contentScaleFactor = UIScreen.main.scale * currentScale
                 } else if fps > 58 && currentScale < 1 {
@@ -918,7 +1255,10 @@ struct PlayableGameView: UIViewRepresentable {
                     : SIMD3<Float>(-0.4, 0.85, 0.35)),
                 night: input.isNight ? 1 : 0,
                 cameraPosition: target + cameraOffset,
-                fogDensity: input.isNight ? 0.016 : 0.008)
+                fogDensity: input.isNight ? 0.014 : 0.008,
+                viewport: SIMD2<Float>(Float(view.drawableSize.width),
+                                       Float(view.drawableSize.height)),
+                time: elapsed, pad: 0)
 
             guard let commandBuffer = queue.makeCommandBuffer(),
                   let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
@@ -951,6 +1291,9 @@ struct PlayableGameView: UIViewRepresentable {
             var night: Float
             var cameraPosition: SIMD3<Float>
             var fogDensity: Float
+            var viewport: SIMD2<Float>
+            var time: Float
+            var pad: Float
         }
 
         private func perspective(

@@ -157,7 +157,7 @@ struct ContentView: View {
     private var textureGallery: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Real textures (score >= 50 = validated, red = noise)")
+                Text("Real textures — best 3 transformations each (score >= 60 = validated)")
                     .font(.headline)
                 Spacer()
                 Button("Close") { isTextureGalleryVisible = false }
@@ -167,19 +167,34 @@ struct ContentView: View {
                     ForEach(Array(gameDataImporter.realTextures.enumerated()),
                             id: \.offset) { _, texture in
                         VStack(spacing: 4) {
-                            if let image = uiImage(from: texture) {
-                                Image(uiImage: image)
-                                    .resizable()
-                                    .interpolation(.none)
-                                    .aspectRatio(contentMode: .fit)
-                                    .frame(height: 120)
-                                    .border(texture.isValidated ? Color.green : Color.red,
-                                            width: 3)
-                            }
                             Text(texture.name.isEmpty ? texture.format : texture.name)
-                                .font(.caption).lineLimit(2)
-                            Text("\(texture.width)x\(texture.height) score \(texture.validationScore) \(texture.interpretation)")
-                                .font(.caption2).foregroundStyle(.secondary)
+                                .font(.caption.bold()).lineLimit(2)
+                            ForEach(Array(texture.variants.prefix(3).enumerated()),
+                                    id: \.offset) { _, variant in
+                                VStack(spacing: 2) {
+                                    if let image = uiImage(
+                                        rgba: variant.rgbaData,
+                                        width: variant.width,
+                                        height: variant.height) {
+                                        Image(uiImage: image)
+                                            .resizable()
+                                            .interpolation(.none)
+                                            .aspectRatio(contentMode: .fit)
+                                            .frame(height: 84)
+                                            .border(variant.score >= 60
+                                                ? Color.green : Color.red,
+                                                width: 3)
+                                    }
+                                    Text("\(variant.width)x\(variant.height) score \(variant.score) \(variant.interpretation)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            if texture.variants.isEmpty {
+                                Text("\(texture.width)x\(texture.height) score \(texture.validationScore) \(texture.interpretation)")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -190,14 +205,14 @@ struct ContentView: View {
         .padding(16)
     }
 
-    private func uiImage(from texture: RealTexturePreview) -> UIImage? {
-        guard let rgba = texture.rgbaData,
-              rgba.count == texture.width * texture.height * 4,
+    private func uiImage(rgba: Data?, width: Int, height: Int) -> UIImage? {
+        guard let rgba,
+              rgba.count == width * height * 4,
               let provider = CGDataProvider(data: rgba as CFData),
               let image = CGImage(
-                width: texture.width, height: texture.height,
+                width: width, height: height,
                 bitsPerComponent: 8, bitsPerPixel: 32,
-                bytesPerRow: texture.width * 4,
+                bytesPerRow: width * 4,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGBitmapInfo(rawValue:
                     CGImageAlphaInfo.premultipliedLast.rawValue),
