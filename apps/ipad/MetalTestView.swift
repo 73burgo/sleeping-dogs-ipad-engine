@@ -192,11 +192,11 @@ private func makeScene() -> [SceneVertex] {
 
     for side in [-1.0, 1.0] as [Float] {
         for index in 0..<7 {
-            let z = -30.0 + Float(index) * 10.0
-            let height = 9.0 + Float((index * 37 + (side > 0 ? 11 : 0)) % 13)
-            let depth = 8.4
-            let width = 7.0 + Float(index % 3)
-            let x = side * (12.6 + width * 0.22)
+            let z: Float = -30.0 + Float(index) * 10.0
+            let height: Float = 9.0 + Float((index * 37 + (side > 0 ? 11 : 0)) % 13)
+            let depth: Float = 8.4
+            let width: Float = 7.0 + Float(index % 3)
+            let x: Float = side * (12.6 + width * 0.22)
             let color = buildingColors[(index + (side > 0 ? 3 : 0)) % buildingColors.count]
 
             mesh.addBox(
@@ -621,7 +621,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func updateNativeDrawableSize(for view: MTKView) {
-        let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        let scale = view.window?.screen.nativeScale ?? 2.0
         let size = CGSize(
             width: max(view.bounds.width * scale, 1),
             height: max(view.bounds.height * scale, 1))
