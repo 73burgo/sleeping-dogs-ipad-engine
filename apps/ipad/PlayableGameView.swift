@@ -11,18 +11,19 @@ final class PlayableInputModel: ObservableObject {
     @Published var jumpPressed = false
     @Published var interactPressed = false
     @Published var punchPressed = false
-    @Published var isNight = false
+    @Published var isNight = true
     @Published var npcPositions: [SIMD3<Float>] = []
     @Published var carPosition = SIMD3<Float>(-2.5, 0, -30)
     @Published var targetPosition = SIMD3<Float>(8, 0, -18)
     @Published var hitFlash = false
-    @Published var cameraYaw: Float = 0.6
-    @Published var cameraPitch: Float = 0.42
+    @Published var cameraYaw: Float = 0.12
+    @Published var cameraPitch: Float = 0.34
     @Published var cameraDistance: Float = 9
     @Published var framesPerSecond: Double = 0
     @Published var renderScale: Double = 1
-    @Published var playerPosition = SIMD3<Float>(0, 0, 8)
-    @Published var infoText = "Explore the test street. Interact near the door, sign or crates."
+    @Published var playerPosition = SIMD3<Float>(0, 0, 12)
+    @Published var infoText = "Hong Kong night street. Interact near the door, shrine or market stalls."
+    @Published var nearbyText = ""
 }
 
 /// Playable third-person test zone rendered with native Metal. Buildings,
@@ -42,7 +43,7 @@ struct PlayableGameView: UIViewRepresentable {
         view.delegate = context.coordinator
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
-        view.clearColor = MTLClearColor(red: 0.35, green: 0.55, blue: 0.75, alpha: 1)
+        view.clearColor = MTLClearColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1)
         view.preferredFramesPerSecond = 60
         view.isPaused = false
         view.enableSetNeedsDisplay = false
@@ -63,6 +64,8 @@ struct PlayableGameView: UIViewRepresentable {
         private var pipeline: MTLRenderPipelineState?
         private var depthState: MTLDepthStencilState?
         private var metalTextures: [MTLTexture] = []
+        private var textureNames: [String] = []
+    private var textureScores: [Int] = []
         private var textureKey = ""
         private var realMeshes: [RealMesh] = []
         private var meshKey = ""
@@ -117,8 +120,12 @@ struct PlayableGameView: UIViewRepresentable {
                 float3 normal;
                 float2 uv;
                 float4 color;
+                float3 world;
             };
-            struct Uniforms { float4x4 mvp; float3 lightDirection; };
+            struct Uniforms {
+                float4x4 mvp; float3 lightDirection; float night;
+                float3 cameraPosition; float fogDensity;
+            };
             vertex VertexOut gameVertex(VertexIn in [[stage_in]],
                                         constant Uniforms& uniforms [[buffer(1)]]) {
                 VertexOut out;
@@ -126,6 +133,7 @@ struct PlayableGameView: UIViewRepresentable {
                 out.normal = in.normal;
                 out.uv = in.uv;
                 out.color = in.color;
+                out.world = in.position;
                 return out;
             }
             fragment float4 gameFragment(VertexOut in [[stage_in]],
@@ -137,7 +145,13 @@ struct PlayableGameView: UIViewRepresentable {
                 float3 n = normalize(in.normal);
                 float diffuse = max(dot(n, normalize(uniforms.lightDirection)), 0.0);
                 float4 tex = image.sample(linearSampler, in.uv);
-                float3 rgb = tex.rgb * in.color.rgb * (0.35 + 0.75 * diffuse);
+                float ambient = mix(0.42, 0.20, uniforms.night);
+                float3 rgb = tex.rgb * in.color.rgb * (ambient + 0.85 * diffuse);
+                float distance = length(in.world - uniforms.cameraPosition);
+                float fog = 1.0 - exp(-distance * uniforms.fogDensity);
+                float3 fogColor = mix(float3(0.35,0.55,0.75),
+                                      float3(0.03,0.05,0.12), uniforms.night);
+                rgb = mix(rgb, fogColor, clamp(fog, 0.0, 0.92));
                 return float4(rgb, 1.0);
             }
             """
@@ -190,7 +204,8 @@ struct PlayableGameView: UIViewRepresentable {
             guard key != textureKey, let device else { return }
             textureKey = key
             var uploaded: [MTLTexture] = []
-            for preview in previews.prefix(24) {
+            var uploadedNames: [String] = []
+            for preview in previews.prefix(48) {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: preview.bc7Data != nil ? .bc7_rgbaUnorm : .rgba8Unorm,
                     width: preview.width, height: preview.height,
@@ -220,12 +235,23 @@ struct PlayableGameView: UIViewRepresentable {
                     continue
                 }
                 uploaded.append(texture)
+                uploadedNames.append(preview.name.uppercased())
             }
             if uploaded.isEmpty,
                let white = makeSolidTexture(red: 255, green: 255, blue: 255) {
                 uploaded = [white]
             }
             metalTextures = uploaded
+            textureNames = uploadedNames
+        }
+
+        private func namedTexture(_ keywords: [String], fallback: Int) -> Int {
+            for keyword in keywords {
+                if let index = textureNames.firstIndex(where: { $0.contains(keyword) }) {
+                    return index
+                }
+            }
+            return metalTextures.isEmpty ? 0 : fallback % metalTextures.count
         }
 
         func setMeshes(_ meshes: [RealMesh]) {
@@ -255,20 +281,34 @@ struct PlayableGameView: UIViewRepresentable {
         private func sceneBoxes() -> [Box] {
             let count = max(metalTextures.count, 1)
             func tex(_ index: Int) -> Int { index % count }
+            let roadTex = namedTexture(["ASPHALT","ROAD","STREET"], fallback: 1)
+            let pavementTex = namedTexture(["PARKPAVERS","PAVER","SIDEWALK","CONCRETE"], fallback: 2)
+            let buildingTex = namedTexture(["BUILDING","FACADE","WALL","BRICK","SHOP"], fallback: 3)
+            let signTex = namedTexture(["SIGN","SHOP","NEON"], fallback: 4)
+            let lanternTex = namedTexture(["LANTERNRED","LANTERN"], fallback: 5)
+            let shrineTex = namedTexture(["SHRINE"], fallback: 6)
+            let lockboxTex = namedTexture(["LOCKBOX"], fallback: 7)
+            let bodybagTex = namedTexture(["BODYBAG001_D","BODYBAG"], fallback: 8)
             var boxes: [Box] = []
             // Ground, road and sidewalks.
             boxes.append(Box(center: SIMD3(0, -0.25, 0), size: SIMD3(110, 0.5, 110),
-                             texture: tex(0), color: SIMD4(0.55, 0.58, 0.6, 1),
-                             solid: false, uvScale: 16))
+                             texture: pavementTex, color: SIMD4(0.8, 0.82, 0.85, 1),
+                             solid: false, uvScale: 22))
             boxes.append(Box(center: SIMD3(0, 0.02, 0), size: SIMD3(10, 0.08, 110),
-                             texture: tex(1), color: SIMD4(0.22, 0.22, 0.25, 1),
-                             solid: false, uvScale: 10))
+                             texture: roadTex, color: SIMD4(0.55, 0.55, 0.6, 1),
+                             solid: false, uvScale: 18))
             boxes.append(Box(center: SIMD3(-7, 0.06, 0), size: SIMD3(4, 0.12, 110),
-                             texture: tex(2), color: SIMD4(0.75, 0.72, 0.68, 1),
-                             solid: false, uvScale: 12))
+                             texture: pavementTex, color: SIMD4(1.15, 1.1, 1.0, 1),
+                             solid: false, uvScale: 18))
             boxes.append(Box(center: SIMD3(7, 0.06, 0), size: SIMD3(4, 0.12, 110),
-                             texture: tex(2), color: SIMD4(0.75, 0.72, 0.68, 1),
-                             solid: false, uvScale: 12))
+                             texture: pavementTex, color: SIMD4(1.15, 1.1, 1.0, 1),
+                             solid: false, uvScale: 18))
+            // Wet-looking center line and crosswalk stripes.
+            for stripe in 0..<18 {
+                boxes.append(Box(center: SIMD3(0, 0.09, Float(stripe) * 6 - 51),
+                                 size: SIMD3(0.28, 0.03, 2.6), texture: pavementTex,
+                                 color: SIMD4(1.5, 1.35, 0.55, 1), solid: false))
+            }
             // Buildings on both sides with gaps/alleys.
             let buildingData: [(Float, Float, Float, Float)] = [
                 (-16, -22, 12, 18), (-16, -6, 12, 24), (-16, 12, 12, 15),
@@ -280,13 +320,13 @@ struct PlayableGameView: UIViewRepresentable {
                 boxes.append(Box(
                     center: SIMD3(data.0, data.3 / 2, data.1),
                     size: SIMD3(data.2, data.3, 12),
-                    texture: tex(index + 1),
-                    color: SIMD4(0.9, 0.85, 0.8, 1), uvScale: 3))
+                    texture: index % 3 == 0 ? buildingTex : tex(index + 1),
+                    color: SIMD4(1.25, 1.18, 1.1, 1), uvScale: 4))
             }
             // Cross street and extra blocks for a larger zone.
             boxes.append(Box(center: SIMD3(0, 0.03, -18), size: SIMD3(90, 0.08, 9),
-                             texture: tex(1), color: SIMD4(0.3, 0.3, 0.33, 1),
-                             solid: false, uvScale: 12))
+                             texture: roadTex, color: SIMD4(0.6, 0.6, 0.65, 1),
+                             solid: false, uvScale: 18))
             for index in 0..<8 {
                 let x = Float(index) * 13 - 45
                 if abs(x) < 12 { continue }
@@ -311,10 +351,16 @@ struct PlayableGameView: UIViewRepresentable {
             for index in 0..<6 {
                 let side: Float = index % 2 == 0 ? -9.8 : 9.8
                 let z = Float(index) * 9 - 22
-                boxes.append(Box(center: SIMD3(side, 3.4, z),
-                                 size: SIMD3(0.25, 1.6, 4.5),
+                boxes.append(Box(center: SIMD3(side, 3.6, z),
+                                 size: SIMD3(0.25, 2.6, 1.1),
+                                 texture: signTex,
+                                 color: index % 2 == 0
+                                    ? SIMD4(2.2, 0.55, 0.8, 1)
+                                    : SIMD4(0.45, 1.7, 2.0, 1), solid: false))
+                boxes.append(Box(center: SIMD3(side * 0.96, 5.2, z),
+                                 size: SIMD3(0.22, 0.9, 4.8),
                                  texture: tex(index + 3),
-                                 color: SIMD4(1.2, 0.9, 0.7, 1), solid: false))
+                                 color: SIMD4(1.9, 1.25, 0.45, 1), solid: false))
                 boxes.append(Box(center: SIMD3(side * 0.92, 2.4, z),
                                  size: SIMD3(2.2, 0.18, 5),
                                  texture: tex(index + 4),
@@ -339,11 +385,48 @@ struct PlayableGameView: UIViewRepresentable {
                 boxes.append(Box(center: SIMD3(x, 2.2, z),
                                  size: SIMD3(0.18, 4.4, 0.18),
                                  texture: tex(0), color: SIMD4(0.25, 0.25, 0.28, 1)))
-                boxes.append(Box(center: SIMD3(x, 4.55, z),
-                                 size: SIMD3(0.55, 0.3, 0.55),
-                                 texture: tex(index + 2),
-                                 color: SIMD4(1.4, 1.2, 0.7, 1), solid: false))
+                boxes.append(Box(center: SIMD3(x, 4.35, z),
+                                 size: SIMD3(0.72, 0.9, 0.72),
+                                 texture: lanternTex,
+                                 color: SIMD4(2.3, 0.75, 0.55, 1), solid: false))
             }
+            // Texture gallery wall: every loaded real texture, large and
+            // unmissable, along the left facade.
+            for index in 0..<min(metalTextures.count, 16) {
+                let column = index % 8
+                let row = index / 8
+                boxes.append(Box(
+                    center: SIMD3(-9.85, 2.2 + Float(row) * 2.3,
+                                  -24 + Float(column) * 3.1),
+                    size: SIMD3(0.18, 2.0, 2.7), texture: index,
+                    color: SIMD4(1.35, 1.35, 1.35, 1), solid: false))
+            }
+            // Night-market stalls with awnings, counters and lanterns.
+            for index in 0..<6 {
+                let side: Float = index % 2 == 0 ? -7.6 : 7.6
+                let z = Float(index) * 11 - 27
+                boxes.append(Box(center: SIMD3(side, 0.65, z),
+                                 size: SIMD3(2.6, 1.3, 4.6), texture: buildingTex,
+                                 color: SIMD4(1.1, 0.95, 0.8, 1)))
+                boxes.append(Box(center: SIMD3(side, 2.55, z),
+                                 size: SIMD3(3.4, 0.18, 5.4), texture: signTex,
+                                 color: index % 2 == 0
+                                    ? SIMD4(1.7, 0.35, 0.3, 1)
+                                    : SIMD4(0.25, 1.25, 1.5, 1), solid: false))
+                for lantern in 0..<3 {
+                    boxes.append(Box(
+                        center: SIMD3(side, 2.05, z - 1.8 + Float(lantern) * 1.8),
+                        size: SIMD3(0.5, 0.65, 0.5), texture: lanternTex,
+                        color: SIMD4(2.4, 0.8, 0.55, 1), solid: false))
+                }
+            }
+            // Named original-texture props near the spawn.
+            boxes.append(Box(center: SIMD3(6.4, 0.9, 10), size: SIMD3(1.6, 1.8, 0.8),
+                             texture: shrineTex, color: SIMD4(1.5, 1.25, 1.0, 1)))
+            boxes.append(Box(center: SIMD3(-6.2, 0.45, 12), size: SIMD3(1.1, 0.9, 0.8),
+                             texture: lockboxTex, color: SIMD4(1.35, 1.35, 1.35, 1)))
+            boxes.append(Box(center: SIMD3(-6.0, 0.32, 6), size: SIMD3(0.9, 0.64, 2.2),
+                             texture: bodybagTex, color: SIMD4(1.25, 1.25, 1.25, 1)))
             // Interactable door on the right sidewalk.
             let doorX: Float = 9.7 - sin(doorAngle) * 0.9
             let doorZ: Float = 4 + (1 - cos(doorAngle)) * 0.9
@@ -611,72 +694,153 @@ struct PlayableGameView: UIViewRepresentable {
             return batches
         }
 
-        /// Renders extracted original submeshes on the pedestal, normalized
-        /// to a 6 m footprint and slowly rotating, with their real diffuse
-        /// texture when material mapping succeeded.
+        /// Renders extracted original submeshes large in the street:
+        /// character meshes walk with the NPCs, a vehicle mesh drives on
+        /// the road, and the rest stand as props along both sidewalks.
+        /// The tallest bounds axis becomes up (character data is Z-up and
+        /// tiny), and each mesh is scaled to a plausible real-world height.
         private func appendRealMeshes(into batches: inout [Int: [Vertex]]) {
             guard !realMeshes.isEmpty else { return }
-            var boundsMin = realMeshes[0].boundsMin
-            var boundsMax = realMeshes[0].boundsMax
-            for mesh in realMeshes {
-                boundsMin = simd_min(boundsMin, mesh.boundsMin)
-                boundsMax = simd_max(boundsMax, mesh.boundsMax)
+            func archiveRank(_ mesh: RealMesh) -> Int {
+                let path = mesh.archivePath.lowercased()
+                if path.contains("characters") { return 0 }
+                if path.contains("vehicles") { return 1 }
+                if path.contains("game") { return 2 }
+                return 3
             }
-            let extent = boundsMax - boundsMin
-            let maxExtent = max(extent.x, max(extent.y, extent.z))
-            guard maxExtent > 0.0001 else { return }
-            let scale = 6.0 / maxExtent
-            let center = (boundsMin + boundsMax) / 2
-            let angle = elapsed * 0.35
-            let cosA = cos(angle)
-            let sinA = sin(angle)
-            let origin = SIMD3<Float>(0, 0.5 + (center.y - boundsMin.y) * scale, -14)
-            for mesh in realMeshes {
-                let textureIndex = mesh.textureIndex >= 0
-                    ? min(mesh.textureIndex, metalTextures.count - 1) : 0
-                var floats = [Float](
-                    repeating: 0, count: mesh.vertexData.count / 4)
-                _ = floats.withUnsafeMutableBytes { destination in
-                    mesh.vertexData.copyBytes(to: destination)
+            let selected = Array(realMeshes.sorted {
+                let left = archiveRank($0), right = archiveRank($1)
+                if left != right { return left < right }
+                return $0.indices.count > $1.indices.count
+            }.prefix(20))
+            let propSpots: [SIMD3<Float>] = [
+                SIMD3(-6.4, 0, -8), SIMD3(6.4, 0, -4), SIMD3(-6.4, 0, 2),
+                SIMD3(6.4, 0, 14), SIMD3(-6.4, 0, 18), SIMD3(6.4, 0, 24),
+                SIMD3(-6.4, 0, -20), SIMD3(6.4, 0, -24), SIMD3(0, 0, -14),
+                SIMD3(-12, 0, -14), SIMD3(12, 0, -14), SIMD3(-6.4, 0, 30),
+                SIMD3(6.4, 0, -32), SIMD3(-12, 0, 8), SIMD3(12, 0, 8),
+                SIMD3(-6.4, 0, -32),
+            ]
+            var characterSlot = 0
+            var vehiclePlaced = false
+            var propSlot = 0
+            var nearestLabel = ""
+            var nearestDistance: Float = 6
+            for mesh in selected {
+                let path = mesh.archivePath.lowercased()
+                let origin: SIMD3<Float>
+                let targetHeight: Float
+                let label: String
+                if path.contains("characters") && characterSlot < 4 {
+                    origin = npcPosition(characterSlot)
+                    characterSlot += 1
+                    targetHeight = 1.8
+                    label = "Original character mesh"
+                } else if path.contains("vehicles") && !vehiclePlaced {
+                    origin = SIMD3(-2.5, 0, carZ)
+                    vehiclePlaced = true
+                    targetHeight = 1.6
+                    label = "Original vehicle mesh"
+                } else {
+                    origin = propSpots[propSlot % propSpots.count]
+                    propSlot += 1
+                    targetHeight = path.contains("game") ? 2.6 : 1.6
+                    label = mesh.name.isEmpty
+                        ? "Original mesh \(mesh.archivePath)#\(mesh.entryIndex)"
+                        : "Original mesh \(mesh.name)"
                 }
-                guard floats.count >= mesh.vertexCount * 8 else { continue }
-                func vertex(_ index: UInt32) -> Vertex? {
-                    let base = Int(index) * 8
-                    guard base + 7 < floats.count else { return nil }
-                    let local = SIMD3<Float>(floats[base], floats[base + 1],
-                                             floats[base + 2]) - center
-                    let scaled = local * scale
-                    let rotated = SIMD3<Float>(
-                        scaled.x * cosA + scaled.z * sinA,
-                        scaled.y,
-                        -scaled.x * sinA + scaled.z * cosA)
-                    let normal = SIMD3<Float>(floats[base + 5], floats[base + 6],
-                                              floats[base + 7])
-                    let rotatedNormal = SIMD3<Float>(
-                        normal.x * cosA + normal.z * sinA, normal.y,
-                        -normal.x * sinA + normal.z * cosA)
-let position = origin + rotated
-                    return Vertex(
-                        px: position.x, py: position.y, pz: position.z,
-                        nx: rotatedNormal.x, ny: rotatedNormal.y,
-                        nz: rotatedNormal.z,
-                        u: floats[base + 3], v: 1 - floats[base + 4],
-                        r: 1, g: 1, b: 1, a: 1)
+                let distance = simd_length(SIMD2(player.x - origin.x,
+                                                 player.z - origin.z))
+                if distance < nearestDistance {
+                    nearestDistance = distance
+                    nearestLabel = label + " · \(mesh.indices.count / 3) tris" +
+                        (mesh.textureIndex >= 0 ? " · diffuse mapped" : "")
                 }
-                var triangle: [Vertex] = []
-                triangle.reserveCapacity(3)
-                for index in mesh.indices {
-                    if let vertex = vertex(index) {
-                        triangle.append(vertex)
-                    } else {
-                        triangle.removeAll()
-                    }
-                    if triangle.count == 3 {
-                        batches[textureIndex, default: []].append(contentsOf: triangle)
-                        triangle.removeAll(keepingCapacity: true)
-                    }
+                appendRealMesh(mesh, origin: origin,
+                               targetHeight: targetHeight, into: &batches)
+            }
+            if nearestLabel != input.nearbyText {
+                DispatchQueue.main.async { [input] in
+                    input.nearbyText = nearestLabel
                 }
             }
+        }
+
+        private func appendRealMesh(
+            _ mesh: RealMesh, origin: SIMD3<Float>, targetHeight: Float,
+            into batches: inout [Int: [Vertex]])
+        {
+            let extent = mesh.boundsMax - mesh.boundsMin
+            guard extent.x > 0.0001, extent.y > 0.0001, extent.z > 0.0001
+            else { return }
+            // Tallest axis is up: character bounds are ~0.36 tall in Z,
+            // props are usually tallest in Y.
+            let upAxis = extent.z >= extent.y && extent.z >= extent.x ? 2
+                : (extent.y >= extent.x ? 1 : 0)
+            func remap(_ value: SIMD3<Float>) -> SIMD3<Float> {
+                switch upAxis {
+                case 2: return SIMD3(value.x, value.z, -value.y)
+                case 0: return SIMD3(value.z, value.x, value.y)
+                default: return value
+                }
+            }
+            let remappedMin = remap(mesh.boundsMin)
+            let remappedMax = remap(mesh.boundsMax)
+            let remappedExtent = SIMD3(
+                abs(remappedMax.x - remappedMin.x),
+                abs(remappedMax.y - remappedMin.y),
+                abs(remappedMax.z - remappedMin.z))
+            guard remappedExtent.y > 0.0001 else { return }
+            var scale = targetHeight / remappedExtent.y
+            let footprint = max(remappedExtent.x, remappedExtent.z)
+            if footprint * scale > 6 { scale = 6 / footprint }
+            let center = remap((mesh.boundsMin + mesh.boundsMax) / 2)
+            let groundOffset = (center.y - min(remappedMin.y, remappedMax.y)) * scale
+            let textureIndex = mesh.textureIndex >= 0
+                ? min(mesh.textureIndex, metalTextures.count - 1)
+                : namedTexture(["BUILDING","WALL","OBJ_","_D"], fallback: 0)
+            var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
+            _ = floats.withUnsafeMutableBytes { destination in
+                mesh.vertexData.copyBytes(to: destination)
+            }
+            guard floats.count >= mesh.vertexCount * 8 else { return }
+            func vertex(_ index: UInt32) -> Vertex? {
+                let base = Int(index) * 8
+                guard base + 7 < floats.count else { return nil }
+                let local = remap(SIMD3<Float>(floats[base], floats[base + 1],
+                                               floats[base + 2])) - center
+                let normal = remap(SIMD3<Float>(floats[base + 5],
+                                                floats[base + 6],
+                                                floats[base + 7]))
+                let position = origin + SIMD3(local.x * scale,
+                                              local.y * scale + groundOffset,
+                                              local.z * scale)
+                return Vertex(
+                    px: position.x, py: position.y, pz: position.z,
+                    nx: normal.x, ny: normal.y, nz: normal.z,
+                    u: floats[base + 3], v: 1 - floats[base + 4],
+                    r: 1.25, g: 1.25, b: 1.25, a: 1)
+            }
+            var triangle: [Vertex] = []
+            triangle.reserveCapacity(3)
+            for index in mesh.indices {
+                if let vertex = vertex(index) {
+                    triangle.append(vertex)
+                } else {
+                    triangle.removeAll()
+                }
+                if triangle.count == 3 {
+                    batches[textureIndex, default: []].append(contentsOf: triangle)
+                    triangle.removeAll(keepingCapacity: true)
+                }
+            }
+            // Fake contact shadow.
+            appendBox(Box(center: origin + SIMD3(0, 0.04, 0),
+                          size: SIMD3(max(1.2, remappedExtent.x * scale), 0.03,
+                                      max(1.2, remappedExtent.z * scale)),
+                          texture: 0, color: SIMD4(0.08, 0.08, 0.1, 1),
+                          solid: false),
+                      into: &batches)
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -751,7 +915,10 @@ let position = origin + rotated
                 mvp: projection * viewMatrix,
                 lightDirection: simd_normalize(input.isNight
                     ? SIMD3<Float>(0.3, 0.9, -0.2)
-                    : SIMD3<Float>(-0.4, 0.85, 0.35)))
+                    : SIMD3<Float>(-0.4, 0.85, 0.35)),
+                night: input.isNight ? 1 : 0,
+                cameraPosition: target + cameraOffset,
+                fogDensity: input.isNight ? 0.016 : 0.008)
 
             guard let commandBuffer = queue.makeCommandBuffer(),
                   let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
@@ -781,7 +948,9 @@ let position = origin + rotated
         private struct Uniforms {
             var mvp: simd_float4x4
             var lightDirection: SIMD3<Float>
-            var padding: Float = 0
+            var night: Float
+            var cameraPosition: SIMD3<Float>
+            var fogDensity: Float
         }
 
         private func perspective(

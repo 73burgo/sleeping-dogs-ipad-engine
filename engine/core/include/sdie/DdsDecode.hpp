@@ -25,7 +25,11 @@ struct DdsDecodeResult {
 // 3=BC3/DXT5), as stored in Sleeping Dogs temp data.
 [[nodiscard]] DdsDecodeResult decodeBcTexture(const std::uint8_t* data, std::size_t dataSize,
                                               std::uint32_t width, std::uint32_t height,
-                                              int mode);
+                                              int mode, bool swapEndpointBytes = false);
+// 0..100 plausibility: smooth photographic/game textures score high,
+// random-noise decodes (wrong offset/format/dimensions) score low.
+[[nodiscard]] int imageSmoothnessScore(const std::uint8_t* rgba,
+                                       std::uint32_t width, std::uint32_t height);
 } // namespace sdie
 extern "C" {
 // Returns 1 on success. output must hold width*height*4 bytes for CPU formats,

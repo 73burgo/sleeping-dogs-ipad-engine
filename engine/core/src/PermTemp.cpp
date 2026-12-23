@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <cctype>
 #include <sstream>
 #include <utility>
 
@@ -97,6 +98,20 @@ struct ChunkInfo {
 };
 } // namespace
 
+int textureNameScore(const std::string& name) {
+    std::string upper = name;
+    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    int score = 0;
+    auto has = [&](const char* token) { return upper.find(token) != std::string::npos; };
+    if (has("_D") || has("DIFFUSE") || has("COLOR")) score += 60;
+    for (const char* token : {"BUILDING","ROAD","STREET","WALL","SIGN","SHOP","CONCRETE","ASPHALT","BRICK","PAVER","SIDEWALK","FACADE","STORE","NEON","LANTERN","SHRINE","LOCKBOX","BODYBAG","OBJ_","PROP","VEHICLE","CAR_","CHAR","SKIN","CLOTH"})
+        if (has(token)) score += 45;
+    for (const char* token : {"_S","SPEC","_N","NORMAL","MINIMAP","FX_","ALPHA","MASK","SHADOW","LIGHTMAP","OCCLUSION","REFLECT","ENV"})
+        if (has(token)) score -= 70;
+    if (upper.empty()) score -= 20;
+    return score;
+}
+
 PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
                              std::size_t permSize, const PermTempLimits& limits) {
     PermTempResult result;
@@ -115,6 +130,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
     std::vector<ChunkInfo> chunks;
     std::map<std::uint32_t, StreamInfo> streams;
     std::map<std::uint32_t, std::uint32_t> materialDiffuse; // material -> texture id
+    std::map<std::uint32_t, std::vector<MaterialSlotInfo>> slotsByMaterial;
     std::set<std::uint32_t> loadedTextureIds;
 
     std::size_t offset = 0;
@@ -210,7 +226,10 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
                     break;
                 const std::uint32_t slotType = u32(perm + cursor);
                 const std::uint32_t textureId = u32(perm + cursor + 6 * 4);
-                if (slotType == kDiffuseSlotType)
+                MaterialSlotInfo slot{slotType, textureId, chunk.resourceId};
+                result.materialSlots.push_back(slot);
+                slotsByMaterial[chunk.resourceId].push_back(slot);
+                if (slotType == kDiffuseSlotType && textureId != 0)
                     materialDiffuse[chunk.resourceId] = textureId;
                 cursor += 12 * 4;
             }
@@ -223,9 +242,40 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
         }
     }
 
-    // Pass 2: textures from perm descriptors + temp payload.
-    for (const auto& chunk : chunks) {
-        if (chunk.type != kTextureType) continue;
+    // Materials without the known diffuse slot but with exactly one
+    // non-zero texture slot use that slot as diffuse. All slot types are
+    // still reported so unknown layouts remain visible in diagnostics.
+    for (const auto& [materialId, slots] : slotsByMaterial) {
+        if (materialDiffuse.count(materialId)) continue;
+        std::vector<MaterialSlotInfo> nonzero;
+        for (const auto& slot : slots) if (slot.textureId != 0) nonzero.push_back(slot);
+        if (nonzero.size() == 1) materialDiffuse[materialId] = nonzero[0].textureId;
+    }
+    std::set<std::uint32_t> diffuseNeeded;
+    for (const auto& [materialId, textureId] : materialDiffuse) diffuseNeeded.insert(textureId);
+
+    // Pass 2: textures from perm descriptors + temp payload. Candidates are
+    // ranked before decoding: textures actually referenced as diffuse by a
+    // material in this entry first, then visible city/prop diffuse names,
+    // then larger textures. Specular/normal/minimap/FX names sink.
+    std::vector<const ChunkInfo*> textureChunks;
+    for (const auto& chunk : chunks)
+        if (chunk.type == kTextureType) textureChunks.push_back(&chunk);
+    std::sort(textureChunks.begin(), textureChunks.end(),
+              [&](const ChunkInfo* a, const ChunkInfo* b) {
+                  auto rank = [&](const ChunkInfo* chunk) {
+                      int score = textureNameScore(chunk->name);
+                      if (diffuseNeeded.count(chunk->resourceId)) score += 10000;
+                      const auto vn = fields(*chunk, 14);
+                      if (vn.size() >= 14 && vn[13] > 0)
+                          score += static_cast<int>(std::min<std::int64_t>(vn[13] / 16384, 200));
+                      return score;
+                  };
+                  const int ra = rank(a), rb = rank(b);
+                  return ra != rb ? ra > rb : a->offset < b->offset;
+              });
+    for (const ChunkInfo* chunkPtr : textureChunks) {
+        const auto& chunk = *chunkPtr;
         if (result.textures.size() >= limits.maxTextures) break;
         if (loadedTextureIds.count(chunk.resourceId)) continue;
         const auto vn = fields(chunk, 55);
@@ -309,20 +359,84 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
                 std::to_string(tempLength));
             continue;
         }
-        auto decoded = decodeBcTexture(
-            temp + tempOffset, static_cast<std::size_t>(tempLength),
-            chosen.first, chosen.second, mode);
-        if (!decoded.success) {
-            result.errors.push_back("texture decode failed: " + decoded.error);
+        // 0.9.0 device screenshot showed confetti noise: the canonical
+        // vn[12]/vn[13] interpretation may be wrong for this build.
+        // Try defensible alternative interpretations and keep the decode
+        // with the best image-plausibility score instead of guessing.
+        struct Candidate { std::int64_t offset; std::uint32_t w; std::uint32_t h;
+                           int mode; bool swap; std::string label; };
+        std::vector<Candidate> tries;
+        auto addTry = [&](std::int64_t off, std::uint32_t w, std::uint32_t h,
+                          int m, bool swap, std::string label) {
+            if (off < 0 || w == 0 || h == 0) return;
+            const std::size_t need = bcBytes(w, h, m);
+            if (!rangeOk(static_cast<std::size_t>(off), need, tempSize)) return;
+            for (const auto& t : tries)
+                if (t.offset == off && t.w == w && t.h == h && t.mode == m &&
+                    t.swap == swap) return;
+            tries.push_back({off, w, h, m, swap, std::move(label)});
+        };
+        const std::size_t baseBytes = bcBytes(chosen.first, chosen.second, mode);
+        addTry(tempOffset, chosen.first, chosen.second, mode, false, "vn12-temp");
+        addTry(tempOffset + 16, chosen.first, chosen.second, mode, false, "vn12+16");
+        addTry(tempOffset + 32, chosen.first, chosen.second, mode, false, "vn12+32");
+        addTry(tempOffset - 16, chosen.first, chosen.second, mode, false, "vn12-16");
+        addTry(tempOffset - static_cast<std::int64_t>(result.permSize),
+               chosen.first, chosen.second, mode, false, "vn12-absolute");
+        addTry(tempOffset + tempLength - static_cast<std::int64_t>(baseBytes),
+               chosen.first, chosen.second, mode, false, "base-mip-at-end");
+        addTry(static_cast<std::int64_t>(tempSize) - tempLength,
+               chosen.first, chosen.second, mode, false, "temp-end-aligned");
+        addTry(tempOffset, chosen.second, chosen.first, mode, false, "dims-swapped");
+        addTry(tempOffset, chosen.first, chosen.second, mode, true, "endpoints-swapped");
+        for (int m = 1; m <= 3; ++m) {
+            if (m == mode) continue;
+            if (bcBytes(chosen.first, chosen.second, m) ==
+                    static_cast<std::size_t>(tempLength) ||
+                bcMipBytes(chosen.first, chosen.second, m) ==
+                    static_cast<std::size_t>(tempLength))
+                addTry(tempOffset, chosen.first, chosen.second, m, false,
+                       "format-" + std::to_string(m));
+        }
+        for (std::size_t i = 0; i + 1 < vn.size(); ++i) {
+            if (vn[i] >= 0 && vn[i + 1] > 0 &&
+                (static_cast<std::size_t>(vn[i + 1]) == baseBytes ||
+                 static_cast<std::size_t>(vn[i + 1]) ==
+                     bcMipBytes(chosen.first, chosen.second, mode)))
+                addTry(vn[i], chosen.first, chosen.second, mode, false,
+                       "field" + std::to_string(i) + "-offset");
+        }
+        int bestScore = -1;
+        Candidate best = tries.front();
+        std::vector<std::uint8_t> bestRgba;
+        for (const auto& t : tries) {
+            auto decoded = decodeBcTexture(
+                temp + t.offset, bcBytes(t.w, t.h, t.mode), t.w, t.h, t.mode,
+                t.swap);
+            if (!decoded.success) continue;
+            const int score = imageSmoothnessScore(
+                decoded.texture.rgba.data(), t.w, t.h);
+            if (score > bestScore) {
+                bestScore = score;
+                best = t;
+                bestRgba = std::move(decoded.texture.rgba);
+                if (bestScore >= 92) break;
+            }
+        }
+        if (bestScore < 0) {
+            result.errors.push_back("texture decode failed for all interpretations");
             continue;
         }
         PermTexture texture;
         texture.resourceId = chunk.resourceId;
-        texture.width = chosen.first;
-        texture.height = chosen.second;
-        texture.formatCode = mode;
+        texture.width = best.w;
+        texture.height = best.h;
+        texture.formatCode = best.mode;
         texture.name = chunk.name;
-        texture.rgba = std::move(decoded.texture.rgba);
+        texture.validationScore = bestScore;
+        texture.interpretation = best.label + " off=" +
+            std::to_string(best.offset) + " fmt=" + std::to_string(best.mode);
+        texture.rgba = std::move(bestRgba);
         loadedTextureIds.insert(chunk.resourceId);
         result.textures.push_back(std::move(texture));
     }
@@ -404,13 +518,16 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
                 continue;
             }
             PermMesh mesh;
+            mesh.name = chunk.name;
             mesh.materialId = materialId;
             const auto diffuseIt = materialDiffuse.find(materialId);
             if (diffuseIt != materialDiffuse.end()) {
                 mesh.diffuseTextureId = diffuseIt->second;
                 const auto texIt = textureIndexById.find(diffuseIt->second);
-                if (texIt != textureIndexById.end())
+                if (texIt != textureIndexById.end()) {
                     mesh.textureIndex = texIt->second;
+                    ++result.diffuseMappedMeshes;
+                }
             }
             mesh.vertices.resize(vertexCount);
             bool finite = true;
@@ -540,6 +657,18 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
             << " skeletons=" << result.skeletonChunks
             << " meshes=" << result.meshes.size()
             << " vertices=" << totalVertices << " indices=" << totalIndices;
+    {
+        std::map<std::uint32_t, std::size_t> slotCounts;
+        for (const auto& slot : result.materialSlots) ++slotCounts[slot.slotType];
+        summary << " diffuseMapped=" << result.diffuseMappedMeshes << " slots=";
+        bool first = true;
+        for (const auto& [type, count] : slotCounts) {
+            if (!first) summary << ",";
+            first = false;
+            summary << hex32(type) << ":" << count;
+        }
+        if (slotCounts.empty()) summary << "none";
+    }
     if (!result.errors.empty()) {
         summary << " errors=" << result.errors.size() << " first=\""
                 << result.errors.front() << "\"";
@@ -549,14 +678,16 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
 }
 
 // Blob layout (little-endian):
-//   char[4] "SDPT", u32 version=1
+//   char[4] "SDPT", u32 version=3
 //   u32 textureCount, u32 meshCount
 //   u32 textureDescriptors, u32 materialChunks, u32 streamChunks,
 //   u32 meshInfoChunks, u32 skeletonChunks, u32 chunkCount
 //   u32 summaryLength, summary bytes
+//   u32 materialSlotCount, per slot: u32 slotType, u32 textureId, u32 materialId
 //   per texture: u32 resourceId, u32 width, u32 height, i32 formatCode,
 //                u32 nameLength, name bytes, u32 rgbaLength, rgba bytes
-//   per mesh: u32 materialId, u32 diffuseTextureId, i32 textureIndex,
+//   per mesh: u32 nameLength, name bytes, u32 materialId,
+//             u32 diffuseTextureId, i32 textureIndex,
 //             u32 vertexCount, u32 indexCount,
 //             f32 boundsMin[3], f32 boundsMax[3],
 //             vertices (pos3, uv2, normal3 = 8 f32), indices u32
@@ -578,7 +709,7 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
         out.insert(out.end(), bytes, bytes + n);
     };
     putBytes("SDPT", 4);
-    put32(1);
+    put32(3);
     put32(static_cast<std::uint32_t>(result.textures.size()));
     put32(static_cast<std::uint32_t>(result.meshes.size()));
     put32(static_cast<std::uint32_t>(result.textureDescriptors));
@@ -589,6 +720,12 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
     put32(static_cast<std::uint32_t>(result.chunkCount));
     put32(static_cast<std::uint32_t>(result.summary.size()));
     putBytes(result.summary.data(), result.summary.size());
+    put32(static_cast<std::uint32_t>(result.materialSlots.size()));
+    for (const auto& slot : result.materialSlots) {
+        put32(slot.slotType);
+        put32(slot.textureId);
+        put32(slot.materialId);
+    }
     for (const auto& texture : result.textures) {
         put32(texture.resourceId);
         put32(texture.width);
@@ -596,10 +733,15 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
         put32(static_cast<std::uint32_t>(texture.formatCode));
         put32(static_cast<std::uint32_t>(texture.name.size()));
         putBytes(texture.name.data(), texture.name.size());
+        put32(static_cast<std::uint32_t>(texture.validationScore));
+        put32(static_cast<std::uint32_t>(texture.interpretation.size()));
+        putBytes(texture.interpretation.data(), texture.interpretation.size());
         put32(static_cast<std::uint32_t>(texture.rgba.size()));
         putBytes(texture.rgba.data(), texture.rgba.size());
     }
     for (const auto& mesh : result.meshes) {
+        put32(static_cast<std::uint32_t>(mesh.name.size()));
+        putBytes(mesh.name.data(), mesh.name.size());
         put32(mesh.materialId);
         put32(mesh.diffuseTextureId);
         put32(static_cast<std::uint32_t>(mesh.textureIndex));

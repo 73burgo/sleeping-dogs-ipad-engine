@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 8 (version 0.9.0, build 14) provides:
+Milestone 9 (version 1.0.0, build 15) provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -79,10 +79,14 @@ Milestone 8 (version 0.9.0, build 14) provides:
   payload). Texture descriptors (`0xCDBFA090`, DXT1/3/5) decode from temp
   into Metal textures; material (`0xF5F8516F`), stream (`0x7A971479`) and
   mesh-info (`0x6DF963B3`) chunks yield real submeshes with UVs and
-  diffuse-texture mapping, rendered normalized on a pedestal in the test
-  zone. The zone also gained NPCs, a driving car, Punch with hit
-  feedback, a minimap with target marker and a Day/Night toggle.
-  See `docs/MILESTONE-8.md`
+  diffuse-texture mapping. Milestone 9 makes the result visible: texture
+  candidates are ranked by material diffuse need and visible city/prop
+  names (specular/normal/minimap/FX sink), up to 48 textures are loaded,
+  diffuse ids resolve globally across entries/archives, and original
+  character/vehicle/prop meshes are axis-corrected, scaled to real-world
+  height and placed in a neon Hong Kong night street with fog, market
+  stalls, red lanterns, a texture gallery wall and named shrine/lockbox/
+  bodybag props. See `docs/MILESTONE-9.md`
 - CMake/Xcode project generation
 - GitHub Actions workflow for an unsigned device IPA and simulator app
 

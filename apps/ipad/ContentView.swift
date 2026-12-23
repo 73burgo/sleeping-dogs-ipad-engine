@@ -13,6 +13,7 @@ struct ContentView: View {
     @StateObject private var gameDataImporter = GameDataImportModel()
     @StateObject private var input = PlayableInputModel()
     @State private var isGameDataPanelVisible = false
+    @State private var isTextureGalleryVisible = false
     @State private var joystickOffset = CGSize.zero
     @State private var lastCameraDrag: CGSize?
     @State private var lastPinchScale: CGFloat = 1
@@ -42,6 +43,15 @@ struct ContentView: View {
                 HStack(alignment: .top) {
                     hud
                     Spacer()
+                    Button {
+                        isTextureGalleryVisible.toggle()
+                    } label: {
+                        Label("Textures", systemImage: "photo.on.rectangle")
+                            .font(.headline)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
+                    }
                     Button {
                         isGameDataPanelVisible.toggle()
                     } label: {
@@ -125,6 +135,9 @@ struct ContentView: View {
                 .padding(24)
             }
 
+            if isTextureGalleryVisible {
+                textureGallery
+            }
             if isGameDataPanelVisible {
                 HStack {
                     Spacer()
@@ -141,9 +154,62 @@ struct ContentView: View {
         .persistentSystemOverlays(.hidden)
     }
 
+    private var textureGallery: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Real textures (score >= 50 = validated, red = noise)")
+                    .font(.headline)
+                Spacer()
+                Button("Close") { isTextureGalleryVisible = false }
+            }
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170))], spacing: 12) {
+                    ForEach(Array(gameDataImporter.realTextures.enumerated()),
+                            id: \.offset) { _, texture in
+                        VStack(spacing: 4) {
+                            if let image = uiImage(from: texture) {
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .interpolation(.none)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(height: 120)
+                                    .border(texture.isValidated ? Color.green : Color.red,
+                                            width: 3)
+                            }
+                            Text(texture.name.isEmpty ? texture.format : texture.name)
+                                .font(.caption).lineLimit(2)
+                            Text("\(texture.width)x\(texture.height) score \(texture.validationScore) \(texture.interpretation)")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .padding(16)
+    }
+
+    private func uiImage(from texture: RealTexturePreview) -> UIImage? {
+        guard let rgba = texture.rgbaData,
+              rgba.count == texture.width * texture.height * 4,
+              let provider = CGDataProvider(data: rgba as CFData),
+              let image = CGImage(
+                width: texture.width, height: texture.height,
+                bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: texture.width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue:
+                    CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil,
+                shouldInterpolate: false, intent: .defaultIntent)
+        else { return nil }
+        return UIImage(cgImage: image)
+    }
+
     private var hud: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Sleeping Dogs Test Zone")
+            Text("Sleeping Dogs — Hong Kong Night Street")
                 .font(.headline)
             Text(milestoneName)
                 .font(.caption)
@@ -152,12 +218,16 @@ struct ContentView: View {
                         input.framesPerSecond, input.renderScale * 100))
             Text(String(format: "Position %.1f, %.1f",
                         input.playerPosition.x, input.playerPosition.z))
-            Text("Real textures: \(gameDataImporter.realTextures.count) · " +
-                 "Real meshes: \(gameDataImporter.extractionStats.realMeshes.count) " +
-                 "(\(gameDataImporter.extractionStats.realVertices) verts) · " +
-                 "QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses)")
+            Text("Real textures: \(gameDataImporter.realTextures.count) (validated \(gameDataImporter.realTextures.filter { $0.isValidated }.count)) · " +
+                 "Real meshes: \(gameDataImporter.extractionStats.realMeshes.count) · " +
+                 "Diffuse mapped: \(gameDataImporter.extractionStats.diffuseMapped)")
+            Text("QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses) · " +
+                 "\(gameDataImporter.extractionStats.realVertices) verts")
             Text("Target: \(Int(simdLength(input.playerPosition, input.targetPosition))) m · " +
-                 "NPCs: 4 · Car on road · Model on pedestal at 0,-14")
+                 "NPCs: 4 · Original meshes in street")
+            if !input.nearbyText.isEmpty {
+                Text(input.nearbyText).lineLimit(1)
+            }
             if let first = gameDataImporter.realTextures.first {
                 Text("First: \(first.archivePath) #\(first.entryIndex) " +
                      "\(first.width)×\(first.height) \(first.format)")

@@ -2,6 +2,7 @@
 #include "sdie/ResourceSignature.hpp"
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 namespace sdie {
 namespace {
 std::uint32_t le32(const std::uint8_t* p){return std::uint32_t(p[0])|(std::uint32_t(p[1])<<8)|(std::uint32_t(p[2])<<16)|(std::uint32_t(p[3])<<24);}
@@ -11,7 +12,7 @@ Rgba rgb565(std::uint16_t v){std::uint32_t r=(v>>11)&31,g=(v>>5)&63,b=v&31;retur
 Rgba mix(Rgba a,Rgba b,int wa,int wb){int s=wa+wb;return {std::uint8_t((a.r*wa+b.r*wb)/s),std::uint8_t((a.g*wa+b.g*wb)/s),std::uint8_t((a.b*wa+b.b*wb)/s),255};}
 void put(std::vector<std::uint8_t>& out,std::uint32_t w,std::uint32_t x,std::uint32_t y,Rgba c){std::size_t o=(std::size_t(y)*w+x)*4;out[o]=c.r;out[o+1]=c.g;out[o+2]=c.b;out[o+3]=c.a;}
 DdsDecodeResult fail(std::string e){DdsDecodeResult r;r.error=std::move(e);return r;}
-bool decodeBc(const std::uint8_t* src,std::size_t size,std::uint32_t w,std::uint32_t h,int mode,std::vector<std::uint8_t>& out,std::string& error){
+bool decodeBc(const std::uint8_t* src,std::size_t size,std::uint32_t w,std::uint32_t h,int mode,std::vector<std::uint8_t>& out,std::string& error,bool swapEndpointBytes=false){
  const std::size_t blockSize=mode==1?8:16; const std::uint32_t bx=(w+3)/4,by=(h+3)/4;
  if(size<std::size_t(bx)*by*blockSize){error="DDS pixel data is truncated.";return false;}
  out.assign(std::size_t(w)*h*4,0);
@@ -25,7 +26,8 @@ bool decodeBc(const std::uint8_t* src,std::size_t size,std::uint32_t w,std::uint
    else{for(int i=1;i<5;++i)table[i+1]=std::uint8_t(((5-i)*a0+i*a1)/5);table[6]=0;table[7]=255;}
    std::uint64_t bits=0;for(int i=0;i<6;++i)bits|=std::uint64_t(block[2+i])<<(8*i);
    for(int i=0;i<16;++i){alpha[i]=table[(bits>>(3*i))&7];}color=block+8;}
-  std::uint16_t c0=le16(color),c1=le16(color+2);Rgba colors[4];colors[0]=rgb565(c0);colors[1]=rgb565(c1);
+  std::uint16_t c0=le16(color),c1=le16(color+2);
+  if(swapEndpointBytes){c0=std::uint16_t((c0<<8)|(c0>>8));c1=std::uint16_t((c1<<8)|(c1>>8));}Rgba colors[4];colors[0]=rgb565(c0);colors[1]=rgb565(c1);
   bool punch=(mode==1&&c0<=c1);
   if(!punch){colors[2]=mix(colors[0],colors[1],2,1);colors[3]=mix(colors[0],colors[1],1,2);}
   else{colors[2]=mix(colors[0],colors[1],1,1);colors[3]={0,0,0,0};}
@@ -35,11 +37,30 @@ bool decodeBc(const std::uint8_t* src,std::size_t size,std::uint32_t w,std::uint
  return true;
 }
 } // namespace
-DdsDecodeResult decodeBcTexture(const std::uint8_t* data,std::size_t dataSize,std::uint32_t width,std::uint32_t height,int mode){
+int imageSmoothnessScore(const std::uint8_t* rgba,std::uint32_t width,std::uint32_t height){
+ if(!rgba||width<2||height<2)return 0;
+ double diff=0; std::size_t samples=0; int transparent=0;
+ const std::uint32_t stepX=std::max(1u,width/128), stepY=std::max(1u,height/128);
+ for(std::uint32_t y=0;y+stepY<height;y+=stepY)for(std::uint32_t x=0;x+stepX<width;x+=stepX){
+  const std::uint8_t* a=rgba+(std::size_t(y)*width+x)*4;
+  const std::uint8_t* b=rgba+(std::size_t(y)*width+x+stepX)*4;
+  const std::uint8_t* c=rgba+(std::size_t(y+stepY)*width+x)*4;
+  for(int ch=0;ch<3;++ch){diff+=std::abs(int(a[ch])-int(b[ch]));diff+=std::abs(int(a[ch])-int(c[ch]));}
+  if(a[3]<16)++transparent;
+  samples+=6;
+ }
+ if(!samples)return 0;
+ const double mean=diff/double(samples); // noise ~85, game texture ~5-30
+ int score=int(100.0-std::min(100.0,mean*1.6));
+ const double transparentRatio=double(transparent)/double(std::max<std::size_t>(1,samples/6));
+ if(transparentRatio>0.9)score=std::min(score,20);
+ return std::max(0,std::min(100,score));
+}
+DdsDecodeResult decodeBcTexture(const std::uint8_t* data,std::size_t dataSize,std::uint32_t width,std::uint32_t height,int mode,bool swapEndpointBytes){
  if(!data||width==0||height==0||width>8192||height>8192||mode<1||mode>3)return fail("Invalid BC texture parameters.");
  DdsDecodeResult result;result.texture.width=width;result.texture.height=height;
  result.texture.format=mode==1?"BC1/DXT1":mode==2?"BC2/DXT3":"BC3/DXT5";
- if(!decodeBc(data,dataSize,width,height,mode,result.texture.rgba,result.error))return result;
+ if(!decodeBc(data,dataSize,width,height,mode,result.texture.rgba,result.error,swapEndpointBytes))return result;
  result.success=true;return result;
 }
 DdsDecodeResult decodeDdsTexture(const std::uint8_t* data,std::size_t dataSize,std::uint32_t maxDimension){

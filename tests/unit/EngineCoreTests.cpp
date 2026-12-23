@@ -6,6 +6,7 @@
 #include "sdie/GameDataInventory.hpp"
 #include "sdie/Math.hpp"
 #include "sdie/PermTemp.hpp"
+#include "sdie/DdsDecode.hpp"
 #include "sdie/Qcmp.hpp"
 #include "sdie/ResourceSignature.hpp"
 #include "sdie/WorldStreaming.hpp"
@@ -149,7 +150,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.9.0", "engine version is 0.9.0");
+    passed &= check(sdie::engineVersion() == "1.0.0", "engine version is 1.0.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1096,6 +1097,16 @@ int main() {
                                 result.textures[0].rgba.size() == 64 * 64 * 4,
                             "perm/temp texture dimensions and RGBA size");
         }
+        passed &= check(result.materialSlots.size() == 1 &&
+                            result.materialSlots[0].slotType == 0xDCE06689U &&
+                            result.materialSlots[0].textureId == 42 &&
+                            result.diffuseMappedMeshes == 1,
+                        "perm/temp material slots and diffuse mapping reported");
+        passed &= check(sdie::textureNameScore("OBJ_LANTERNRED001_D") >
+                            sdie::textureNameScore("MINIMAP_CELL_15") &&
+                        sdie::textureNameScore("BUILDING_WALL_D") >
+                            sdie::textureNameScore("FX_DECL_BULLETWOOD_N_01"),
+                        "visible diffuse texture names outrank minimap/FX");
         passed &= check(result.materialChunks == 1 && result.streamChunks == 3 &&
                             result.meshInfoChunks == 1,
                         "perm/temp chunk counts");
@@ -1127,6 +1138,26 @@ int main() {
         return 1;
     }
 
+    {
+        std::vector<std::uint8_t> smooth(64 * 64 * 4, 0);
+        std::vector<std::uint8_t> noise(64 * 64 * 4, 0);
+        std::uint32_t rng = 12345;
+        for (std::size_t i = 0; i < 64 * 64; ++i) {
+            smooth[i * 4] = std::uint8_t((i % 64) * 2);
+            smooth[i * 4 + 1] = std::uint8_t((i / 64) * 2);
+            smooth[i * 4 + 2] = 80;
+            smooth[i * 4 + 3] = 255;
+            for (int ch = 0; ch < 3; ++ch) {
+                rng = rng * 1664525u + 1013904223u;
+                noise[i * 4 + ch] = std::uint8_t(rng >> 24);
+            }
+            noise[i * 4 + 3] = 255;
+        }
+        check(sdie::imageSmoothnessScore(smooth.data(), 64, 64) >= 80,
+               "smooth image scores high");
+        check(sdie::imageSmoothnessScore(noise.data(), 64, 64) < 50,
+               "noise image scores low");
+    }
     std::cout << "All engine core tests passed.\n";
     return 0;
 }

@@ -16,6 +16,8 @@ struct PermTexture {
     std::uint32_t height = 0;
     std::int32_t formatCode = 0; // 1=DXT1, 2=DXT3, 3=DXT5
     std::string name;
+    int validationScore = 0; // 0..100, <50 treated as noise/invalid
+    std::string interpretation;
     std::vector<std::uint8_t> rgba;
 };
 struct PermVertex {
@@ -23,7 +25,13 @@ struct PermVertex {
     std::array<float, 2> uv{};
     std::array<float, 3> normal{};
 };
+struct MaterialSlotInfo {
+    std::uint32_t slotType = 0;
+    std::uint32_t textureId = 0;
+    std::uint32_t materialId = 0;
+};
 struct PermMesh {
+    std::string name;
     std::uint32_t materialId = 0;
     std::uint32_t diffuseTextureId = 0;
     std::int32_t textureIndex = -1; // index into PermTempResult::textures
@@ -44,16 +52,20 @@ struct PermTempResult {
     std::size_t skeletonChunks = 0;
     std::vector<PermTexture> textures;
     std::vector<PermMesh> meshes;
+    std::vector<MaterialSlotInfo> materialSlots;
+    std::size_t diffuseMappedMeshes = 0;
     std::vector<std::string> errors;
     std::string summary;
 };
 struct PermTempLimits {
-    std::size_t maxTextures = 8;
-    std::size_t maxMeshes = 24;
+    std::size_t maxTextures = 64;
+    std::size_t maxMeshes = 48;
     std::size_t maxVertices = 160000;
     std::size_t maxIndices = 480000;
     std::uint32_t maxTextureDimension = 4096;
 };
+// Higher is more useful as a visible city/prop diffuse texture.
+[[nodiscard]] int textureNameScore(const std::string& name);
 [[nodiscard]] PermTempResult parsePermTemp(const std::uint8_t* data,
                                            std::size_t dataSize,
                                            std::size_t permSize,
