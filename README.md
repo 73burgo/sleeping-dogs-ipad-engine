@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 4.1 provides:
+Milestone 4.2 provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -10,8 +10,10 @@ Milestone 4.1 provides:
 - A native Metal renderer with directional shadows and materials
 - A streamed original city district with near/medium/far levels of detail,
   an enterable cafe interior, day/night cycle and weather states
-- Read-only import of the user's own Sleeping Dogs PC folder through the
-  iPadOS document picker, with a persistent security-scoped bookmark
+- Read-only import of the user's own Sleeping Dogs PC folder through a
+  UIKit `UIDocumentPickerViewController` folder picker (`asCopy: false`),
+  with explicit selection/cancellation handling and a persistent
+  security-scoped bookmark
 - Recursive file inventory, edition detection, missing-core-file checks,
   BIG/BIX pairing warnings and conservative BIX header validation
 - A specific profile for Burhan's German Steam original (2012): `HKShip.exe`

@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 @_silgen_name("sdie_engine_name")
 private func sdieEngineName() -> UnsafePointer<CChar>
@@ -81,12 +80,13 @@ struct ContentView: View {
                 }
             }
         }
-        .fileImporter(
-            isPresented: $gameDataImporter.isImporterPresented,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
-            gameDataImporter.handleImporterResult(result)
+        .sheet(isPresented: $gameDataImporter.isImporterPresented) {
+            GameDataFolderPicker(
+                isPresented: $gameDataImporter.isImporterPresented
+            ) { result in
+                gameDataImporter.handleImporterResult(result)
+            }
+            .ignoresSafeArea()
         }
         .task {
             gameDataImporter.restoreSavedFolderIfNeeded()

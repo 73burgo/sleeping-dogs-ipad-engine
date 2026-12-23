@@ -1,5 +1,19 @@
 # Milestone 4: BIX Directory Diagnostics
 
+## 4.2 update: UIKit folder picker fix (version 0.5.2, build 7)
+
+On Burhan's iPad, SwiftUI's `.fileImporter` folder picker opened and could be
+navigated into `SleepingDogs`, but tapping **Open** did not deliver a folder
+selection; long-pressing the folder from its parent also did not start the
+scan. Version 0.5.2 therefore replaces `.fileImporter` with a UIKit
+`UIDocumentPickerViewController` wrapped in `UIViewControllerRepresentable`,
+configured with `forOpeningContentTypes: [.folder]`, `asCopy: false` and
+`allowsMultipleSelection = false`. Delegate callbacks handle selection,
+explicit cancellation and swipe-to-dismiss, clear the presentation state once,
+and feed the existing `handleImporterResult` scan/bookmark path. The panel now
+shows selection/cancellation status and disables Select/Rescan while the
+picker or a scan is active.
+
 ## 4.1 update: German Steam original profile (version 0.5.1, build 6)
 
 Burhan confirmed that his copy is the German Steam version of the 2012
@@ -39,7 +53,7 @@ the next steps can be based on verified real-file metadata.
 - Shareable diagnostic report as text or JSON containing only file names,
   sizes, inventory data and BIX directory metadata. It contains no asset
   contents and can be sent to Muse for analysis.
-- Version 0.5.1, build 6
+- Version 0.5.2, build 7
 
 ## Input plan
 
@@ -50,8 +64,12 @@ Bluetooth controller is optional support, not a requirement.
 
 ## Acceptance test on iPad
 
-1. Install version 0.5.1, build 6 through Feather.
-2. Open **Game Data** and select the real Sleeping Dogs PC folder.
+1. Install version 0.5.2, build 7 through Feather.
+2. Open **Game Data**, tap **Select PC folder**, select the `SleepingDogs`
+   folder itself and tap **Open**. The panel status should change to
+   “Folder selected … Starting scan…” and then show scan progress/results.
+   Cancelling the picker should show a cancellation status instead of leaving
+   the panel unchanged.
 3. Confirm the detected edition is the 2012 original, then check total size, language packages, optional files and the missing-file list. `GameHD2` must not appear as missing.
 4. Check each BIX result: declared entries, parsed entries, paired BIG,
    outside-BIG count, warnings and first raw entries.

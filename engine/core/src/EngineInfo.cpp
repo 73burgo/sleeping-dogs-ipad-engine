@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.5.1";
+    return "0.5.2";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 4.1: German 2012 original game-data profile";
+    return "Milestone 4.2: UIKit folder picker fix";
 }
 
 } // namespace sdie
