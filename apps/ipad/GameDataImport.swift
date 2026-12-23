@@ -2151,9 +2151,9 @@ final class GameDataImportModel: ObservableObject {
         }
         return (samples, previews, stats)
     }
+    }
 
-
-    struct PermTempExtraction {
+    private struct PermTempExtraction {
         var textures: [RealTexturePreview] = []
         var meshes: [RealMesh] = []
         var materialSlots: [String] = []
