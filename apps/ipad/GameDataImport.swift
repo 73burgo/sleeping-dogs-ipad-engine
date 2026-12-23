@@ -2080,6 +2080,7 @@ final class GameDataImportModel: ObservableObject {
                             }
                         }
                 }
+                }
             }
             let classification = classifyPayload(payload)
             let embedded = embeddedImage(in: payload, region: entry.compressedLengthBytes > 0 ? "decompressed" : "raw")
@@ -2150,7 +2151,6 @@ final class GameDataImportModel: ObservableObject {
             }
         }
         return (samples, previews, stats)
-    }
     }
 
     private struct PermTempExtraction {
