@@ -396,6 +396,17 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
         entry.compressedLengthBytes = entry.compressedLength;
         entry.compressedExtra = entry.rawWords[4];
         entry.decompressedLength = entry.rawWords[5];
+        if (entry.compressedLengthBytes > 0) {
+            entry.prefixLengthBytes = entry.loadOffset;
+            entry.qcmpOffsetBytes = entry.payloadOffsetBytes + entry.prefixLengthBytes;
+            entry.qcmpLengthBytes = entry.compressedLengthBytes + entry.compressedExtra;
+            entry.storedLengthBytes = entry.prefixLengthBytes + entry.qcmpLengthBytes;
+        } else {
+            entry.prefixLengthBytes = 0;
+            entry.qcmpOffsetBytes = entry.payloadOffsetBytes;
+            entry.qcmpLengthBytes = 0;
+            entry.storedLengthBytes = entry.decompressedLength;
+        }
 
         if (entry.compressedLengthBytes == 0) {
             ++info.zeroCompressedLengthEntries;
@@ -411,7 +422,7 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
             const std::uint64_t bigSize = *pairedBigFileSize;
             entry.payloadRangeWithinBig =
                 entry.payloadOffsetBytes <= bigSize &&
-                entry.compressedLengthBytes <= bigSize - entry.payloadOffsetBytes;
+                entry.storedLengthBytes <= bigSize - entry.payloadOffsetBytes;
             if (!entry.payloadRangeWithinBig) {
                 ++info.entriesOutsideBig;
             }
@@ -433,6 +444,18 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
 
     info.valid = true;
     return info;
+}
+
+BigEntryLayout bigEntryLayout(const BixDirectoryEntry& entry) noexcept {
+    BigEntryLayout layout;
+    layout.entryOffsetBytes = entry.payloadOffsetBytes;
+    layout.prefixOffsetBytes = entry.payloadOffsetBytes;
+    layout.prefixLengthBytes = entry.prefixLengthBytes;
+    layout.qcmpOffsetBytes = entry.qcmpOffsetBytes;
+    layout.qcmpLengthBytes = entry.qcmpLengthBytes;
+    layout.storedLengthBytes = entry.storedLengthBytes;
+    layout.compressed = entry.compressedLengthBytes > 0;
+    return layout;
 }
 
 } // namespace sdie

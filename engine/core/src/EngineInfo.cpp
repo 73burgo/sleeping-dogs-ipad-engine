@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "0.7.0";
+    return "0.7.1";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 6: Auto-scan and first real texture in Metal";
+    return "Milestone 6.1: Correct BIG entry layout and embedded texture search";
 }
 
 } // namespace sdie

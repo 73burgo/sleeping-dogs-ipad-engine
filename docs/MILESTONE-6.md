@@ -1,6 +1,6 @@
-# Milestone 6: Auto-scan and first real texture in Metal
+# Milestone 6.1: Correct BIG entry layout and embedded texture search
 
-Version 0.7.0, build 10.
+Version 0.7.1, build 11.
 
 The picker is no longer the main path. On launch the app automatically
 checks `Documents/SleepingDogs`, then game files directly in `Documents`,
@@ -30,7 +30,28 @@ included in diagnostic reports.
 Acceptance test:
 
 1. Copy `SleepingDogs` into the SD Engine folder in Files.
-2. Install 0.7.0 build 10 with Feather and open the app.
+2. Install 0.7.1 build 11 with Feather and open the app.
 3. Without tapping a picker, the auto-scan should start.
 4. A real texture should appear in the Metal overlay with hash/size/format,
    or a clear no-texture status should be shown.
+
+
+## 0.7.1 correction from Burhan's real report
+
+The 0.7.0 scan on Burhan's iPad found 248 files / 7,223,676,758 bytes, no
+missing core files and no warnings. All BIX directories were valid (UI 2103,
+Animation 1019, AnimationNIS 433, Characters 3969, CharactersHD 332, Game
+5299, Global 1177, SeekFreeBoot 30, Vehicles 1118 entries), but compressed
+samples started with zero bytes and no QCMP magic. Example: UI entry 0 at
+offset 66,879,488 with loadOffset 26,080, compressed 105,014, extra 6 and
+decompressed 131,088.
+
+0.7.1 therefore treats a compressed stored entry as `loadOffset` bytes of
+uncompressed prefix/perm data followed by QCMP data of
+`compressed + extra` bytes at `entryOffset + loadOffset`. Prefix and
+decompressed regions are classified separately, embedded DDS/PNG/JPEG
+signatures are searched at any offset in both regions, DDS candidates are
+validated before display, and uncompressed chunk headers report type ID and
+declared size fields without inventing further semantics. Identical BIG/BIX
+archives present both in Documents root and in `SleepingDogs` are listed as
+duplicates and excluded from totals/search; files are not deleted.

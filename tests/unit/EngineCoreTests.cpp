@@ -88,7 +88,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.7.0", "engine version is 0.7.0");
+    passed &= check(sdie::engineVersion() == "0.7.1", "engine version is 0.7.1");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -321,7 +321,7 @@ int main() {
     std::vector<std::uint8_t> bixFile(syntheticFileSize, 0);
     std::copy(bixHeader.begin(), bixHeader.end(), bixFile.begin());
     const std::array<std::array<std::uint32_t, 6>, 3> syntheticEntries{{
-        {{0x11111111U, 0U, 10U, 5U, 0xABCDEF01U, 100U}},
+        {{0x11111111U, 0U, 10U, 5U, 2U, 100U}},
         {{0x22222222U, 25U, 0xFFFFFFFFU, 2U, 7U, 200U}},
         {{0x11111111U, 1000U, 0U, 0U, 0U, 0U}},
     }};
@@ -346,13 +346,22 @@ int main() {
     passed &= check(directory.entries[0].loadOffset == 10U, "BIX load offset word");
     passed &= check(directory.entries[0].compressedLengthBytes == 5,
                     "BIX compressed size is word 3, not a sum");
-    passed &= check(directory.entries[0].compressedExtra == 0xABCDEF01U,
+    passed &= check(directory.entries[0].compressedExtra == 2U,
                     "BIX compressed extra word preserved");
+    passed &= check(directory.entries[0].prefixLengthBytes == 10 &&
+                        directory.entries[0].qcmpOffsetBytes == 10 &&
+                        directory.entries[0].qcmpLengthBytes == 7 &&
+                        directory.entries[0].storedLengthBytes == 17,
+                    "compressed BIG entry layout is prefix plus QCMP");
+    const sdie::BigEntryLayout layout = sdie::bigEntryLayout(directory.entries[0]);
+    passed &= check(layout.compressed && layout.prefixOffsetBytes == 0 &&
+                        layout.qcmpOffsetBytes == 10 && layout.storedLengthBytes == 17,
+                    "BIG entry layout helper");
     passed &= check(directory.entries[0].payloadRangeWithinBig, "BIX payload range inside BIG");
     passed &= check(directory.entries[1].payloadOffsetBytes == 100, "BIX offset word multiplied by four");
     passed &= check(directory.entries[1].compressedLengthBytes == 2,
                     "BIX compressed size ignores load offset word");
-    passed &= check(directory.entriesOutsideBig == 1, "BIX outside-BIG diagnostics");
+    passed &= check(directory.entriesOutsideBig == 2, "BIX outside-BIG diagnostics");
     passed &= check(directory.duplicateHashEntries == 1, "BIX duplicate hash diagnostics");
     passed &= check(directory.zeroCompressedLengthEntries == 1, "BIX zero compressed length diagnostics");
     passed &= check(directory.zeroDecompressedLengthEntries == 1,
@@ -558,6 +567,35 @@ int main() {
         badDds[4] = 0;
         passed &= check(classify(badDds) != sdie::ResourceKind::DdsTexture,
                         "DDS invalid header size rejection");
+        std::vector<std::uint8_t> embeddedPayload = {0x7A, 0x6B, 0xCE, 0x90,
+                                                     0x5C, 0, 0, 0,
+                                                     0x5C, 0, 0, 0,
+                                                     0, 0, 0, 0};
+        embeddedPayload.insert(embeddedPayload.end(), dds.begin(), dds.end());
+        const auto embedded = sdie::findEmbeddedImage(
+            embeddedPayload.data(), embeddedPayload.size());
+        passed &= check(embedded.has_value() &&
+                            embedded->kind == sdie::ResourceKind::DdsTexture &&
+                            embedded->offset == 16 &&
+                            embedded->dds.has_value() &&
+                            embedded->dds->width == 512,
+                        "embedded DDS signature search");
+        const sdie::ChunkHeaderInfo chunk = sdie::parseChunkHeader(
+            embeddedPayload.data(), embeddedPayload.size());
+        passed &= check(chunk.present && chunk.typeId == 0x90CE6B7AU &&
+                            chunk.declaredSize1 == 0x5C &&
+                            chunk.declaredSize2 == 0x5C &&
+                            chunk.sizesWithinPayload,
+                        "uncompressed chunk header parsing");
+        std::vector<std::uint8_t> embeddedPng(20, 0);
+        const std::array<std::uint8_t, 8> pngMagic = {
+            0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        std::copy(pngMagic.begin(), pngMagic.end(), embeddedPng.begin() + 4);
+        embeddedPng[15] = 13;
+        std::copy_n("IHDR", 4, embeddedPng.begin() + 16);
+        // Too short for IHDR dimensions: must not be accepted.
+        passed &= check(!sdie::findEmbeddedImage(embeddedPng.data(), embeddedPng.size()),
+                        "truncated embedded PNG rejection");
     }
 
     {

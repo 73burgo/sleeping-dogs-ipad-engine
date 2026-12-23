@@ -108,8 +108,29 @@ struct BixDirectoryEntry {
     std::uint64_t compressedLengthBytes = 0;
     std::uint32_t compressedExtra = 0;
     std::uint32_t decompressedLength = 0;
+    // Stored-entry layout verified as a hypothesis from Burhan's real
+    // diagnostic report: compressed entries start with `loadOffset` bytes
+    // of uncompressed prefix/perm data, followed by QCMP data of
+    // `compressedLength + compressedExtra` bytes. Uncompressed entries are
+    // stored directly with `decompressedLength` bytes.
+    std::uint64_t prefixLengthBytes = 0;
+    std::uint64_t qcmpOffsetBytes = 0;
+    std::uint64_t qcmpLengthBytes = 0;
+    std::uint64_t storedLengthBytes = 0;
     bool payloadRangeWithinBig = false;
 };
+
+struct BigEntryLayout {
+    std::uint64_t entryOffsetBytes = 0;
+    std::uint64_t prefixOffsetBytes = 0;
+    std::uint64_t prefixLengthBytes = 0;
+    std::uint64_t qcmpOffsetBytes = 0;
+    std::uint64_t qcmpLengthBytes = 0;
+    std::uint64_t storedLengthBytes = 0;
+    bool compressed = false;
+};
+
+[[nodiscard]] BigEntryLayout bigEntryLayout(const BixDirectoryEntry& entry) noexcept;
 
 struct BixDirectoryInfo {
     bool valid = false;

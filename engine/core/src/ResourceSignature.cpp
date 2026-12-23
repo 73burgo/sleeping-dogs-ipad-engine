@@ -163,6 +163,64 @@ ResourceClassification classifyResource(const std::uint8_t* data, std::size_t da
     return result;
 }
 
+std::optional<EmbeddedImage> findEmbeddedImage(const std::uint8_t* data,
+                                               std::size_t dataSize) {
+    if (data == nullptr || dataSize < 3) {
+        return std::nullopt;
+    }
+    static constexpr std::uint8_t pngMagic[] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    for (std::size_t offset = 0; offset < dataSize; ++offset) {
+        const std::size_t remaining = dataSize - offset;
+        if (remaining >= 128 && startsWith(data + offset, remaining, "DDS ")) {
+            if (auto dds = parseDdsHeader(data + offset, remaining);
+                dds && dds->width >= 4 && dds->height >= 4 &&
+                dds->width <= 16384 && dds->height <= 16384) {
+                return EmbeddedImage{ResourceKind::DdsTexture, offset, *dds};
+            }
+        }
+        if (remaining >= 24 &&
+            std::memcmp(data + offset, pngMagic, sizeof(pngMagic)) == 0 &&
+            readLe32(data + offset + 8) == 13 &&
+            std::memcmp(data + offset + 12, "IHDR", 4) == 0) {
+            const std::uint32_t width =
+                (static_cast<std::uint32_t>(data[offset + 16]) << 24) |
+                (static_cast<std::uint32_t>(data[offset + 17]) << 16) |
+                (static_cast<std::uint32_t>(data[offset + 18]) << 8) |
+                static_cast<std::uint32_t>(data[offset + 19]);
+            const std::uint32_t height =
+                (static_cast<std::uint32_t>(data[offset + 20]) << 24) |
+                (static_cast<std::uint32_t>(data[offset + 21]) << 16) |
+                (static_cast<std::uint32_t>(data[offset + 22]) << 8) |
+                static_cast<std::uint32_t>(data[offset + 23]);
+            if (width >= 4 && height >= 4 && width <= 16384 && height <= 16384) {
+                return EmbeddedImage{ResourceKind::PngImage, offset, std::nullopt};
+            }
+        }
+        if (remaining >= 4 && data[offset] == 0xFF && data[offset + 1] == 0xD8 &&
+            data[offset + 2] == 0xFF && data[offset + 3] != 0x00 &&
+            data[offset + 3] != 0xFF) {
+            return EmbeddedImage{ResourceKind::JpegImage, offset, std::nullopt};
+        }
+    }
+    return std::nullopt;
+}
+
+ChunkHeaderInfo parseChunkHeader(const std::uint8_t* data,
+                                 std::size_t dataSize) noexcept {
+    ChunkHeaderInfo info;
+    if (data == nullptr || dataSize < 16) {
+        return info;
+    }
+    info.present = true;
+    info.typeId = readLe32(data);
+    info.declaredSize1 = readLe32(data + 4);
+    info.declaredSize2 = readLe32(data + 8);
+    info.fourthWord = readLe32(data + 12);
+    info.sizesWithinPayload =
+        info.declaredSize1 <= dataSize && info.declaredSize2 <= dataSize;
+    return info;
+}
+
 } // namespace sdie
 
 extern "C" {
@@ -205,6 +263,65 @@ int sdie_classify_resource(const std::uint8_t* data,
                           : -1;
     }
     return static_cast<int>(classification.kind);
+}
+
+} // extern "C"
+
+
+extern "C" {
+
+int sdie_find_embedded_image(
+    const std::uint8_t* data,
+    std::size_t dataSize,
+    std::size_t* offset,
+    std::uint32_t* ddsWidth,
+    std::uint32_t* ddsHeight,
+    std::uint32_t* ddsMipMapCount,
+    char* fourCcBuffer,
+    std::size_t fourCcBufferCapacity,
+    std::int64_t* dxgiFormat) {
+    const auto found = sdie::findEmbeddedImage(data, dataSize);
+    if (!found) {
+        if (offset != nullptr) *offset = 0;
+        return static_cast<int>(sdie::ResourceKind::Unknown);
+    }
+    if (offset != nullptr) *offset = found->offset;
+    if (ddsWidth != nullptr) *ddsWidth = found->dds ? found->dds->width : 0;
+    if (ddsHeight != nullptr) *ddsHeight = found->dds ? found->dds->height : 0;
+    if (ddsMipMapCount != nullptr) {
+        *ddsMipMapCount = found->dds ? found->dds->mipMapCount : 0;
+    }
+    if (fourCcBuffer != nullptr && fourCcBufferCapacity > 0) {
+        const std::string fourCc = found->dds ? found->dds->fourCc : "";
+        const std::size_t count = std::min(fourCc.size(), fourCcBufferCapacity - 1);
+        std::memcpy(fourCcBuffer, fourCc.data(), count);
+        fourCcBuffer[count] = '\0';
+    }
+    if (dxgiFormat != nullptr) {
+        *dxgiFormat = (found->dds && found->dds->hasDx10Header)
+                          ? static_cast<std::int64_t>(found->dds->dxgiFormat)
+                          : -1;
+    }
+    return static_cast<int>(found->kind);
+}
+
+int sdie_parse_chunk_header(
+    const std::uint8_t* data,
+    std::size_t dataSize,
+    std::uint32_t* typeId,
+    std::uint32_t* declaredSize1,
+    std::uint32_t* declaredSize2,
+    std::uint32_t* fourthWord,
+    int* sizesWithinPayload) {
+    const sdie::ChunkHeaderInfo info = sdie::parseChunkHeader(data, dataSize);
+    if (typeId != nullptr) *typeId = info.typeId;
+    if (declaredSize1 != nullptr) *declaredSize1 = info.declaredSize1;
+    if (declaredSize2 != nullptr) *declaredSize2 = info.declaredSize2;
+    if (fourthWord != nullptr) *fourthWord = info.fourthWord;
+    if (sizesWithinPayload != nullptr) {
+        *sizesWithinPayload = info.sizesWithinPayload ? 1 : 0;
+    }
+    return info.present ? 1 : 0;
 }
 
 } // extern "C"

@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 6 (version 0.7.0, build 10) provides:
+Milestone 6.1 (version 0.7.1, build 11) provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -49,7 +49,14 @@ Milestone 6 (version 0.7.0, build 10) provides:
   DDS/PNG/JPEG texture. DDS BC1/BC2/BC3 and uncompressed formats are
   CPU-decoded in C++; BC7 is uploaded natively to Metal. The texture is
   shown in a Metal overlay with archive, entry, hash, size and format.
-  See `docs/MILESTONE-6.md`
+  Burhan's real diagnostic report (248 files, 7,223,676,758 bytes, all
+  BIX directories valid) showed compressed entries begin with zero bytes at
+  the entry offset, so 0.7.1 reads QCMP at `entryOffset + loadOffset` with
+  length `compressed + extra`, classifies the uncompressed prefix
+  separately, searches prefix and decompressed data for embedded
+  DDS/PNG/JPEG signatures, reports chunk type IDs/declared sizes, and
+  deduplicates identical BIG/BIX archives in totals and search without
+  deleting files. See `docs/MILESTONE-6.md`
 - Touch-first input direction for the eventual game; Bluetooth controller
   support is optional
 - CMake/Xcode project generation
