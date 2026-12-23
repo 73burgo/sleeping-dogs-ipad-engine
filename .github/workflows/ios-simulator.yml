@@ -1,15 +1,21 @@
-name: iOS Simulator Build
+name: iOS Build
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build unsigned iPad simulator app
-    runs-on: macos-26
-    timeout-minutes: 30
+    name: Build unsigned iPad IPA and simulator app
+    runs-on: macos-26-intel
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
@@ -24,7 +30,43 @@ jobs:
           xcodebuild -version
           cmake --version
 
-      - name: Configure CMake/Xcode project
+      - name: Configure device build
+        run: |
+          cmake -S . -B build/ios-device -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DSDIE_BUILD_IPAD_APP=ON \
+            -DSDIE_BUILD_TESTS=OFF
+
+      - name: Build unsigned device app
+        run: |
+          cmake --build build/ios-device --config Release -- \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          APP_PATH="build/ios-device/Release-iphoneos/SleepingDogsIPadEngine.app"
+          test -d "$APP_PATH"
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          (
+            cd build/ipa
+            zip -qry ../SleepingDogsIPadEngine-unsigned.ipa Payload
+          )
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SleepingDogsIPadEngine-unsigned-ipa
+          path: build/SleepingDogsIPadEngine-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Configure simulator build
         run: |
           cmake -S . -B build/ios-simulator -G Xcode \
             -DCMAKE_SYSTEM_NAME=iOS \
