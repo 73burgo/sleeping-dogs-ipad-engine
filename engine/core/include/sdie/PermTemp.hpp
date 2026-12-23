@@ -67,11 +67,13 @@ struct PermTempResult {
     std::string summary;
 };
 struct PermTempLimits {
-    std::size_t maxTextures = 64;
-    std::size_t maxMeshes = 48;
-    std::size_t maxVertices = 160000;
-    std::size_t maxIndices = 480000;
-    std::uint32_t maxTextureDimension = 4096;
+    // Hard caps: 1.1.0 hung on device because one entry could decode
+    // 64 textures x hundreds of full-size transform hypotheses.
+    std::size_t maxTextures = 16;
+    std::size_t maxMeshes = 24;
+    std::size_t maxVertices = 80000;
+    std::size_t maxIndices = 240000;
+    std::uint32_t maxTextureDimension = 1024;
 };
 // Higher is more useful as a visible city/prop diffuse texture.
 [[nodiscard]] int textureNameScore(const std::string& name);

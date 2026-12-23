@@ -223,7 +223,7 @@ struct BixDiagnostic: Sendable, Codable {
     let error: String?
 }
 
-struct TextureVariantPreview: Sendable {
+struct TextureVariantPreview: Sendable, Codable {
     let score: Int
     let interpretation: String
     let width: Int
@@ -231,7 +231,7 @@ struct TextureVariantPreview: Sendable {
     let rgbaData: Data?
 }
 
-struct RealTexturePreview: Sendable {
+struct RealTexturePreview: Sendable, Codable {
     let archivePath: String
     let entryIndex: Int
     let hashHex: String
@@ -250,7 +250,7 @@ struct RealTexturePreview: Sendable {
 
 /// One real submesh extracted from a perm/temp entry. Vertices are packed
 /// Float32: position xyz, uv, normal xyz (8 floats per vertex).
-struct RealMesh: Sendable {
+struct RealMesh: Sendable, Codable {
     var name: String = ""
     let archivePath: String
     let entryIndex: Int
@@ -263,9 +263,58 @@ struct RealMesh: Sendable {
     let boundsMin: SIMD3<Float>
     let boundsMax: SIMD3<Float>
     var vertexCount: Int { vertexData.count / 32 }
+
+    // Manual Codable for the extraction cache (SIMD3 is not reliably
+    // Codable across Swift versions).
+    private enum CodingKeys: String, CodingKey {
+        case name, archivePath, entryIndex, hashHex, materialId
+        case diffuseTextureId, textureIndex, vertexData, indices
+        case boundsMin, boundsMax
+    }
+    init(name: String, archivePath: String, entryIndex: Int, hashHex: String,
+         materialId: UInt32, diffuseTextureId: UInt32, textureIndex: Int,
+         vertexData: Data, indices: [UInt32],
+         boundsMin: SIMD3<Float>, boundsMax: SIMD3<Float>) {
+        self.name = name; self.archivePath = archivePath
+        self.entryIndex = entryIndex; self.hashHex = hashHex
+        self.materialId = materialId; self.diffuseTextureId = diffuseTextureId
+        self.textureIndex = textureIndex; self.vertexData = vertexData
+        self.indices = indices; self.boundsMin = boundsMin
+        self.boundsMax = boundsMax
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        archivePath = try c.decode(String.self, forKey: .archivePath)
+        entryIndex = try c.decode(Int.self, forKey: .entryIndex)
+        hashHex = try c.decode(String.self, forKey: .hashHex)
+        materialId = try c.decode(UInt32.self, forKey: .materialId)
+        diffuseTextureId = try c.decode(UInt32.self, forKey: .diffuseTextureId)
+        textureIndex = try c.decode(Int.self, forKey: .textureIndex)
+        vertexData = try c.decode(Data.self, forKey: .vertexData)
+        indices = try c.decode([UInt32].self, forKey: .indices)
+        let lo = try c.decode([Float].self, forKey: .boundsMin)
+        let hi = try c.decode([Float].self, forKey: .boundsMax)
+        boundsMin = SIMD3(lo.first ?? 0, lo.dropFirst().first ?? 0, lo.dropFirst(2).first ?? 0)
+        boundsMax = SIMD3(hi.first ?? 0, hi.dropFirst().first ?? 0, hi.dropFirst(2).first ?? 0)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encode(archivePath, forKey: .archivePath)
+        try c.encode(entryIndex, forKey: .entryIndex)
+        try c.encode(hashHex, forKey: .hashHex)
+        try c.encode(materialId, forKey: .materialId)
+        try c.encode(diffuseTextureId, forKey: .diffuseTextureId)
+        try c.encode(textureIndex, forKey: .textureIndex)
+        try c.encode(vertexData, forKey: .vertexData)
+        try c.encode(indices, forKey: .indices)
+        try c.encode([boundsMin.x, boundsMin.y, boundsMin.z], forKey: .boundsMin)
+        try c.encode([boundsMax.x, boundsMax.y, boundsMax.z], forKey: .boundsMax)
+    }
 }
 
-struct AssetExtractionStats: Sendable {
+struct AssetExtractionStats: Sendable, Codable {
     var qcmpSuccesses = 0
     var chunkSummaries: [String] = []
     var modelCandidates = 0
@@ -322,6 +371,18 @@ final class GameDataImportModel: ObservableObject {
     @Published var realTextures: [RealTexturePreview] = []
     @Published var extractionStats = AssetExtractionStats()
     @Published var textureSearchStatus = "Searching for real Sleeping Dogs textures…"
+    @Published var scanProgress: Double = 0
+    @Published var scanStage = ""
+    @Published var loadedFromCache = false
+    private var scanWorkTask: Task<ScanOutcome, Never>?
+    private var lastProgressUpdate = Date.distantPast
+
+    /// Cancels the background scan immediately; the game stays playable
+    /// and whatever was already extracted (or cached) remains usable.
+    func cancelScan() {
+        scanWorkTask?.cancel()
+        scanStage = "Cancelling scan…"
+    }
 
     private let bookmarkKey = "sleepingDogsGameDataFolderBookmark"
     private var selectedFolderURL: URL?
@@ -373,6 +434,14 @@ final class GameDataImportModel: ObservableObject {
     func startAutomaticallyIfNeeded() {
         guard !didStartAutomatically else { return }
         didStartAutomatically = true
+        // Instant start from the extraction cache: real textures/meshes
+        // and the diagnostic report are available immediately, no scan
+        // blocks the game. Rescan refreshes the cache in background.
+        if loadExtractionCache() {
+            status = "Loaded real assets from cache. Tap Rescan in Game Data to refresh."
+            textureSearchStatus = "\(realTextures.count) real textures · \(extractionStats.realMeshes.count) real meshes · Diffuse mapped \(extractionStats.diffuseMapped) (cache)"
+            return
+        }
         status = "Auto-scan: checking Documents/SleepingDogs and Documents…"
         if scanAppFolder(automatic: true) {
             return
@@ -697,7 +766,7 @@ final class GameDataImportModel: ObservableObject {
         guard let result else { return nil }
         var lines: [String] = [
             "Sleeping Dogs game-data diagnostic report",
-            "Generated by SD Engine 1.1.0 (build 16)",
+            "Generated by SD Engine 1.2.0 (build 17)",
             "Contains file names, sizes, BIX metadata and bounded asset-sample metadata (max 16 payload bytes as hex per sample); no asset contents.",
             "",
             "Visual extraction summary:",
@@ -820,8 +889,10 @@ final class GameDataImportModel: ObservableObject {
     ) {
         guard !isScanning else { return }
         isScanning = true
+        scanProgress = 0
+        scanStage = "Starting scan…"
         errorMessage = nil
-        status = "Scanning \(url.lastPathComponent) read-only…"
+        status = "Scanning \(url.lastPathComponent) read-only… (game stays playable)"
 
         // Start security-scoped access synchronously, before the detached
         // scan is scheduled, so a picker grant (especially the HKShip.exe
@@ -833,9 +904,24 @@ final class GameDataImportModel: ObservableObject {
             securityScopedURL?.startAccessingSecurityScopedResource() ?? false
 
         Task {
-            let scanOutcome = await Task.detached(priority: .userInitiated) {
-                Self.scanFolder(url, securityScopedURL: securityScopedURL)
-            }.value
+            // Utility priority + hard budgets: the scan must never starve
+            // rendering/input again (1.1.0 appeared frozen on device).
+            let work = Task.detached(priority: .utility) { [weak self] in
+                Self.scanFolder(url, securityScopedURL: securityScopedURL) { progress, stage in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isScanning else { return }
+                        let now = Date()
+                        guard progress >= 1 || now.timeIntervalSince(self.lastProgressUpdate) > 0.25
+                        else { return }
+                        self.lastProgressUpdate = now
+                        self.scanProgress = progress
+                        self.scanStage = stage
+                    }
+                }
+            }
+            scanWorkTask = work
+            let scanOutcome = await work.value
+            scanWorkTask = nil
 
             if didStartScopedAccess {
                 securityScopedURL?.stopAccessingSecurityScopedResource()
@@ -844,6 +930,7 @@ final class GameDataImportModel: ObservableObject {
                 url.stopAccessingSecurityScopedResource()
             }
             isScanning = false
+            scanProgress = 1
             switch scanOutcome {
             case .success(let scanResult, let previews, let stats):
                 result = scanResult
@@ -857,9 +944,52 @@ final class GameDataImportModel: ObservableObject {
                 if shouldSaveBookmark {
                     saveBookmark(for: url)
                 }
+                saveExtractionCache(result: scanResult, previews: previews, stats: stats)
             case .failure(let message):
                 errorMessage = message
-                status = "Scan failed."
+                status = message == "cancelled"
+                    ? "Scan cancelled. Game stays playable; cached assets remain usable."
+                    : "Scan failed."
+            }
+        }
+    }
+
+    private struct ExtractionCache: Codable {
+        var version: Int
+        var result: GameDataScanResult
+        var previews: [RealTexturePreview]
+        var stats: AssetExtractionStats
+    }
+
+    private var cacheURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent("sdie-extraction-cache-v17.json")
+    }
+
+    private func loadExtractionCache() -> Bool {
+        guard let cacheURL,
+              let data = try? Data(contentsOf: cacheURL),
+              let cache = try? JSONDecoder().decode(ExtractionCache.self, from: data),
+              cache.version == 17, !cache.previews.isEmpty || !cache.stats.realMeshes.isEmpty
+        else { return false }
+        result = cache.result
+        realTextures = cache.previews
+        extractionStats = cache.stats
+        selectedFolderName = cache.result.folderName
+        loadedFromCache = true
+        return true
+    }
+
+    private func saveExtractionCache(result: GameDataScanResult,
+                                     previews: [RealTexturePreview],
+                                     stats: AssetExtractionStats) {
+        guard let cacheURL else { return }
+        let cache = ExtractionCache(version: 17, result: result,
+                                    previews: Array(previews.prefix(32)),
+                                    stats: stats)
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(cache) {
+                try? data.write(to: cacheURL, options: .atomic)
             }
         }
     }
@@ -890,8 +1020,10 @@ final class GameDataImportModel: ObservableObject {
 
     nonisolated private static func scanFolder(
         _ rootURL: URL,
-        securityScopedURL: URL?
+        securityScopedURL: URL?,
+        progress: @escaping @Sendable (Double, String) -> Void = { _, _ in }
     ) -> ScanOutcome {
+        progress(0.02, "Reading folder…")
         // Keep every granted scope open for the whole detached scan. For the
         // HKShip.exe fallback the grant may be attached to the file while the
         // scan root is its parent folder; for a folder selection both URLs
@@ -1101,7 +1233,12 @@ final class GameDataImportModel: ObservableObject {
             }
         }
 
-        let probeResult = headerProbes(rootURL: rootURL, files: sortedFiles)
+        if Task.isCancelled { return .failure("cancelled") }
+        progress(0.08, "Extracting real character, city and vehicle assets…")
+        let probeResult = headerProbes(rootURL: rootURL, files: sortedFiles,
+                                       progress: progress)
+        if Task.isCancelled { return .failure("cancelled") }
+        progress(1, "Scan complete")
         return .success(GameDataScanResult(
             folderName: rootURL.lastPathComponent,
             edition: edition,
@@ -1137,7 +1274,8 @@ final class GameDataImportModel: ObservableObject {
 
     nonisolated private static func headerProbes(
         rootURL: URL,
-        files: [GameDataFileItem])
+        files: [GameDataFileItem],
+        progress: @escaping @Sendable (Double, String) -> Void = { _, _ in })
         -> (probes: [GameDataHeaderProbe], previews: [RealTexturePreview],
             stats: AssetExtractionStats)
     {
@@ -1152,12 +1290,15 @@ final class GameDataImportModel: ObservableObject {
         func archivePriority(_ file: GameDataFileItem) -> Int {
             let name = (file.relativePath as NSString).lastPathComponent.lowercased()
             switch name {
-            case "game.bix", "game.big": return 0
-            case "characters.bix", "characters.big": return 1
+            // Character first: Burhan wants the Sleeping Dogs character
+            // as the player figure as early as possible.
+            case "characters.bix", "characters.big": return 0
+            case "game.bix", "game.big": return 1
             case "vehicles.bix", "vehicles.big": return 2
             case "charactershd.bix", "charactershd.big": return 3
-            case "ui.bix", "ui.big": return 4
-            default: return file.category == "BIX indexes" ? 5 : 6
+            case "global.bix", "global.big": return 4
+            case "ui.bix", "ui.big": return 5
+            default: return file.category == "BIX indexes" ? 6 : 7
             }
         }
         let archiveFiles = files.filter {
@@ -1172,7 +1313,15 @@ final class GameDataImportModel: ObservableObject {
         var probes: [GameDataHeaderProbe] = []
         var previews: [RealTexturePreview] = []
         var stats = AssetExtractionStats()
+        let bixTotal = max(1, archiveFiles.filter { $0.category == "BIX indexes" }.count)
+        var bixDone = 0
         for file in archiveFiles {
+            if Task.isCancelled { break }
+            if file.category == "BIX indexes" {
+                progress(0.08 + 0.87 * Double(bixDone) / Double(bixTotal),
+                         "Extracting \(file.relativePath)…")
+                bixDone += 1
+            }
             let url = rootURL.appendingPathComponent(file.relativePath)
             do {
                 let handle = try FileHandle(forReadingFrom: url)
@@ -1180,7 +1329,13 @@ final class GameDataImportModel: ObservableObject {
                 if file.category == "BIX indexes" {
                     let name = (file.relativePath as NSString).lastPathComponent.lowercased()
                     let pairedBig = bigByStem[String(name.dropLast(4))]
-                    let textureBudget = max(0, 48 - previews.count)
+                    // Extraction only from the four asset archives that
+                    // matter for gameplay; the rest is header diagnostics.
+                    let stem = String(name.dropLast(4))
+                    let extractionArchives: Set<String> = [
+                        "characters", "game", "vehicles", "charactershd"]
+                    let textureBudget = extractionArchives.contains(stem)
+                        ? max(0, 32 - previews.count) : 0
                     let parsed = try parseBix(
                         rootURL: rootURL,
                         file: file,
@@ -1250,6 +1405,11 @@ final class GameDataImportModel: ObservableObject {
             for token in ["BLD", "STRFRNTS", "ALLEY", "PICKUP", "BODY", "SKIN", "VEHICLE"] {
                 if name.contains(token) { rank += 1000 }
             }
+            // Wei Shen / player character meshes must survive the cap.
+            for token in ["WEI", "SHEN", "PLAYER", "HERO", "SKIN_BODY", "SKIN_HEAD"] {
+                if name.contains(token) { rank += 5000 }
+            }
+            if mesh.archivePath.lowercased().contains("characters") { rank += 2000 }
             return rank + mesh.indices.count
         }
         stats.realMeshes = Array(stats.realMeshes.sorted {
@@ -1612,21 +1772,20 @@ final class GameDataImportModel: ObservableObject {
 
         let perArchiveTextureCap: Int = {
             switch archiveName {
-            case "game.bix": return 24
-            case "characters.bix", "vehicles.bix", "charactershd.bix": return 14
-            case "global.bix": return 10
-            case "ui.bix": return 4
-            default: return 10
+            case "game.bix": return 16
+            case "characters.bix": return 12
+            case "vehicles.bix", "charactershd.bix": return 8
+            default: return 0
             }
         }()
         let textureCandidates: [BixEntryDiagnostic] = textureBudget > 0
             ? candidates.filter { entry in
                 entry.payloadRangeWithinBig == true &&
                     entry.storedLengthBytes >= 1_024 &&
-                    entry.storedLengthBytes <= 8_388_608 &&
-                    entry.qcmpLengthBytes <= 8_388_608 &&
+                    entry.storedLengthBytes <= 2_097_152 &&
+                    entry.qcmpLengthBytes <= 2_097_152 &&
                     entry.decompressedLength >= 4_096 &&
-                    entry.decompressedLength <= 33_554_432
+                    entry.decompressedLength <= 4_194_304
               }.sorted {
                 // Larger packs carry the visible city/prop textures and
                 // complete models; scan them first, but keep a spread of
@@ -1652,6 +1811,7 @@ final class GameDataImportModel: ObservableObject {
         for entry in textureCandidates where workIndexes.insert(entry.index).inserted {
             work.append(entry)
         }
+        work = Array(work.prefix(72))
         if work.isEmpty {
             return (candidates.first.map {
                 [makeSample(entry: $0, error: "No entry within the sample/search caps was found.")]
@@ -1680,10 +1840,15 @@ final class GameDataImportModel: ObservableObject {
         var stats = AssetExtractionStats()
         var textureAttempts = 0
         var textureReadBytes: UInt64 = 0
-        let maxTextureAttempts = isUiArchive ? 96 : 320
-        let maxTextureReadBytes: UInt64 = isUiArchive ? 67_108_864 : 201_326_592
+        // Hard per-archive budgets (1.1.0: 320 attempts / 192 MiB per
+        // archive made the scan appear frozen). Target: whole scan < 60 s.
+        let maxTextureAttempts = archiveName == "characters.bix" ? 48
+            : archiveName == "game.bix" ? 36 : 20
+        let maxTextureReadBytes: UInt64 = archiveName == "characters.bix"
+            || archiveName == "game.bix" ? 41_943_040 : 25_165_824
 
         for entry in work {
+            if Task.isCancelled { break }
             let isDiagnostic = diagnosticIndexes.contains(entry.index)
             let unresolvedDiffuse = stats.realMeshes.contains { mesh in
                 mesh.diffuseTextureId != 0 &&
@@ -2010,7 +2175,9 @@ final class GameDataImportModel: ObservableObject {
             // Perm/temp extraction: perm = first loadOffset bytes of the
             // decompressed buffer, temp = the rest. Raw entries are perm
             // only (texture descriptors without temp payload).
-            if wantsTexture || isDiagnostic {
+            let extractionArchive = ["characters.bix", "game.bix",
+                "vehicles.bix", "charactershd.bix"].contains(archiveName)
+            if extractionArchive && (wantsTexture || isDiagnostic) {
                 let permSize = entry.compressedLengthBytes > 0
                     ? min(Int(entry.loadOffset), payload.count)
                     : payload.count
@@ -2144,7 +2311,7 @@ final class GameDataImportModel: ObservableObject {
                     }
                 }
                 if previews.count >= min(textureBudget, perArchiveTextureCap) &&
-                    stats.realMeshes.count >= 24 &&
+                    stats.realMeshes.count >= 12 &&
                     samples.count >= diagnosticSelected.count {
                     break
                 }

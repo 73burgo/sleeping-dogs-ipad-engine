@@ -2,7 +2,19 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 10 (version 1.1.0, build 16) provides:
+Milestone 11 (version 1.2.0, build 17) provides:
+
+- Non-blocking scan with progress %, cancel button, hard per-archive
+  budgets (Characters first) and an extraction cache in Documents, so the
+  second start is instant; loading screen instead of a knockoff city
+  until real meshes are loaded
+- Street built from real Sleeping Dogs meshes (building fronts, props,
+  CUNGSAU pickup, AF/AS character groups as player + NPCs); procedural
+  geometry is only the stage (ground, road, lamps, neon)
+- Procedural walk/run/punch animation on the real character mesh,
+  fleeing NPCs, drivable car and a mission chain with HK$ rewards
+
+Milestone 10 (version 1.1.0, build 16) provided:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation

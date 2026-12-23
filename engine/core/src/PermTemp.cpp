@@ -104,7 +104,7 @@ int textureNameScore(const std::string& name) {
     int score = 0;
     auto has = [&](const char* token) { return upper.find(token) != std::string::npos; };
     if (has("_D") || has("DIFFUSE") || has("COLOR")) score += 60;
-    for (const char* token : {"BUILDING","ROAD","STREET","WALL","SIGN","SHOP","CONCRETE","ASPHALT","BRICK","PAVER","SIDEWALK","FACADE","STORE","NEON","LANTERN","SHRINE","LOCKBOX","BODYBAG","OBJ_","PROP","VEHICLE","CAR_","CHAR","SKIN","CLOTH"})
+    for (const char* token : {"BUILDING","ROAD","STREET","WALL","SIGN","SHOP","CONCRETE","ASPHALT","BRICK","PAVER","SIDEWALK","FACADE","STORE","NEON","LANTERN","SHRINE","LOCKBOX","BODYBAG","OBJ_","PROP","VEHICLE","CAR_","CHAR","SKIN","CLOTH","WEI","SHEN","PLAYER","HERO","HEAD","HAIR","FACE"})
         if (has(token)) score += 45;
     for (const char* token : {"_S","SPEC","_N","NORMAL","MINIMAP","FX_","ALPHA","MASK","SHADOW","LIGHTMAP","OCCLUSION","REFLECT","ENV"})
         if (has(token)) score -= 70;
@@ -321,7 +321,9 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
                   const int ra = rank(a), rb = rank(b);
                   return ra != rb ? ra > rb : a->offset < b->offset;
               });
+    std::size_t examinedTextures = 0;
     for (const ChunkInfo* chunkPtr : textureChunks) {
+        if (++examinedTextures > 32) break;
         const auto& chunk = *chunkPtr;
         if (result.textures.size() >= limits.maxTextures) break;
         if (loadedTextureIds.count(chunk.resourceId)) continue;
@@ -555,7 +557,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
         auto addHypothesis = [&](std::int64_t off, std::uint32_t w,
                                 std::uint32_t h, int m, int transform,
                                 std::string label) {
-            if (off < 0 || w == 0 || h == 0) return;
+            if (off < 0 || w == 0 || h == 0 || hypotheses.size() >= 40) return;
             const std::size_t need = bcBytes(w, h, m);
             if (!rangeOk(static_cast<std::size_t>(off), need, tempSize))
                 return;
@@ -577,7 +579,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
         addDims(chosen.first, chosen.second);
         const std::uint64_t area =
             std::uint64_t(chosen.first) * chosen.second;
-        for (std::uint32_t w = 16; w <= 2048; w *= 2) {
+        for (std::uint32_t w = 16; w <= 2048 && dimHypotheses.size() < 2; w *= 2) {
             if (area % w != 0) continue;
             const std::uint64_t h = area / w;
             if (h >= 16 && h <= 2048 && (h & (h - 1)) == 0)
@@ -615,7 +617,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
             // Brute force in 16-byte steps around the descriptor range,
             // ranked by endpoint smoothness on the canonical dims/mode.
             std::vector<std::pair<int, std::int64_t>> brute;
-            const std::int64_t low = std::max<std::int64_t>(0, tempOffset - 8192);
+            const std::int64_t low = std::max<std::int64_t>(0, tempOffset - 1024);
             const std::int64_t high = std::min<std::int64_t>(
                 static_cast<std::int64_t>(tempSize) -
                     static_cast<std::int64_t>(baseBytes),
@@ -628,7 +630,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
             }
             std::sort(brute.begin(), brute.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first; });
-            for (std::size_t i = 0; i < brute.size() && i < 4; ++i)
+            for (std::size_t i = 0; i < brute.size() && i < 2; ++i)
                 addOffset(brute[i].second,
                           "brute+" + std::to_string(brute[i].second - tempOffset));
         }
@@ -655,7 +657,8 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
                             h == chosen.second && m == mode;
                         if (!canonical && transform != 0) continue;
                         if (canonical && transform != 0 &&
-                            offLabel.rfind("field", 0) == 0)
+                            offLabel != "vn12" &&
+                            offLabel.rfind("brute", 0) != 0)
                             continue;
                         addHypothesis(off, w, h, m, transform,
                                      offLabel + "/" + transformName(transform) +
@@ -688,7 +691,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
             int mode; std::vector<std::uint8_t> rgba;
         };
         std::vector<ScoredVariant> scored;
-        const std::size_t fullDecodes = std::min<std::size_t>(hypotheses.size(), 18);
+        const std::size_t fullDecodes = std::min<std::size_t>(hypotheses.size(), 6);
         for (std::size_t i = 0; i < fullDecodes; ++i) {
             const auto& hypothesis = hypotheses[i];
             const auto raw = materialize(hypothesis.offset, hypothesis.w,
@@ -707,7 +710,7 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
             scored.push_back({score, hypothesis.label, hypothesis.w,
                               hypothesis.h, hypothesis.mode,
                               std::move(decoded.texture.rgba)});
-            if (score >= 95 && i >= 2) break;
+            if (score >= 80 && i >= 2) break;
         }
         // Uncompressed hypotheses when the payload size matches exactly.
         for (const auto& [w, h] : dimHypotheses) {
@@ -768,9 +771,21 @@ PermTempResult parsePermTemp(const std::uint8_t* data, std::size_t dataSize,
             PermTextureVariant variant;
             variant.score = std::min(100, scored[i].score);
             variant.interpretation = scored[i].label;
-            variant.width = scored[i].w;
-            variant.height = scored[i].h;
-            variant.rgba = scored[i].rgba;
+            // Store gallery variants downsampled (<=128px): full-size
+            // copies of 3 variants per texture wasted memory and time.
+            const std::uint32_t step = std::max(1u,
+                std::max(scored[i].w, scored[i].h) / 128u);
+            variant.width = std::max(1u, scored[i].w / step);
+            variant.height = std::max(1u, scored[i].h / step);
+            variant.rgba.resize(std::size_t(variant.width) * variant.height * 4);
+            for (std::uint32_t y = 0; y < variant.height; ++y)
+                for (std::uint32_t x = 0; x < variant.width; ++x) {
+                    const std::size_t src = (std::size_t(y * step) * scored[i].w + x * step) * 4;
+                    const std::size_t dst = (std::size_t(y) * variant.width + x) * 4;
+                    if (src + 3 < scored[i].rgba.size())
+                        std::memcpy(variant.rgba.data() + dst,
+                                    scored[i].rgba.data() + src, 4);
+                }
             texture.variants.push_back(std::move(variant));
         }
         loadedTextureIds.insert(chunk.resourceId);

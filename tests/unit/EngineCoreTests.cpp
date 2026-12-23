@@ -150,7 +150,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.1.0", "engine version is 1.1.0");
+    passed &= check(sdie::engineVersion() == "1.2.0", "engine version is 1.2.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;

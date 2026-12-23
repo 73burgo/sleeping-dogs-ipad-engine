@@ -116,23 +116,61 @@ struct ContentView: View {
                 .padding(20)
             }
 
-            if gameDataImporter.isScanning || gameDataImporter.result == nil {
-                VStack(spacing: 10) {
-                    if gameDataImporter.isScanning {
-                        ProgressView()
-                            .controlSize(.large)
+            // No knockoff city: until real Sleeping Dogs meshes are
+            // loaded, show a loading screen with progress + cancel.
+            // The UI stays reactive; from the second start the cache
+            // makes this instant.
+            if gameDataImporter.extractionStats.realMeshes.isEmpty &&
+                (gameDataImporter.isScanning || gameDataImporter.result == nil) {
+                ZStack {
+                    Color.black.opacity(0.88).ignoresSafeArea()
+                    VStack(spacing: 16) {
+                        Text("SLEEPING DOGS")
+                            .font(.system(size: 44, weight: .black))
+                            .foregroundStyle(.white)
+                        Text("Echte Assets werden aus deinen Spieldateien geladen")
+                            .foregroundStyle(.white.opacity(0.85))
+                        ProgressView(value: gameDataImporter.scanProgress)
+                            .frame(width: 420)
+                            .tint(.orange)
+                        Text("\(Int(gameDataImporter.scanProgress * 100))% · \(gameDataImporter.scanStage)")
+                            .font(.headline).foregroundStyle(.white)
+                        Text(gameDataImporter.status)
+                            .font(.caption).foregroundStyle(.white.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 560)
+                        if gameDataImporter.isScanning {
+                            Button("Abbrechen — ohne echte Assets spielen") {
+                                gameDataImporter.cancelScan()
+                            }
+                            .font(.headline)
+                            .padding(.horizontal, 18).padding(.vertical, 10)
+                            .background(.red.opacity(0.85), in: Capsule())
+                            .foregroundStyle(.white)
+                        }
                     }
-                    Text(gameDataImporter.status)
-                        .multilineTextAlignment(.center)
-                    Text(gameDataImporter.textureSearchStatus)
-                        .font(.caption)
-                        .multilineTextAlignment(.center)
+                    .padding(28)
                 }
-                .foregroundStyle(.white)
-                .padding(18)
-                .background(.black.opacity(0.65),
-                            in: RoundedRectangle(cornerRadius: 16))
-                .padding(24)
+            } else if gameDataImporter.isScanning {
+                // Rescan pill: game (with real meshes) stays playable.
+                VStack {
+                    HStack(spacing: 12) {
+                        ProgressView(value: gameDataImporter.scanProgress)
+                            .frame(width: 160)
+                        Text("\(Int(gameDataImporter.scanProgress * 100))% \(gameDataImporter.scanStage)")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                        Button("Abbrechen") { gameDataImporter.cancelScan() }
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(.red.opacity(0.8), in: Capsule())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(.black.opacity(0.65), in: Capsule())
+                    Spacer()
+                }
+                .padding(.top, 86)
             }
 
             if isTextureGalleryVisible {
@@ -238,8 +276,11 @@ struct ContentView: View {
                  "Diffuse mapped: \(gameDataImporter.extractionStats.diffuseMapped)")
             Text("QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses) · " +
                  "\(gameDataImporter.extractionStats.realVertices) verts")
-            Text("Target: \(Int(simdLength(input.playerPosition, input.targetPosition))) m · " +
-                 "NPCs: 4 · Original meshes in street")
+            Text("Mission: \(input.missionText) · Ziel \(Int(simdLength(input.playerPosition, input.targetPosition))) m · HK$ \(input.money)")
+            Text(characterLine)
+            if !input.sceneMeshNames.isEmpty {
+                Text(input.sceneMeshNames).lineLimit(2)
+            }
             if !input.nearbyText.isEmpty {
                 Text(input.nearbyText).lineLimit(1)
             }
@@ -256,6 +297,24 @@ struct ContentView: View {
         .padding(12)
         .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
         .frame(maxWidth: 520, alignment: .leading)
+    }
+
+    private var characterLine: String {
+        let meshes = gameDataImporter.extractionStats.realMeshes
+        let character = meshes.first {
+            let name = $0.name.uppercased()
+            return name.contains("WEI") || name.contains("SHEN") ||
+                name.contains("PLAYER") || name.contains("HERO")
+        } ?? meshes.first {
+            $0.archivePath.lowercased().contains("characters") &&
+            $0.name.uppercased().contains("SKIN")
+        }
+        if let character {
+            return "Charakter: \(character.name) (echtes Mesh)"
+        }
+        return gameDataImporter.isScanning
+            ? "Charakter: wird aus Characters.big geladen…"
+            : "Charakter: Wei-Shen-Figur (Mesh folgt nach Scan)"
     }
 
     private func simdLength(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {

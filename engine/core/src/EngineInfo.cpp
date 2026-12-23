@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "1.1.0";
+    return "1.2.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 10: Modern night city, texture transform search";
+    return "Milestone 11: Playable Wei Shen night street, fast cached scan";
 }
 
 } // namespace sdie

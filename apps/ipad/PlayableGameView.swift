@@ -17,13 +17,17 @@ final class PlayableInputModel: ObservableObject {
     @Published var targetPosition = SIMD3<Float>(8, 0, -18)
     @Published var hitFlash = false
     @Published var cameraYaw: Float = 0.12
-    @Published var cameraPitch: Float = 0.30
-    @Published var cameraDistance: Float = 7.4
+    @Published var cameraPitch: Float = 0.22
+    @Published var cameraDistance: Float = 5.6
     @Published var framesPerSecond: Double = 0
     @Published var renderScale: Double = 1
     @Published var playerPosition = SIMD3<Float>(0, 0, 12)
     @Published var infoText = "Hong Kong night street. Interact near the door, shrine or market stalls."
     @Published var nearbyText = ""
+    @Published var missionText = "Erreiche den Marktstand"
+    @Published var money = 0
+    @Published var isDriving = false
+    @Published var sceneMeshNames = ""
 }
 
 /// Playable third-person test zone rendered with native Metal. Buildings,
@@ -89,6 +93,15 @@ struct PlayableGameView: UIViewRepresentable {
         private var velocityY: Float = 0
         private var facing: Float = Float.pi
         private var grounded = true
+        private var walkPhase: Float = 0
+        private var moveSpeed: Float = 0
+        private var npcFlee: [Float] = [0, 0, 0, 0]
+        private var npcFleeDir: [SIMD2<Float>] = Array(repeating: SIMD2(1, 0), count: 4)
+        private var npcFleeOffset: [SIMD2<Float>] = Array(repeating: SIMD2(0, 0), count: 4)
+        private var driving = false
+        private var driveCar = SIMD3<Float>(4.2, 0, 18)
+        private var driveYaw: Float = Float.pi
+        private var missionStage = 0
         private var doorOpen = false
         private var doorAngle: Float = 0
         private var wasInteractPressed = false
@@ -476,19 +489,15 @@ struct PlayableGameView: UIViewRepresentable {
             }
             let roadTex = namedTexture(["ASPHALT","ROAD","STREET"], procedural: "asphalt")
             let pavementTex = namedTexture(["PARKPAVERS","PAVER","SIDEWALK","CONCRETE"], procedural: "concrete")
-            let buildingTex = namedTexture(["BRICKWALL","ALLEYGREYWALL","CONCRETEWALL","BUILDING","FACADE"], procedural: "facade")
             let signTex = namedTexture(["SIGN","SHOP","NEON"], procedural: "neonPink")
             let lanternTex = namedTexture(["LANTERNRED","LANTERN"], procedural: "neonPink")
-            let shrineTex = namedTexture(["SHRINE"], procedural: "wood")
-            let lockboxTex = namedTexture(["LOCKBOX"], procedural: "shutter")
-            let bodybagTex = namedTexture(["BODYBAG001_D","BODYBAG"], procedural: "paintDark")
             var boxes: [Box] = []
             // Ground, road and sidewalks.
             boxes.append(Box(center: SIMD3(0, -0.25, 0), size: SIMD3(110, 0.5, 110),
                              texture: pavementTex, color: SIMD4(0.8, 0.82, 0.85, 1),
                              solid: false, uvScale: 22))
             boxes.append(Box(center: SIMD3(0, 0.02, 0), size: SIMD3(10, 0.08, 110),
-                             texture: roadTex, color: SIMD4(0.55, 0.55, 0.6, 1),
+                             texture: roadTex, color: SIMD4(0.32, 0.33, 0.38, 1),
                              solid: false, uvScale: 18))
             boxes.append(Box(center: SIMD3(-7, 0.06, 0), size: SIMD3(4, 0.12, 110),
                              texture: pavementTex, color: SIMD4(1.15, 1.1, 1.0, 1),
@@ -502,75 +511,35 @@ struct PlayableGameView: UIViewRepresentable {
                                  size: SIMD3(0.28, 0.03, 2.6), texture: pavementTex,
                                  color: SIMD4(1.5, 1.35, 0.55, 1), solid: false))
             }
-            // Buildings on both sides with gaps/alleys.
-            let buildingData: [(Float, Float, Float, Float)] = [
-                (-16, -22, 12, 18), (-16, -6, 12, 24), (-16, 12, 12, 15),
-                (-16, 26, 12, 20), (16, -18, 12, 21), (16, -2, 12, 14),
-                (16, 14, 12, 26), (16, 28, 12, 17),
-                (-14, -34, 16, 16), (14, -34, 16, 19),
-            ]
-            for (index, data) in buildingData.enumerated() {
-                boxes.append(Box(
-                    center: SIMD3(data.0, data.3 / 2, data.1),
-                    size: SIMD3(data.2, data.3, 12),
-                    texture: index % 3 == 0 ? buildingTex : tex(index + 1),
-                    color: SIMD4(1.25, 1.18, 1.1, 1), uvScale: 4))
-            }
-            // Cross street and extra blocks for a larger zone.
+            // Cross street (stage floor only; buildings are real meshes).
             boxes.append(Box(center: SIMD3(0, 0.03, -18), size: SIMD3(90, 0.08, 9),
-                             texture: roadTex, color: SIMD4(0.6, 0.6, 0.65, 1),
+                             texture: roadTex, color: SIMD4(0.36, 0.37, 0.42, 1),
                              solid: false, uvScale: 18))
+            // Neon signs on poles (stage lighting, not fake buildings).
             for index in 0..<8 {
-                let x = Float(index) * 13 - 45
-                if abs(x) < 12 { continue }
-                boxes.append(Box(center: SIMD3(x, 7, -30),
-                                 size: SIMD3(11, 14 + Float(index % 3) * 4, 11),
-                                 texture: tex(index + 2),
-                                 color: SIMD4(0.95, 0.9, 0.85, 1), uvScale: 3))
-                boxes.append(Box(center: SIMD3(x, 6, 38),
-                                 size: SIMD3(11, 12 + Float(index % 4) * 3, 11),
-                                 texture: tex(index + 4),
-                                 color: SIMD4(0.9, 0.88, 0.84, 1), uvScale: 3))
+                let side: Float = index % 2 == 0 ? -9.4 : 9.4
+                let z = Float(index) * 9 - 30
+                boxes.append(Box(center: SIMD3(side, 2.6, z),
+                                 size: SIMD3(0.16, 5.2, 0.16),
+                                 texture: proceduralIndex("paintDark"),
+                                 color: SIMD4(0.3, 0.3, 0.34, 1), solid: false))
+                boxes.append(Box(center: SIMD3(side, 4.6, z),
+                                 size: SIMD3(0.28, 3.4, 1.15),
+                                 texture: signTex,
+                                 color: index % 2 == 0 ? SIMD4(2.3, 0.65, 1.3, 1)
+                                                       : SIMD4(0.6, 1.95, 2.3, 1),
+                                 solid: false))
+                boxes.append(Box(center: SIMD3(side * 0.55, 0.09, z),
+                                 size: SIMD3(2.8, 0.03, 1.1),
+                                 texture: signTex,
+                                 color: index % 2 == 0 ? SIMD4(1.1, 0.35, 0.65, 1)
+                                                       : SIMD4(0.3, 0.9, 1.1, 1),
+                                 solid: false))
             }
             // Target marker pillar.
             boxes.append(Box(center: SIMD3(8, 3, -18), size: SIMD3(0.5, 6, 0.5),
                              texture: tex(3), color: SIMD4(1.6, 1.2, 0.2, 1),
                              solid: false))
-            // Real-model pedestal.
-            boxes.append(Box(center: SIMD3(0, 0.25, -14), size: SIMD3(8, 0.5, 8),
-                             texture: tex(2), color: SIMD4(0.8, 0.8, 0.85, 1),
-                             solid: false, uvScale: 2))
-            // Signs, awnings and props.
-            for index in 0..<6 {
-                let side: Float = index % 2 == 0 ? -9.8 : 9.8
-                let z = Float(index) * 9 - 22
-                boxes.append(Box(center: SIMD3(side, 3.6, z),
-                                 size: SIMD3(0.25, 2.6, 1.1),
-                                 texture: signTex,
-                                 color: index % 2 == 0
-                                    ? SIMD4(2.2, 0.55, 0.8, 1)
-                                    : SIMD4(0.45, 1.7, 2.0, 1), solid: false))
-                boxes.append(Box(center: SIMD3(side * 0.96, 5.2, z),
-                                 size: SIMD3(0.22, 0.9, 4.8),
-                                 texture: tex(index + 3),
-                                 color: SIMD4(1.9, 1.25, 0.45, 1), solid: false))
-                boxes.append(Box(center: SIMD3(side * 0.92, 2.4, z),
-                                 size: SIMD3(2.2, 0.18, 5),
-                                 texture: tex(index + 4),
-                                 color: SIMD4(0.8, 0.25, 0.2, 1), solid: false))
-            }
-            for index in 0..<10 {
-                let x: Float = index % 2 == 0 ? -5.5 : 5.5
-                let z = Float(index) * 6 - 26
-                boxes.append(Box(center: SIMD3(x, 0.55, z),
-                                 size: SIMD3(1.1, 1.1, 1.1),
-                                 texture: tex(index + 5),
-                                 color: SIMD4(0.85, 0.7, 0.5, 1)))
-                boxes.append(Box(center: SIMD3(x, 1.6, z + 0.2),
-                                 size: SIMD3(0.9, 0.9, 0.9),
-                                 texture: tex(index + 6),
-                                 color: SIMD4(0.7, 0.6, 0.45, 1)))
-            }
             // Street lamps.
             for index in 0..<8 {
                 let x: Float = index % 2 == 0 ? -5.8 : 5.8
@@ -583,140 +552,20 @@ struct PlayableGameView: UIViewRepresentable {
                                  texture: lanternTex,
                                  color: SIMD4(2.3, 0.75, 0.55, 1), solid: false))
             }
-            // Texture gallery wall: every loaded real texture, large and
-            // unmissable, along the left facade.
-            let validatedIndices = textureNames.indices.filter {
-                !textureNames[$0].hasPrefix("PROCEDURAL_") &&
-                $0 < textureScores.count && textureScores[$0] >= 65
-            }
-            for index in 0..<16 {
-                let column = index % 8
-                let row = index / 8
-                let texture = index < validatedIndices.count
-                    ? validatedIndices[index]
-                    : proceduralIndex(index % 2 == 0 ? "neonPink" : "neonCyan")
-                boxes.append(Box(
-                    center: SIMD3(-9.85, 2.2 + Float(row) * 2.3,
-                                  -24 + Float(column) * 3.1),
-                    size: SIMD3(0.18, 2.0, 2.7), texture: texture,
-                    color: SIMD4(1.5, 1.5, 1.5, 1), solid: false))
-            }
-            // Night-market stalls with awnings, counters and lanterns.
-            for index in 0..<6 {
-                let side: Float = index % 2 == 0 ? -7.6 : 7.6
-                let z = Float(index) * 11 - 27
-                boxes.append(Box(center: SIMD3(side, 0.65, z),
-                                 size: SIMD3(2.6, 1.3, 4.6), texture: buildingTex,
-                                 color: SIMD4(1.1, 0.95, 0.8, 1)))
-                boxes.append(Box(center: SIMD3(side, 2.55, z),
-                                 size: SIMD3(3.4, 0.18, 5.4), texture: signTex,
-                                 color: index % 2 == 0
-                                    ? SIMD4(1.7, 0.35, 0.3, 1)
-                                    : SIMD4(0.25, 1.25, 1.5, 1), solid: false))
-                for lantern in 0..<3 {
-                    boxes.append(Box(
-                        center: SIMD3(side, 2.05, z - 1.8 + Float(lantern) * 1.8),
-                        size: SIMD3(0.5, 0.65, 0.5), texture: lanternTex,
-                        color: SIMD4(2.4, 0.8, 0.55, 1), solid: false))
+            // String lights across the street (catenary of emissive bulbs).
+            for row in 0..<5 {
+                let z = Float(row) * 14 - 26
+                for bulb in 0..<13 {
+                    let x = Float(bulb) * 1.55 - 9.3
+                    let sag = 5.6 - (1 - pow(abs(x) / 9.6, 2)) * 0.9
+                    boxes.append(Box(center: SIMD3(x, sag, z),
+                                     size: SIMD3(0.22, 0.3, 0.22),
+                                     texture: lanternTex,
+                                     color: bulb % 2 == 0
+                                        ? SIMD4(2.4, 1.5, 0.7, 1)
+                                        : SIMD4(2.4, 0.8, 0.6, 1),
+                                     solid: false))
                 }
-            }
-            // Named original-texture props near the spawn.
-            boxes.append(Box(center: SIMD3(6.4, 0.9, 10), size: SIMD3(1.6, 1.8, 0.8),
-                             texture: shrineTex, color: SIMD4(1.5, 1.25, 1.0, 1)))
-            boxes.append(Box(center: SIMD3(-6.2, 0.45, 12), size: SIMD3(1.1, 0.9, 0.8),
-                             texture: lockboxTex, color: SIMD4(1.35, 1.35, 1.35, 1)))
-            boxes.append(Box(center: SIMD3(-6.0, 0.32, 6), size: SIMD3(0.9, 0.64, 2.2),
-                             texture: bodybagTex, color: SIMD4(1.25, 1.25, 1.25, 1)))
-            // Dense facade detail: lit windows, AC units, pipes, signs,
-            // awnings - no giant empty walls.
-            for sideIndex in 0..<2 {
-                let side: Float = sideIndex == 0 ? -9.9 : 9.9
-                for floor in 0..<5 {
-                    for bay in 0..<9 {
-                        let z = Float(bay) * 7.5 - 30
-                        let y = 3.2 + Float(floor) * 3.1
-                        let lit = (bay * 7 + floor * 3 + sideIndex) % 3 != 0
-                        boxes.append(Box(
-                            center: SIMD3(side, y, z),
-                            size: SIMD3(0.16, 1.7, 1.5),
-                            texture: proceduralIndex("facade"),
-                            color: lit ? SIMD4(1.9, 1.45, 0.8, 1)
-                                       : SIMD4(0.35, 0.5, 0.75, 1),
-                            solid: false))
-                        if (bay + floor) % 3 == 0 {
-                            boxes.append(Box(
-                                center: SIMD3(side * 0.97, y - 1.25, z + 1.4),
-                                size: SIMD3(0.7, 0.65, 1.0),
-                                texture: proceduralIndex("shutter"),
-                                color: SIMD4(0.95, 0.98, 1.0, 1),
-                                solid: false))
-                        }
-                    }
-                }
-                for pipe in 0..<7 {
-                    boxes.append(Box(
-                        center: SIMD3(side * 0.985, 7,
-                                      Float(pipe) * 10 - 30),
-                        size: SIMD3(0.22, 14, 0.22),
-                        texture: proceduralIndex("shutter"),
-                        color: SIMD4(0.55, 0.58, 0.62, 1), solid: false))
-                }
-                // Vertical neon signs with wet-road reflection streaks.
-                for sign in 0..<6 {
-                    let z = Float(sign) * 11 - 27
-                    let pink = (sign + sideIndex) % 2 == 0
-                    boxes.append(Box(
-                        center: SIMD3(side * 0.94, 5.6, z),
-                        size: SIMD3(0.3, 4.6, 1.2),
-                        texture: proceduralIndex(pink ? "neonPink" : "neonCyan"),
-                        color: pink ? SIMD4(2.4, 0.7, 1.4, 1)
-                                    : SIMD4(0.6, 2.0, 2.4, 1),
-                        solid: false))
-                    boxes.append(Box(
-                        center: SIMD3(side * 0.55, 0.1, z),
-                        size: SIMD3(2.6, 0.03, 1.1),
-                        texture: proceduralIndex(pink ? "neonPink" : "neonCyan"),
-                        color: pink ? SIMD4(1.15, 0.35, 0.7, 1)
-                                    : SIMD4(0.3, 0.95, 1.15, 1),
-                        solid: false))
-                    boxes.append(Box(
-                        center: SIMD3(side * 0.92, 2.7, z + 2.8),
-                        size: SIMD3(2.4, 0.16, 4.6),
-                        texture: proceduralIndex("tile"),
-                        color: pink ? SIMD4(1.25, 0.3, 0.32, 1)
-                                    : SIMD4(0.25, 0.9, 1.0, 1),
-                        solid: false))
-                }
-            }
-            // Bins, crates, scooter and parked props.
-            for index in 0..<12 {
-                let side: Float = index % 2 == 0 ? -6.1 : 6.1
-                let z = Float(index) * 6.5 - 34
-                boxes.append(Box(
-                    center: SIMD3(side, 0.55, z),
-                    size: SIMD3(0.85, 1.1, 0.85),
-                    texture: proceduralIndex("shutter"),
-                    color: SIMD4(0.4, 0.65, 0.45, 1)))
-                boxes.append(Box(
-                    center: SIMD3(-side, 0.4, z + 2.2),
-                    size: SIMD3(0.9, 0.8, 0.9),
-                    texture: proceduralIndex("wood"),
-                    color: SIMD4(1.0, 0.85, 0.65, 1)))
-            }
-            // Parked scooter near spawn.
-            boxes.append(Box(center: SIMD3(5.6, 0.55, 16),
-                             size: SIMD3(0.55, 0.7, 1.9),
-                             texture: proceduralIndex("paintRed"),
-                             color: SIMD4(1.5, 0.5, 0.5, 1)))
-            boxes.append(Box(center: SIMD3(5.6, 1.05, 16.7),
-                             size: SIMD3(0.5, 0.55, 0.35),
-                             texture: proceduralIndex("paintDark"),
-                             color: SIMD4(0.5, 0.6, 0.8, 1), solid: false))
-            for wheelZ: Float in [15.25, 16.75] {
-                boxes.append(Box(center: SIMD3(5.6, 0.3, wheelZ),
-                                 size: SIMD3(0.22, 0.6, 0.6),
-                                 texture: proceduralIndex("paintDark"),
-                                 color: SIMD4(0.12, 0.12, 0.12, 1)))
             }
             // Interactable door on the right sidewalk.
             let doorX: Float = 9.7 - sin(doorAngle) * 0.9
@@ -736,7 +585,8 @@ struct PlayableGameView: UIViewRepresentable {
             let t = phase.truncatingRemainder(dividingBy: span * 2)
             let z = t < span ? -36 + t : 36 - (t - span)
             let x: Float = index % 2 == 0 ? -6.8 : 6.8
-            return SIMD3(x + npcKnockback[index], 0, z)
+            return SIMD3(x + npcKnockback[index] + npcFleeOffset[index].x, 0,
+                         z + npcFleeOffset[index].y)
         }
 
         private func update(dt: Float) {
@@ -755,12 +605,15 @@ struct PlayableGameView: UIViewRepresentable {
                     let npc = npcPosition(index)
                     if simd_length(SIMD2(player.x - npc.x, player.z - npc.z)) < 1.9 {
                         npcKnockback[index] += npc.x >= player.x ? 1.6 : -1.6
+                        npcFlee[index] = 2.5
+                        let away = SIMD2(npc.x - player.x, npc.z - player.z)
+                        npcFleeDir[index] = away / max(simd_length(away), 0.01)
                         hit = true
                     }
                 }
                 input.hitFlash = true
-                input.infoText = hit ? "Punch landed! NPC knocked back."
-                                     : "Punch! Move close to an NPC."
+                input.infoText = hit ? "Treffer! NPC flieht."
+                                     : "Schlag! Geh näher an einen NPC."
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [input] in
                     input.hitFlash = false
                 }
@@ -768,6 +621,42 @@ struct PlayableGameView: UIViewRepresentable {
             wasPunchPressed = input.punchPressed
             for index in npcKnockback.indices {
                 npcKnockback[index] *= max(0, 1 - dt * 2.5)
+                // NPCs evade a sprinting/driving player and flee after hits.
+                let npc = npcPosition(index)
+                let dist = simd_length(SIMD2(player.x - npc.x, player.z - npc.z))
+                if dist < 3.2 && (input.isRunning || driving) && npcFlee[index] <= 0 {
+                    npcFlee[index] = 1.2
+                    let away = SIMD2(npc.x - player.x, npc.z - player.z)
+                    npcFleeDir[index] = away / max(simd_length(away), 0.01)
+                }
+                if npcFlee[index] > 0 {
+                    npcFlee[index] -= dt
+                    npcFleeOffset[index] += npcFleeDir[index] * dt * 4.5
+                    npcFleeOffset[index].x = min(2.2, max(-2.2, npcFleeOffset[index].x))
+                    npcFleeOffset[index].y = min(14, max(-14, npcFleeOffset[index].y))
+                } else {
+                    npcFleeOffset[index] *= max(0, 1 - dt * 0.7)
+                }
+            }
+            // Mission chain with marker + reward.
+            let missionTargets: [(SIMD3<Float>, String, Int)] = [
+                (SIMD3(8, 0, -18), "Erreiche den Marktstand", 500),
+                (SIMD3(6.4, 0, 10), "Geh zum Schrein", 300),
+                (SIMD3(-6.2, 0, 12), "Hol die Lockbox", 800),
+                (SIMD3(8, 0, -18), "Zurück zum Marktstand", 1000),
+            ]
+            if missionStage < missionTargets.count {
+                input.targetPosition = missionTargets[missionStage].0
+                input.missionText = missionTargets[missionStage].1
+                if simd_length(SIMD2(player.x - input.targetPosition.x,
+                                     player.z - input.targetPosition.z)) < 2.4 {
+                    input.money += missionTargets[missionStage].2
+                    input.infoText = "Mission geschafft! +HK$ \(missionTargets[missionStage].2)"
+                    missionStage += 1
+                    if missionStage >= missionTargets.count {
+                        input.missionText = "Freies Hong Kong — erkunde die Straße"
+                    }
+                }
             }
             input.npcPositions = (0..<4).map { npcPosition($0) }
             input.carPosition = SIMD3(-2.5, 0, carZ)
@@ -789,7 +678,21 @@ struct PlayableGameView: UIViewRepresentable {
                 interact = interact || pad.buttonB.isPressed
             }
             let magnitude = min(simd_length(move), 1)
-            if magnitude > 0.08 {
+            moveSpeed = 0
+            if driving {
+                // Joystick Y = throttle, X = steering.
+                let throttle = -move.y
+                driveYaw -= move.x * dt * 1.7 * (throttle >= 0 ? 1 : -1)
+                let speed = throttle * (running ? 22 : 13)
+                driveCar.x += sin(driveYaw) * speed * dt
+                driveCar.z += cos(driveYaw) * speed * dt
+                driveCar.x = min(40, max(-40, driveCar.x))
+                driveCar.z = min(47, max(-47, driveCar.z))
+                player = driveCar
+                facing = driveYaw
+                moveSpeed = abs(speed)
+                input.cameraYaw += (driveYaw + Float.pi - input.cameraYaw) * min(1, dt * 2)
+            } else if magnitude > 0.08 {
                 let direction = move / max(simd_length(move), 0.001)
                 let yaw = input.cameraYaw
                 let forward = SIMD2<Float>(-sin(yaw), -cos(yaw))
@@ -799,8 +702,10 @@ struct PlayableGameView: UIViewRepresentable {
                 player.x += world.x * speed * magnitude * dt
                 player.z += world.y * speed * magnitude * dt
                 facing = atan2(world.x, world.y)
+                moveSpeed = speed * magnitude
             }
-            if jump && !wasJumpPressed && grounded {
+            walkPhase += dt * (2 + moveSpeed * 1.55)
+            if jump && !wasJumpPressed && grounded && !driving {
                 velocityY = 6.2
                 grounded = false
             }
@@ -834,8 +739,21 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
             if interact && !wasInteractPressed {
-                let doorDistance = simd_length(SIMD2(player.x - 9.7, player.z - 4))
-                if doorDistance < 3 {
+                let carDistance = simd_length(SIMD2(player.x - driveCar.x,
+                                                    player.z - driveCar.z))
+                if driving {
+                    driving = false
+                    input.isDriving = false
+                    player.x += 2.2
+                    input.infoText = "Ausgestiegen. Interact am Auto = wieder fahren."
+                } else if carDistance < 3.2 {
+                    driving = true
+                    input.isDriving = true
+                    player = driveCar
+                    input.infoText = "Du fährst! Stick hoch/runter = Gas/Bremse, Run = Turbo, Interact = aussteigen."
+                } else if simd_length(SIMD2(player.x - 9.7, player.z - 4)) < 3 {
+                    let doorDistance = simd_length(SIMD2(player.x - 9.7, player.z - 4))
+                    _ = doorDistance
                     doorOpen.toggle()
                     input.infoText = doorOpen
                         ? "Door opened. Real textures: \(metalTextures.count) uploaded to Metal."
@@ -905,71 +823,170 @@ struct PlayableGameView: UIViewRepresentable {
             }
         }
 
+        /// Real character submeshes grouped by archive entry (body+head
+        /// of one character). Wei Shen / player names rank first, then
+        /// AF/AS skin bodies from Characters.big.
+        private func characterMeshGroups() -> [[RealMesh]] {
+            let chars = realMeshes.filter {
+                let name = $0.name.uppercased()
+                return $0.archivePath.lowercased().contains("characters") ||
+                    name.contains("SKIN_BODY") || name.contains("SKIN_HEAD") ||
+                    name.contains("WEI") || name.contains("SHEN")
+            }
+            var byEntry: [String: [RealMesh]] = [:]
+            for mesh in chars {
+                byEntry["\(mesh.archivePath)#\(mesh.entryIndex)", default: []].append(mesh)
+            }
+            func rank(_ group: [RealMesh]) -> Int {
+                var score = group.reduce(0) { $0 + $1.indices.count }
+                for mesh in group {
+                    let name = mesh.name.uppercased()
+                    if name.contains("WEI") || name.contains("SHEN") ||
+                        name.contains("PLAYER") || name.contains("HERO") { score += 1_000_000 }
+                    if name.contains("SKIN_BODY") { score += 100_000 }
+                    if name.contains("SKIN_HEAD") { score += 50_000 }
+                }
+                return score
+            }
+            return byEntry.values.sorted { rank($0) > rank($1) }
+        }
+
+        private func appendCharacter(
+            groups: [[RealMesh]], groupIndex: Int, origin: SIMD3<Float>,
+            facing: Float, phase: Float, amount: Float, punch: Float,
+            shirt: SIMD4<Float>, into batches: inout [Int: [Vertex]])
+        {
+            // Contact shadow.
+            appendBox(Box(center: origin + SIMD3(0, 0.03, 0),
+                          size: SIMD3(0.85, 0.03, 0.85), texture: 0,
+                          color: SIMD4(0.07, 0.07, 0.09, 1), solid: false),
+                      into: &batches)
+            if !groups.isEmpty {
+                let group = groups[groupIndex % groups.count]
+                for mesh in group {
+                    let name = mesh.name.uppercased()
+                    let tint: SIMD4<Float> = name.contains("HEAD") || name.contains("FACE")
+                        ? SIMD4(1.35, 1.05, 0.85, 1)
+                        : shirt * 1.2
+                    appendRealMesh(mesh, origin: origin, targetHeight: 1.82,
+                                   maxFootprint: 1.6, rotationY: facing,
+                                   tint: tint, animPhase: phase,
+                                   animAmount: amount, punch: punch,
+                                   into: &batches)
+                }
+                return
+            }
+            // Detailed Wei Shen figure until the real mesh is extracted:
+            // hair, face, white tank/shirt, arms with swing, dark pants,
+            // shoes. Replaced automatically by the real mesh after scan.
+            let swing = sin(phase) * amount
+            let bob = abs(cos(phase)) * amount * 0.06
+            let punchReach = (punch >= 0 && punch < 0.35)
+                ? sin(punch / 0.35 * Float.pi) * 0.55 : 0
+            let skin = SIMD4<Float>(0.92, 0.68, 0.5, 1)
+            let hair = SIMD4<Float>(0.08, 0.07, 0.08, 1)
+            let pants = SIMD4<Float>(0.16, 0.17, 0.24, 1)
+            let parts: [(SIMD3<Float>, SIMD3<Float>, SIMD4<Float>, String)] = [
+                (SIMD3(-0.17, 0.42, swing * 0.32), SIMD3(0.27, 0.84, 0.3), pants, "paintDark"),
+                (SIMD3(0.17, 0.42, -swing * 0.32), SIMD3(0.27, 0.84, 0.3), pants, "paintDark"),
+                (SIMD3(-0.17, 0.06, swing * 0.42 + 0.06), SIMD3(0.28, 0.12, 0.44), hair, "paintDark"),
+                (SIMD3(0.17, 0.06, -swing * 0.42 + 0.06), SIMD3(0.28, 0.12, 0.44), hair, "paintDark"),
+                (SIMD3(0, 0.92 + bob, 0), SIMD3(0.58, 0.22, 0.36), pants, "paintDark"),
+                (SIMD3(0, 1.32 + bob, 0), SIMD3(0.66, 0.62, 0.4), shirt, "plaster"),
+                (SIMD3(-0.46, 1.28 + bob, -swing * 0.3), SIMD3(0.21, 0.72, 0.25), skin, "plaster"),
+                (SIMD3(0.46, 1.28 + bob, swing * 0.3 + punchReach), SIMD3(0.21, 0.72, 0.25), skin, "plaster"),
+                (SIMD3(0, 1.78 + bob, 0), SIMD3(0.42, 0.46, 0.42), skin, "plaster"),
+                (SIMD3(0, 2.0 + bob, -0.03), SIMD3(0.46, 0.16, 0.46), hair, "paintDark"),
+                (SIMD3(0, 1.9 + bob, -0.2), SIMD3(0.46, 0.34, 0.1), hair, "paintDark"),
+            ]
+            for (offset, size, color, texture) in parts {
+                let rotated = SIMD3<Float>(
+                    offset.x * cos(facing) + offset.z * sin(facing), offset.y,
+                    -offset.x * sin(facing) + offset.z * cos(facing))
+                appendBox(Box(center: origin + rotated, size: size,
+                              texture: proceduralIndex(texture),
+                              color: color * 1.2, solid: false),
+                          rotationY: facing, into: &batches)
+            }
+        }
+
+        private func appendCar(center: SIMD3<Float>, yaw: Float,
+                               color: SIMD4<Float>,
+                               into batches: inout [Int: [Vertex]]) {
+            // Real CUNGSAU pickup mesh when loaded.
+            if let vehicle = realMeshes.first(where: {
+                $0.name.uppercased().contains("CUNGSAU") &&
+                $0.name.uppercased().contains("BODY")
+            }) ?? realMeshes.first(where: {
+                $0.archivePath.lowercased().contains("vehicles")
+            }) {
+                appendRealMesh(vehicle, origin: center, targetHeight: 1.75,
+                               maxFootprint: 5.2, rotationY: yaw,
+                               tint: color * 1.3, into: &batches)
+                return
+            }
+            func part(_ offset: SIMD3<Float>, _ size: SIMD3<Float>,
+                      _ texture: String, _ partColor: SIMD4<Float>) {
+                let rotated = SIMD3<Float>(
+                    offset.x * cos(yaw) + offset.z * sin(yaw), offset.y,
+                    -offset.x * sin(yaw) + offset.z * cos(yaw))
+                appendBox(Box(center: center + rotated, size: size,
+                              texture: proceduralIndex(texture),
+                              color: partColor, solid: false),
+                          rotationY: yaw, into: &batches)
+            }
+            part(SIMD3(0, 0.55, 0), SIMD3(1.9, 0.72, 4.4), "paintRed", color)
+            part(SIMD3(0, 1.14, -0.25), SIMD3(1.68, 0.58, 2.15), "paintDark",
+                 SIMD4(0.3, 0.45, 0.7, 1))
+            part(SIMD3(0, 0.62, 2.24), SIMD3(1.7, 0.34, 0.12), "tile",
+                 SIMD4(1.9, 1.8, 1.2, 1)) // headlights
+            part(SIMD3(0, 0.62, -2.24), SIMD3(1.7, 0.3, 0.12), "paintRed",
+                 SIMD4(2.0, 0.35, 0.3, 1)) // taillights
+            for wheelX: Float in [-0.88, 0.88] {
+                for wheelZ: Float in [-1.5, 1.5] {
+                    part(SIMD3(wheelX, 0.34, wheelZ), SIMD3(0.3, 0.68, 0.68),
+                         "paintDark", SIMD4(0.09, 0.09, 0.1, 1))
+                }
+            }
+        }
+
         private func buildBatches() -> [Int: [Vertex]] {
             var batches: [Int: [Vertex]] = [:]
             for box in sceneBoxes() {
                 appendBox(box, into: &batches)
             }
-            // Stylized capsule/block player (not an original model):
-            // legs, torso, arms, head, cap.
-            let bob: Float = grounded ? 0 : 0.05
-            let parts: [(SIMD3<Float>, SIMD3<Float>, SIMD4<Float>, Int)] = [
-                (SIMD3(-0.18, 0.4, 0), SIMD3(0.28, 0.8, 0.32), SIMD4(0.15, 0.15, 0.3, 1), 1),
-                (SIMD3(0.18, 0.4, 0), SIMD3(0.28, 0.8, 0.32), SIMD4(0.15, 0.15, 0.3, 1), 1),
-                (SIMD3(0, 1.15 + bob, 0), SIMD3(0.72, 0.85, 0.42), SIMD4(0.75, 0.18, 0.15, 1), 2),
-                (SIMD3(-0.48, 1.12 + bob, 0), SIMD3(0.22, 0.78, 0.26), SIMD4(0.85, 0.62, 0.45, 1), 3),
-                (SIMD3(0.48, 1.12 + bob, 0), SIMD3(0.22, 0.78, 0.26), SIMD4(0.85, 0.62, 0.45, 1), 3),
-                (SIMD3(0, 1.82 + bob, 0), SIMD3(0.46, 0.5, 0.46), SIMD4(0.9, 0.68, 0.52, 1), 4),
-                (SIMD3(0, 2.12 + bob, 0.05), SIMD3(0.52, 0.14, 0.52), SIMD4(0.1, 0.1, 0.12, 1), 5),
-            ]
-            for (offset, size, color, texture) in parts {
-                let rotatedOffset = SIMD3<Float>(
-                    offset.x * cos(facing) + offset.z * sin(facing),
-                    offset.y,
-                    -offset.x * sin(facing) + offset.z * cos(facing))
-                appendBox(Box(center: player + rotatedOffset, size: size,
-                              texture: proceduralIndex(texture == 2 ? "paintRed" : "paintDark"), color: color * 1.25, solid: false),
-                          rotationY: facing, into: &batches)
+            // Player: real Sleeping Dogs character mesh (body+head group
+            // from Characters.big) with procedural walk/run animation;
+            // detailed Wei Shen figure until the scan delivers the mesh.
+            let groups = characterMeshGroups()
+            if !driving {
+                appendCharacter(groups: groups, groupIndex: 0, origin: player,
+                                facing: facing, phase: walkPhase,
+                                amount: min(1, moveSpeed / 5),
+                                punch: elapsed - punchTime,
+                                shirt: SIMD4(0.92, 0.9, 0.86, 1), into: &batches)
             }
-            // Walking NPCs (stylized figures with real textures).
+            // NPCs: other real character groups, fleeing when scared.
+            let npcShirts: [SIMD4<Float>] = [
+                SIMD4(0.25, 0.45, 0.95, 1), SIMD4(0.95, 0.72, 0.22, 1),
+                SIMD4(0.3, 0.82, 0.42, 1), SIMD4(0.85, 0.32, 0.72, 1)]
             for index in 0..<4 {
-                let npc = npcPosition(index)
-                let walkBob = abs(sin(elapsed * 6 + Float(index))) * 0.08
-                let knocked = abs(npcKnockback[index]) > 0.4
-                let torsoColor: SIMD4<Float> = [
-                    SIMD4(0.2, 0.4, 0.9, 1), SIMD4(0.9, 0.7, 0.2, 1),
-                    SIMD4(0.3, 0.8, 0.4, 1), SIMD4(0.8, 0.3, 0.7, 1)][index]
-                let parts: [(SIMD3<Float>, SIMD3<Float>, SIMD4<Float>)] = [
-                    (SIMD3(-0.16, 0.4, 0), SIMD3(0.26, 0.8, 0.3), SIMD4(0.2, 0.2, 0.25, 1)),
-                    (SIMD3(0.16, 0.4, 0), SIMD3(0.26, 0.8, 0.3), SIMD4(0.2, 0.2, 0.25, 1)),
-                    (SIMD3(0, 1.15 + walkBob, 0), SIMD3(0.68, 0.85, 0.4), torsoColor),
-                    (SIMD3(0, 1.82 + walkBob, 0), SIMD3(0.44, 0.48, 0.44), SIMD4(0.9, 0.68, 0.52, 1)),
-                ]
-                for (offset, size, color) in parts {
-                    appendBox(Box(center: npc + offset + SIMD3(0, knocked ? -0.25 : 0, 0),
-                                  size: size, texture: proceduralIndex("plaster"),
-                                  color: color, solid: false),
-                              rotationY: knocked ? 0.7 : 0, into: &batches)
-                }
+                let fleeing = npcFlee[index] > 0
+                appendCharacter(groups: groups, groupIndex: index + 1,
+                                origin: npcPosition(index),
+                                facing: fleeing
+                                    ? atan2(npcFleeDir[index].x, npcFleeDir[index].y)
+                                    : (index % 2 == 0 ? 0 : Float.pi),
+                                phase: elapsed * (fleeing ? 11 : 6) + Float(index) * 2,
+                                amount: fleeing ? 1 : 0.55,
+                                punch: -10, shirt: npcShirts[index],
+                                into: &batches)
             }
-            // Driving car on the road.
-            let carCenter = SIMD3<Float>(-2.5, 0, carZ)
-            appendBox(Box(center: carCenter + SIMD3(0, 0.55, 0),
-                          size: SIMD3(1.9, 0.7, 4.4), texture: proceduralIndex("paintRed"),
-                          color: SIMD4(0.85, 0.15, 0.12, 1), solid: false),
-                      into: &batches)
-            appendBox(Box(center: carCenter + SIMD3(0, 1.15, -0.2),
-                          size: SIMD3(1.7, 0.6, 2.2), texture: proceduralIndex("paintDark"),
-                          color: SIMD4(0.15, 0.2, 0.3, 1), solid: false),
-                      into: &batches)
-            for wheelX: Float in [-0.85, 0.85] {
-                for wheelZ: Float in [-1.5, 1.5] {
-                    appendBox(Box(center: carCenter + SIMD3(wheelX, 0.32, wheelZ),
-                                  size: SIMD3(0.3, 0.64, 0.64), texture: proceduralIndex("paintDark"),
-                                  color: SIMD4(0.08, 0.08, 0.08, 1), solid: false),
-                              into: &batches)
-                }
-            }
+            // Traffic car + drivable car (real vehicle mesh if loaded).
+            appendCar(center: SIMD3(-2.5, 0, carZ), yaw: 0,
+                      color: SIMD4(0.85, 0.15, 0.12, 1), into: &batches)
+            appendCar(center: driveCar, yaw: driveYaw,
+                      color: SIMD4(0.12, 0.35, 0.8, 1), into: &batches)
             // Punch arm swing.
             let punchPhase = elapsed - punchTime
             if punchPhase >= 0 && punchPhase < 0.35 {
@@ -984,110 +1001,80 @@ struct PlayableGameView: UIViewRepresentable {
             return batches
         }
 
-        /// Renders extracted original submeshes large in the street:
-        /// character meshes walk with the NPCs, a vehicle mesh drives on
-        /// the road, and the rest stand as props along both sidewalks.
-        /// The tallest bounds axis becomes up (character data is Z-up and
-        /// tiny), and each mesh is scaled to a plausible real-world height.
+        /// The street itself is built from REAL Sleeping Dogs meshes:
+        /// building fronts (LTC_BLDALLEY / LBC_STRFRNTS / LBA_...) line
+        /// both sides, original props stand on the sidewalks. Procedural
+        /// geometry is only the stage (ground, road, lamps, neon).
         private func appendRealMeshes(into batches: inout [Int: [Vertex]]) {
             guard !realMeshes.isEmpty else { return }
-            func archiveRank(_ mesh: RealMesh) -> Int {
-                let path = mesh.archivePath.lowercased()
-                if path.contains("characters") { return 0 }
-                if path.contains("vehicles") { return 1 }
-                if path.contains("game") { return 2 }
-                return 3
-            }
-            func meshCategory(_ mesh: RealMesh) -> Int {
+            func isCharacter(_ mesh: RealMesh) -> Bool {
                 let name = mesh.name.uppercased()
-                if name.contains("BLD") || name.contains("STRFRNTS") ||
-                    name.contains("ALLEYBASE") { return 0 }
-                if name.contains("PICKUP") || name.contains("BODY") &&
-                    mesh.archivePath.lowercased().contains("vehicles") { return 1 }
-                if mesh.archivePath.lowercased().contains("characters") { return 2 }
-                return 3
+                return mesh.archivePath.lowercased().contains("characters") ||
+                    name.contains("SKIN_") || name.contains("WEI") ||
+                    name.contains("SHEN")
             }
-            let selected = Array(realMeshes.sorted {
-                let left = meshCategory($0), right = meshCategory($1)
-                if left != right { return left < right }
-                return $0.indices.count > $1.indices.count
-            }.prefix(24))
-            let propSpots: [SIMD3<Float>] = [
-                SIMD3(-6.4, 0, -8), SIMD3(6.4, 0, -4), SIMD3(-6.4, 0, 2),
-                SIMD3(6.4, 0, 14), SIMD3(-6.4, 0, 18), SIMD3(6.4, 0, 24),
-                SIMD3(-6.4, 0, -20), SIMD3(6.4, 0, -24), SIMD3(0, 0, -14),
-                SIMD3(-12, 0, -14), SIMD3(12, 0, -14), SIMD3(-6.4, 0, 30),
-                SIMD3(6.4, 0, -32), SIMD3(-12, 0, 8), SIMD3(12, 0, 8),
-                SIMD3(-6.4, 0, -32),
-            ]
-            let frontSpots: [(SIMD3<Float>, Float)] = [
-                (SIMD3(-11.5, 0, -16), Float.pi / 2),
-                (SIMD3(11.5, 0, -6), -Float.pi / 2),
-                (SIMD3(-11.5, 0, 6), Float.pi / 2),
-                (SIMD3(11.5, 0, 18), -Float.pi / 2),
-                (SIMD3(-11.5, 0, 28), Float.pi / 2),
-                (SIMD3(11.5, 0, -28), -Float.pi / 2),
-            ]
-            var characterSlot = 0
-            var vehiclePlaced = false
-            var propSlot = 0
-            var frontSlot = 0
-            var nearestLabel = ""
-            var nearestDistance: Float = 9
-            for mesh in selected {
-                let category = meshCategory(mesh)
-                let origin: SIMD3<Float>
-                let targetHeight: Float
-                let maxFootprint: Float
-                let rotationY: Float
-                let label: String
-                if category == 0 && frontSlot < frontSpots.count {
-                    // Original building fronts line the street.
-                    origin = frontSpots[frontSlot].0
-                    rotationY = frontSpots[frontSlot].1
-                    frontSlot += 1
-                    targetHeight = 9
-                    maxFootprint = 16
-                    label = "Original building front \(mesh.name)"
-                } else if category == 2 && characterSlot < 4 {
-                    origin = npcPosition(characterSlot)
-                    characterSlot += 1
-                    targetHeight = 1.8
-                    maxFootprint = 2
-                    rotationY = 0
-                    label = "Original character mesh \(mesh.name)"
-                } else if category == 1 && !vehiclePlaced {
-                    origin = SIMD3(-2.5, 0, carZ)
-                    vehiclePlaced = true
-                    targetHeight = 1.7
-                    maxFootprint = 5.5
-                    rotationY = 0
-                    label = "Original pickup mesh \(mesh.name)"
-                } else {
-                    origin = propSpots[propSlot % propSpots.count]
-                    propSlot += 1
-                    targetHeight = 2.6
-                    maxFootprint = 6
-                    rotationY = 0
-                    label = mesh.name.isEmpty
-                        ? "Original mesh \(mesh.archivePath)#\(mesh.entryIndex)"
-                        : "Original mesh \(mesh.name)"
-                }
-                let distance = simd_length(SIMD2(player.x - origin.x,
-                                                 player.z - origin.z))
-                if distance < nearestDistance {
-                    nearestDistance = distance
-                    nearestLabel = label + " · \(mesh.indices.count / 3) tris" +
-                        (mesh.textureIndex >= 0 ? " · diffuse mapped" : "")
-                }
-                appendRealMesh(mesh, origin: origin,
-                               targetHeight: targetHeight,
-                               maxFootprint: maxFootprint,
-                               rotationY: rotationY, into: &batches)
+            func isVehicle(_ mesh: RealMesh) -> Bool {
+                mesh.archivePath.lowercased().contains("vehicles") ||
+                    mesh.name.uppercased().contains("CUNGSAU")
             }
-            if nearestLabel != input.nearbyText {
-                DispatchQueue.main.async { [input] in
-                    input.nearbyText = nearestLabel
+            func isBuilding(_ mesh: RealMesh) -> Bool {
+                let name = mesh.name.uppercased()
+                return name.contains("BLD") || name.contains("STRFRNTS") ||
+                    name.contains("ALLEY") || name.hasPrefix("LBA_") ||
+                    name.hasPrefix("LBC_") || name.hasPrefix("LTC_") ||
+                    name.contains("BUILDING") || name.contains("FACADE")
+            }
+            let buildings = realMeshes.filter { isBuilding($0) && !isCharacter($0) }
+                .sorted { $0.indices.count > $1.indices.count }
+            let props = realMeshes.filter {
+                !isBuilding($0) && !isCharacter($0) && !isVehicle($0)
+            }.sorted { $0.indices.count > $1.indices.count }
+            var namesInImage: [String] = []
+            // Building fronts along both sides, repeated to fill the street.
+            if !buildings.isEmpty {
+                var slot = 0
+                for sideIndex in 0..<2 {
+                    let side: Float = sideIndex == 0 ? -11.5 : 11.5
+                    for bay in 0..<7 {
+                        let mesh = buildings[slot % buildings.count]
+                        slot += 1
+                        let z = Float(bay) * 11 - 33
+                        appendRealMesh(mesh, origin: SIMD3(side, 0, z),
+                                       targetHeight: 10 + Float((bay + sideIndex) % 3) * 2.2,
+                                       maxFootprint: 15,
+                                       rotationY: sideIndex == 0 ? Float.pi / 2 : -Float.pi / 2,
+                                       into: &batches)
+                        if !mesh.name.isEmpty && !namesInImage.contains(mesh.name) {
+                            namesInImage.append(mesh.name)
+                        }
+                    }
+                }
+            }
+            // Original props on the sidewalks.
+            for (index, mesh) in props.prefix(14).enumerated() {
+                let side: Float = index % 2 == 0 ? -6.6 : 6.6
+                let z = Float(index) * 5.2 - 30
+                appendRealMesh(mesh, origin: SIMD3(side, 0, z),
+                               targetHeight: 2.4, maxFootprint: 5,
+                               rotationY: Float(index) * 0.7, into: &batches)
+                if !mesh.name.isEmpty && namesInImage.count < 6 &&
+                    !namesInImage.contains(mesh.name) {
+                    namesInImage.append(mesh.name)
+                }
+            }
+            let label = namesInImage.isEmpty ? "" :
+                "Echte Meshes im Bild: " + namesInImage.prefix(4).joined(separator: " · ")
+            if label != input.sceneMeshNames {
+                DispatchQueue.main.async { [input] in input.sceneMeshNames = label }
+            }
+            // Nearest named original mesh for the HUD.
+            if let nearest = realMeshes.min(by: {
+                abs($0.boundsMin.x - player.x) < abs($1.boundsMin.x - player.x)
+            }), !nearest.name.isEmpty {
+                let text = "Original: \(nearest.name) · \(nearest.indices.count / 3) tris" +
+                    (nearest.textureIndex >= 0 ? " · diffuse mapped" : "")
+                if text != input.nearbyText {
+                    DispatchQueue.main.async { [input] in input.nearbyText = text }
                 }
             }
         }
@@ -1095,6 +1082,8 @@ struct PlayableGameView: UIViewRepresentable {
         private func appendRealMesh(
             _ mesh: RealMesh, origin: SIMD3<Float>, targetHeight: Float,
             maxFootprint: Float = 6, rotationY: Float = 0,
+            tint: SIMD4<Float> = SIMD4(1.25, 1.25, 1.25, 1),
+            animPhase: Float = 0, animAmount: Float = 0, punch: Float = -10,
             into batches: inout [Int: [Vertex]])
         {
             let extent = mesh.boundsMax - mesh.boundsMin
@@ -1144,9 +1133,29 @@ struct PlayableGameView: UIViewRepresentable {
                 let normal = remap(SIMD3<Float>(floats[base + 5],
                                                 floats[base + 6],
                                                 floats[base + 7]))
-                let scaled = SIMD3(local.x * scale,
+                var scaled = SIMD3(local.x * scale,
                                    local.y * scale + groundOffset,
                                    local.z * scale)
+                if animAmount > 0.01 {
+                    // Procedural walk/run on the real mesh: legs swing
+                    // opposite by side, arms counter-swing, body bobs.
+                    let yNorm = min(1, max(0, scaled.y / max(targetHeight, 0.01)))
+                    let side: Float = scaled.x >= 0 ? 1 : -1
+                    let swing = sin(animPhase) * animAmount
+                    if yNorm < 0.52 {
+                        scaled.z += swing * side * (0.52 - yNorm) * 0.85
+                    } else if abs(scaled.x) > targetHeight * 0.16 {
+                        scaled.z -= swing * side * (yNorm - 0.52) * 0.7
+                    }
+                    scaled.y += abs(cos(animPhase)) * animAmount * 0.055
+                }
+                if punch >= 0 && punch < 0.35 {
+                    // Right arm thrusts forward.
+                    let yNorm = scaled.y / max(targetHeight, 0.01)
+                    if scaled.x > targetHeight * 0.14 && yNorm > 0.5 && yNorm < 0.85 {
+                        scaled.z += sin(punch / 0.35 * Float.pi) * 0.55
+                    }
+                }
                 let rotated = SIMD3(
                     scaled.x * cos(rotationY) + scaled.z * sin(rotationY),
                     scaled.y,
@@ -1156,7 +1165,7 @@ struct PlayableGameView: UIViewRepresentable {
                     px: position.x, py: position.y, pz: position.z,
                     nx: normal.x, ny: normal.y, nz: normal.z,
                     u: floats[base + 3], v: 1 - floats[base + 4],
-                    r: 1.25, g: 1.25, b: 1.25, a: 1)
+                    r: tint.x, g: tint.y, b: tint.z, a: 1)
             }
             var triangle: [Vertex] = []
             triangle.reserveCapacity(3)
