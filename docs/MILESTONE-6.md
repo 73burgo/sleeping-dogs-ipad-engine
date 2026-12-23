@@ -1,6 +1,6 @@
-# Milestone 6.1: Correct BIG entry layout and embedded texture search
+# Milestone 6.2: Headerless raw QCMP temp decompression
 
-Version 0.7.1, build 11.
+Version 0.7.2, build 12.
 
 The picker is no longer the main path. On launch the app automatically
 checks `Documents/SleepingDogs`, then game files directly in `Documents`,
@@ -30,7 +30,7 @@ included in diagnostic reports.
 Acceptance test:
 
 1. Copy `SleepingDogs` into the SD Engine folder in Files.
-2. Install 0.7.1 build 11 with Feather and open the app.
+2. Install 0.7.2 build 12 with Feather and open the app.
 3. Without tapping a picker, the auto-scan should start.
 4. A real texture should appear in the Metal overlay with hash/size/format,
    or a clear no-texture status should be shown.
@@ -55,3 +55,38 @@ validated before display, and uncompressed chunk headers report type ID and
 declared size fields without inventing further semantics. Identical BIG/BIX
 archives present both in Documents root and in `SleepingDogs` are listed as
 duplicates and excluded from totals/search; files are not deleted.
+
+
+## 0.7.2 correction from Burhan's clean-folder report
+
+The 0.7.1 report from the clean `SleepingDogs` folder (245 files,
+6,818,670,198 bytes, 9 BIG/BIX pairs, no missing core files) showed that
+compressed entries still have no QCMP magic at `entryOffset + loadOffset`;
+the bytes there look like a compressed stream. Example UI entry 0:
+loadOffset 26,080, compressed 105,014, extra 6, decompressed 131,088, so
+`decompressed - loadOffset = 105,008`, almost exactly the compressed size.
+
+Hypothesis: the BIG stores the QCMP LZ bitstream without its 64-byte
+header. `loadOffset` is the perm size / offset of the temp part inside the
+decompressed buffer, and the temp part decompresses to
+`decompressed - loadOffset` bytes.
+
+0.7.2 adds a bounds-checked headerless raw QCMP decompressor in C++
+(`decompressRawQcmp`, C bridge `sdie_qcmp_decompress_raw`) that must
+produce exactly the expected output size. The sampler first probes for a
+QCMP header at `entryOffset + loadOffset`; without one it tries raw QCMP
+there with length `compressed + extra` and target
+`decompressed - loadOffset`. Reports show the mode
+(`header-at-loadOffset`, `raw-at-loadOffset`, `header-at-entry+<offset>`,
+`raw-at-entryOffset` or `failed`), expected temp size, consumed input
+bytes and the first decompressed bytes. Embedded DDS/PNG/JPEG signatures
+are searched in the prefix and the raw result and a found texture is shown
+in Metal. If raw decompression fails, the bounded stored entry region
+(`compressed + extra` bytes at the payload offset) is searched for QCMP
+magic and its offset reported; a header or raw stream at the entry offset
+is then tried as a fallback.
+
+Outside-BIG diagnostics now use the stored footprint
+`compressed + extra` at the payload offset. Counting `loadOffset` as
+additional stored bytes produced false warnings (UI 3, AnimationNIS 2,
+SeekFreeBoot 2, others 1); genuine overruns are still reported.

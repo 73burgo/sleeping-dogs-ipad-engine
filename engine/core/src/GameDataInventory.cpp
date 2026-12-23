@@ -400,7 +400,11 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
             entry.prefixLengthBytes = entry.loadOffset;
             entry.qcmpOffsetBytes = entry.payloadOffsetBytes + entry.prefixLengthBytes;
             entry.qcmpLengthBytes = entry.compressedLengthBytes + entry.compressedExtra;
-            entry.storedLengthBytes = entry.prefixLengthBytes + entry.qcmpLengthBytes;
+            // Stored footprint in the BIG is compressed+extra at the payload
+            // offset; loadOffset is the perm/temp split inside the
+            // decompressed buffer, not extra stored bytes. Counting it
+            // here produced false outside-BIG warnings on real archives.
+            entry.storedLengthBytes = entry.qcmpLengthBytes;
         } else {
             entry.prefixLengthBytes = 0;
             entry.qcmpOffsetBytes = entry.payloadOffsetBytes;
@@ -435,8 +439,8 @@ BixDirectoryInfo parseBixDirectory(const std::uint8_t* data,
 
     if (info.entriesOutsideBig != 0) {
         info.warnings.push_back(
-            "Some derived payload ranges fall outside the paired BIG file; "
-            "the offset/length interpretation needs verification on real files.");
+            "Some stored payload ranges (compressed+extra at the payload offset) "
+            "fall outside the paired BIG file.");
     }
     if (info.duplicateHashEntries != 0) {
         info.warnings.push_back("Duplicate BIX hash values were found.");

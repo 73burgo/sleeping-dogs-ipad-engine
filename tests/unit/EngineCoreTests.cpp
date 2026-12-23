@@ -88,7 +88,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "0.7.1", "engine version is 0.7.1");
+    passed &= check(sdie::engineVersion() == "0.7.2", "engine version is 0.7.2");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -351,17 +351,17 @@ int main() {
     passed &= check(directory.entries[0].prefixLengthBytes == 10 &&
                         directory.entries[0].qcmpOffsetBytes == 10 &&
                         directory.entries[0].qcmpLengthBytes == 7 &&
-                        directory.entries[0].storedLengthBytes == 17,
-                    "compressed BIG entry layout is prefix plus QCMP");
+                        directory.entries[0].storedLengthBytes == 7,
+                    "compressed BIG stored footprint is compressed plus extra");
     const sdie::BigEntryLayout layout = sdie::bigEntryLayout(directory.entries[0]);
     passed &= check(layout.compressed && layout.prefixOffsetBytes == 0 &&
-                        layout.qcmpOffsetBytes == 10 && layout.storedLengthBytes == 17,
+                        layout.qcmpOffsetBytes == 10 && layout.storedLengthBytes == 7,
                     "BIG entry layout helper");
     passed &= check(directory.entries[0].payloadRangeWithinBig, "BIX payload range inside BIG");
     passed &= check(directory.entries[1].payloadOffsetBytes == 100, "BIX offset word multiplied by four");
     passed &= check(directory.entries[1].compressedLengthBytes == 2,
                     "BIX compressed size ignores load offset word");
-    passed &= check(directory.entriesOutsideBig == 2, "BIX outside-BIG diagnostics");
+    passed &= check(directory.entriesOutsideBig == 1, "BIX outside-BIG diagnostics");
     passed &= check(directory.duplicateHashEntries == 1, "BIX duplicate hash diagnostics");
     passed &= check(directory.zeroCompressedLengthEntries == 1, "BIX zero compressed length diagnostics");
     passed &= check(directory.zeroDecompressedLengthEntries == 1,
@@ -494,6 +494,45 @@ int main() {
                         "QCMP magic negative check");
         passed &= check(!sdie::decompressQcmp(nullptr, 0).success,
                         "QCMP null input rejection");
+    }
+
+    {
+        // Headerless raw QCMP: exact expected output, consumed bytes and
+        // trailing padding are reported.
+        const std::vector<std::uint8_t> stream = {
+            3, 'A', 'B', 'C', 'D', static_cast<std::uint8_t>(2 << 5), 4, 0xEE, 0xEE};
+        const sdie::QcmpResult result =
+            sdie::decompressRawQcmp(stream.data(), stream.size(), 7);
+        passed &= check(result.success && asString(result.data) == "ABCDABC",
+                        "raw QCMP exact-size decompression");
+        passed &= check(result.consumedCompressedBytes == 7 &&
+                            result.trailingCompressedBytes == 2,
+                        "raw QCMP consumed/trailing bytes");
+        passed &= check(!sdie::decompressRawQcmp(stream.data(), stream.size(), 8).success,
+                        "raw QCMP stream ending before exact size rejection");
+        passed &= check(!sdie::decompressRawQcmp(stream.data(), stream.size(), 6).success,
+                        "raw QCMP overrunning exact size rejection");
+        passed &= check(!sdie::decompressRawQcmp(stream.data(), stream.size(), 7, 6).success,
+                        "raw QCMP safety cap");
+        const std::vector<std::uint8_t> truncated = {2, 'A'};
+        passed &= check(!sdie::decompressRawQcmp(truncated.data(), truncated.size(), 3).success,
+                        "raw QCMP truncated literal rejection");
+        const std::vector<std::uint8_t> badBackref = {
+            0, 'A', static_cast<std::uint8_t>(2 << 5), 4};
+        passed &= check(!sdie::decompressRawQcmp(badBackref.data(), badBackref.size(), 4).success,
+                        "raw QCMP back-reference before output start rejection");
+        passed &= check(sdie::decompressRawQcmp(nullptr, 0, 0).success,
+                        "raw QCMP empty output");
+        // C bridge used by Swift.
+        std::array<std::uint8_t, 7> bridgeOutput{};
+        std::size_t bridgeConsumed = 0;
+        std::array<char, 128> bridgeError{};
+        const int bridgeStatus = sdie_qcmp_decompress_raw(
+            stream.data(), stream.size(), bridgeOutput.data(), bridgeOutput.size(),
+            &bridgeConsumed, bridgeError.data(), bridgeError.size());
+        passed &= check(bridgeStatus == 1 && bridgeConsumed == 7 &&
+                            asString({bridgeOutput.begin(), bridgeOutput.end()}) == "ABCDABC",
+                        "raw QCMP C bridge");
     }
 
     // --- Resource signature classification ---

@@ -108,11 +108,15 @@ struct BixDirectoryEntry {
     std::uint64_t compressedLengthBytes = 0;
     std::uint32_t compressedExtra = 0;
     std::uint32_t decompressedLength = 0;
-    // Stored-entry layout verified as a hypothesis from Burhan's real
-    // diagnostic report: compressed entries start with `loadOffset` bytes
-    // of uncompressed prefix/perm data, followed by QCMP data of
-    // `compressedLength + compressedExtra` bytes. Uncompressed entries are
-    // stored directly with `decompressedLength` bytes.
+    // Layout hypothesis from Burhan's real diagnostic reports: the stored
+    // footprint of a compressed entry is `compressedLength +
+    // compressedExtra` bytes at the payload offset (counting loadOffset as
+    // stored bytes produced false outside-BIG warnings). `loadOffset` is
+    // the perm/temp split: the temp part decompresses to
+    // `decompressedLength - loadOffset` bytes, and the sampler probes the
+    // headerless QCMP stream at `payloadOffset + loadOffset`.
+    // Uncompressed entries are stored directly with
+    // `decompressedLength` bytes.
     std::uint64_t prefixLengthBytes = 0;
     std::uint64_t qcmpOffsetBytes = 0;
     std::uint64_t qcmpLengthBytes = 0;

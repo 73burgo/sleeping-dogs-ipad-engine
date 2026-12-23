@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 6.1 (version 0.7.1, build 11) provides:
+Milestone 6.2 (version 0.7.2, build 12) provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -51,12 +51,19 @@ Milestone 6.1 (version 0.7.1, build 11) provides:
   shown in a Metal overlay with archive, entry, hash, size and format.
   Burhan's real diagnostic report (248 files, 7,223,676,758 bytes, all
   BIX directories valid) showed compressed entries begin with zero bytes at
-  the entry offset, so 0.7.1 reads QCMP at `entryOffset + loadOffset` with
-  length `compressed + extra`, classifies the uncompressed prefix
-  separately, searches prefix and decompressed data for embedded
-  DDS/PNG/JPEG signatures, reports chunk type IDs/declared sizes, and
-  deduplicates identical BIG/BIX archives in totals and search without
-  deleting files. See `docs/MILESTONE-6.md`
+  the entry offset. The clean-folder 0.7.1 report (245 files,
+  6,818,670,198 bytes, 9 BIG/BIX) showed no QCMP magic at
+  `entryOffset + loadOffset` either, but compressed-looking data there and
+  `decompressed - loadOffset` almost equal to `compressed`. 0.7.2 therefore
+  probes for a QCMP header first and otherwise decompresses a headerless
+  raw QCMP stream of `compressed + extra` bytes to exactly
+  `decompressed - loadOffset` bytes, reports mode/consumed bytes/first
+  decompressed bytes, searches prefix and raw result for embedded
+  DDS/PNG/JPEG signatures, and on failure searches the bounded stored
+  entry region for QCMP magic. The stored footprint used for outside-BIG
+  diagnostics is `compressed + extra` at the payload offset; counting
+  `loadOffset` as stored bytes produced false warnings. See
+  `docs/MILESTONE-6.md`
 - Touch-first input direction for the eventual game; Bluetooth controller
   support is optional
 - CMake/Xcode project generation
