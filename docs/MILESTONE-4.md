@@ -1,5 +1,36 @@
 # Milestone 4: BIX Directory Diagnostics
 
+## 4.3 update: robust import fallbacks (version 0.5.3, build 8)
+
+Version 0.5.2 still did not deliver a folder selection on Burhan's iPad:
+tapping **Open** in the picker did nothing. Version 0.5.3 therefore does not
+retry the same presentation path. It provides three independent import
+routes, each with visible status/error messages:
+
+1. **Select PC folder** — `UIDocumentPickerViewController`
+   (`forOpeningContentTypes: [.folder]`, `asCopy: false`) is presented
+   imperatively from the topmost view controller of the active
+   `UIWindowScene`, not nested in a SwiftUI `.sheet`. The model retains the
+   delegate and picker strongly until exactly one terminal callback
+   (selection, cancellation or swipe-dismiss) arrives, verifies after
+   presentation that UIKit really put the picker on screen, and feeds the
+   existing scan/bookmark path.
+2. **Select HKShip.exe** — a file picker (`.data`/`.item`, because `.exe`
+   has no registered UTType on iPadOS) accepts `HKShip.exe`; its parent
+   folder becomes the scan root while the file's security-scoped access is
+   kept open for the whole scan. The parent is probed first: if iPadOS
+   granted access to the file only, the panel says so explicitly and points
+   to the app-folder route instead of scanning nothing. No parent bookmark
+   is saved on this route, because the grant may cover only the file.
+3. **Scan app folder** — `UIFileSharingEnabled` and
+   `LSSupportsOpeningDocumentsInPlace` in `Info.plist` expose the app's
+   Documents folder as the **SD Engine** folder in the Files app. Burhan can
+   copy or move `SleepingDogs` into it there; the button then scans
+   `Documents/SleepingDogs`, or the game files directly if they were copied
+   into `Documents` itself. If neither is found, the panel explains exactly
+   what to copy where. This route needs no picker and no security scope.
+
+
 ## 4.2 update: UIKit folder picker fix (version 0.5.2, build 7)
 
 On Burhan's iPad, SwiftUI's `.fileImporter` folder picker opened and could be
@@ -53,7 +84,7 @@ the next steps can be based on verified real-file metadata.
 - Shareable diagnostic report as text or JSON containing only file names,
   sizes, inventory data and BIX directory metadata. It contains no asset
   contents and can be sent to Muse for analysis.
-- Version 0.5.2, build 7
+- Version 0.5.3, build 8
 
 ## Input plan
 
@@ -64,12 +95,19 @@ Bluetooth controller is optional support, not a requirement.
 
 ## Acceptance test on iPad
 
-1. Install version 0.5.2, build 7 through Feather.
-2. Open **Game Data**, tap **Select PC folder**, select the `SleepingDogs`
-   folder itself and tap **Open**. The panel status should change to
-   “Folder selected … Starting scan…” and then show scan progress/results.
-   Cancelling the picker should show a cancellation status instead of leaving
-   the panel unchanged.
+1. Install version 0.5.3, build 8 through Feather.
+2. Open **Game Data** and try the routes in order until one starts the scan:
+   - **Select PC folder**: select the `SleepingDogs` folder itself and tap
+     **Open**. Status should change to “Folder selected … Starting scan…”.
+   - **Select HKShip.exe**: select `HKShip.exe` inside `SleepingDogs`.
+     Status should show the file check and then scan its folder, or clearly
+     report that only the file is accessible.
+   - **Scan app folder**: first copy/move `SleepingDogs` into the
+     **SD Engine** folder in the Files app, then tap the button. Status
+     should report the found folder and start the scan, or explain that it
+     was not found yet.
+   Cancelling either picker must show a cancellation status instead of
+   leaving the panel unchanged.
 3. Confirm the detected edition is the 2012 original, then check total size, language packages, optional files and the missing-file list. `GameHD2` must not appear as missing.
 4. Check each BIX result: declared entries, parsed entries, paired BIG,
    outside-BIG count, warnings and first raw entries.

@@ -90,7 +90,49 @@ final class GameDataImportModel: ObservableObject {
 
     private let bookmarkKey = "sleepingDogsGameDataFolderBookmark"
     private var selectedFolderURL: URL?
+    private var selectedSecurityScopedURL: URL?
     private var didRestoreBookmark = false
+
+    // UIDocumentPickerViewController keeps its delegate weakly. These strong
+    // references are the picker's lifetime guarantee until selection,
+    // cancellation or dismissal has been delivered back to the model.
+    private var activePickerDelegate: GameDataDocumentPickerDelegate?
+    private var activePickerViewController: UIDocumentPickerViewController?
+
+    private enum PickerMode {
+        case folder
+        case executableFile
+
+        var contentTypes: [UTType] {
+            switch self {
+            case .folder:
+                return [.folder]
+            case .executableFile:
+                // HKShip.exe has no registered UTType on iPadOS. `.data`
+                // (with `.item` as a broad fallback) makes arbitrary files
+                // selectable; the model validates the chosen name itself.
+                return [.data, .item]
+            }
+        }
+
+        var openingStatus: String {
+            switch self {
+            case .folder:
+                return "Opening folder picker… Choose the SleepingDogs folder itself, then tap Open."
+            case .executableFile:
+                return "Opening file picker… Choose HKShip.exe inside the SleepingDogs folder."
+            }
+        }
+
+        var cancellationStatus: String {
+            switch self {
+            case .folder:
+                return "Folder selection cancelled. Try Select PC folder, Select HKShip.exe or Scan app folder."
+            case .executableFile:
+                return "HKShip.exe selection cancelled. Try Select HKShip.exe again or use Scan app folder."
+            }
+        }
+    }
 
     func restoreSavedFolderIfNeeded() {
         guard !didRestoreBookmark else { return }
@@ -105,6 +147,7 @@ final class GameDataImportModel: ObservableObject {
                 relativeTo: nil,
                 bookmarkDataIsStale: &isStale)
             selectedFolderURL = url
+            selectedSecurityScopedURL = url
             selectedFolderName = url.lastPathComponent
             status = isStale
                 ? "Saved folder bookmark is stale; rescanning to verify access."
@@ -116,59 +159,279 @@ final class GameDataImportModel: ObservableObject {
         }
     }
 
-    func presentImporter() {
-        guard !isImporterPresented else { return }
+    func presentFolderPicker() {
+        presentPicker(mode: .folder)
+    }
+
+    func presentExecutablePicker() {
+        presentPicker(mode: .executableFile)
+    }
+
+    /// Presents the document picker imperatively from the topmost view
+    /// controller of the active window scene. The previous SwiftUI `.sheet`
+    /// nesting could leave the picker visible but unable to deliver a
+    /// selection on Burhan's iPad, so presentation is deliberately not
+    /// driven by a SwiftUI binding any more.
+    private func presentPicker(mode: PickerMode) {
+        guard !isImporterPresented, activePickerDelegate == nil else {
+            status = "A file or folder picker is already open."
+            return
+        }
         guard !isScanning else {
             status = "A scan is already running. Please wait for it to finish."
             return
         }
+        guard let presenter = Self.topmostViewController() else {
+            errorMessage = "No active iPad window was found for the picker. Please bring SD Engine to the foreground and try again."
+            status = "Picker could not be opened."
+            return
+        }
+        guard !(presenter is UIDocumentPickerViewController) else {
+            status = "A file or folder picker is already open."
+            return
+        }
+
         errorMessage = nil
-        status = "Choose the SleepingDogs folder itself, then tap Open."
+        status = mode.openingStatus
+
+        let picker = GameDataDocumentPickerViewController(
+            forOpeningContentTypes: mode.contentTypes,
+            asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.modalPresentationStyle = .formSheet
+
+        let delegate = GameDataDocumentPickerDelegate { [weak self] result in
+            guard let self else { return }
+            self.handlePickerResult(result, mode: mode)
+        }
+        picker.delegate = delegate
+        picker.presentationController?.delegate = delegate
+
+        // Retain both objects before presenting. The picker delegate is
+        // weak, and the model must also be able to clear its state if
+        // presentation itself fails.
+        activePickerDelegate = delegate
+        activePickerViewController = picker
         isImporterPresented = true
+
+        presenter.present(picker, animated: true) { [weak self, weak presenter, weak picker] in
+            // UIKit invokes this on the main thread; hop explicitly so the
+            // MainActor-isolated model state is only touched on the main
+            // actor regardless of SDK isolation annotations.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // `present` has no error return. Verify that UIKit
+                    // really put this picker on screen; otherwise release
+                    // the retained objects and tell the user instead of
+                    // leaving a dead button state.
+                    guard let presenter, let picker,
+                          presenter.presentedViewController === picker else {
+                        self.activePickerDelegate = nil
+                        self.activePickerViewController = nil
+                        self.isImporterPresented = false
+                        self.errorMessage = "iPadOS did not present the picker. Please try Select HKShip.exe or Scan app folder."
+                        self.status = "Picker could not be opened."
+                        return
+                    }
+                    self.status = mode.openingStatus
+                }
+            }
+        }
     }
 
-    func handleImporterResult(_ importResult: Result<[URL], Error>) {
-        // The picker also clears this binding, but doing it here keeps the
-        // model consistent if a delegate callback arrives during dismissal.
+    private func handlePickerResult(
+        _ importResult: Result<[URL], Error>,
+        mode: PickerMode
+    ) {
+        // The delegate has delivered its one terminal callback, so the
+        // strong references can now be released.
+        activePickerDelegate = nil
+        activePickerViewController = nil
         isImporterPresented = false
 
         switch importResult {
         case .success(let urls):
             guard let url = urls.first else {
-                errorMessage = "No folder was selected. Please try again and select the SleepingDogs folder."
-                status = "Folder selection did not return a folder."
+                errorMessage = "The picker did not return a selection. Please try again."
+                status = "Selection did not return a file or folder."
                 return
             }
-            selectedFolderURL = url
-            selectedFolderName = url.lastPathComponent
-            errorMessage = nil
-            status = "Folder selected: \(url.lastPathComponent). Starting scan…"
-            scan(url: url, saveBookmark: true)
+            switch mode {
+            case .folder:
+                selectedFolderURL = url
+                selectedSecurityScopedURL = url
+                selectedFolderName = url.lastPathComponent
+                errorMessage = nil
+                status = "Folder selected: \(url.lastPathComponent). Starting scan…"
+                scan(url: url, saveBookmark: true, securityScopedURL: url)
+            case .executableFile:
+                handleExecutableSelection(url)
+            }
         case .failure(let error):
             let cocoaError = error as NSError
             if cocoaError.domain == NSCocoaErrorDomain && cocoaError.code == NSUserCancelledError {
                 errorMessage = nil
-                status = "Folder selection cancelled. Tap Select PC folder to try again."
+                status = mode.cancellationStatus
             } else {
-                errorMessage = "Folder selection failed: \(error.localizedDescription)"
-                status = "Folder selection failed. Tap Select PC folder to try again."
+                errorMessage = "Selection failed: \(error.localizedDescription)"
+                status = "Selection failed. Try another import option below."
             }
         }
     }
 
-    func rescan() {
-        guard let selectedFolderURL else {
-            presentImporter()
+    private func handleExecutableSelection(_ fileURL: URL) {
+        let parentURL = fileURL.deletingLastPathComponent()
+        errorMessage = nil
+        status = "File selected: \(fileURL.lastPathComponent). Checking access to its folder \(parentURL.lastPathComponent)…"
+
+        // iPadOS may grant security-scoped access to the selected file only,
+        // not to its parent folder. Probe the parent while the file scope is
+        // active; the scan itself also keeps the file scope open. If the
+        // parent cannot be listed, say so plainly and point at the app-folder
+        // fallback instead of silently scanning nothing.
+        let didStartFileAccess = fileURL.startAccessingSecurityScopedResource()
+        let didStartParentAccess = parentURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStartParentAccess {
+                parentURL.stopAccessingSecurityScopedResource()
+            }
+            if didStartFileAccess {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            let parentContents = try FileManager.default.contentsOfDirectory(
+                at: parentURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles])
+            let names = Set(parentContents.map { $0.lastPathComponent.lowercased() })
+            guard names.contains(fileURL.lastPathComponent.lowercased()) else {
+                errorMessage = "The selected file was not found in its parent folder listing. Please select HKShip.exe again or use Scan app folder."
+                status = "Could not verify the SleepingDogs folder from the selected file."
+                return
+            }
+        } catch {
+            errorMessage = "iPadOS gave access to \(fileURL.lastPathComponent) only, not to the whole \(parentURL.lastPathComponent) folder (\(error.localizedDescription)). Copy or move the SleepingDogs folder into the SD Engine folder in the Files app, then tap Scan app folder."
+            status = "Only the selected file is accessible; the game folder is not."
             return
         }
-        scan(url: selectedFolderURL, saveBookmark: false)
+
+        selectedFolderURL = parentURL
+        selectedSecurityScopedURL = fileURL
+        selectedFolderName = parentURL.lastPathComponent
+        status = "HKShip.exe found. Scanning its folder \(parentURL.lastPathComponent)…"
+        // Do not bookmark the parent: the grant may cover only the file.
+        scan(url: parentURL, saveBookmark: false, securityScopedURL: fileURL)
+    }
+
+    /// Fallback that needs no picker at all: the app's Documents folder is
+    /// exposed in the Files app (see Info.plist), so Burhan can copy or move
+    /// `SleepingDogs` into the SD Engine folder there and scan it in place.
+    func scanAppFolder() {
+        guard !isImporterPresented, activePickerDelegate == nil else {
+            status = "Close the picker before scanning the app folder."
+            return
+        }
+        guard !isScanning else {
+            status = "A scan is already running. Please wait for it to finish."
+            return
+        }
+        guard let documentsURL = FileManager.default.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first else {
+            errorMessage = "The SD Engine documents folder could not be found."
+            status = "App folder scan could not start."
+            return
+        }
+
+        errorMessage = nil
+        status = "Checking the SD Engine app folder for SleepingDogs…"
+
+        let fileManager = FileManager.default
+        let nestedURL = documentsURL.appendingPathComponent("SleepingDogs", isDirectory: true)
+        var nestedIsDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: nestedURL.path, isDirectory: &nestedIsDirectory),
+           nestedIsDirectory.boolValue {
+            selectedFolderURL = nestedURL
+            selectedSecurityScopedURL = nil
+            selectedFolderName = nestedURL.lastPathComponent
+            status = "Found SleepingDogs in the SD Engine app folder. Starting scan…"
+            scan(url: nestedURL, saveBookmark: false)
+            return
+        }
+
+        // Also accept the game files copied directly into Documents.
+        let directNames = (try? fileManager.contentsOfDirectory(
+            at: documentsURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]))?
+            .map { $0.lastPathComponent.lowercased() } ?? []
+        let directMarkers: Set<String> = ["hkship.exe", "game.big", "global.big", "seekfreeboot.big"]
+        if !directMarkers.isDisjoint(with: Set(directNames)) {
+            selectedFolderURL = documentsURL
+            selectedSecurityScopedURL = nil
+            selectedFolderName = documentsURL.lastPathComponent
+            status = "Found game files directly in the SD Engine app folder. Starting scan…"
+            scan(url: documentsURL, saveBookmark: false)
+            return
+        }
+
+        errorMessage = "No SleepingDogs folder was found in the SD Engine app folder. In the Files app, copy or move your SleepingDogs folder into the SD Engine folder, then tap Scan app folder again."
+        status = "SleepingDogs was not found in the app folder yet."
+    }
+
+    func rescan() {
+        guard let selectedFolderURL else {
+            presentFolderPicker()
+            return
+        }
+        scan(
+            url: selectedFolderURL,
+            saveBookmark: false,
+            securityScopedURL: selectedSecurityScopedURL)
+    }
+
+    @MainActor
+    private static func topmostViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        // Prefer the foreground-active scene; fall back to any scene with a
+        // key/visible window so a transient activation state cannot strand
+        // the picker.
+        let orderedScenes = scenes.sorted { lhs, rhs in
+            lhs.activationState == .foregroundActive &&
+                rhs.activationState != .foregroundActive
+        }
+        for scene in orderedScenes {
+            let windows = scene.windows.filter { !$0.isHidden && $0.alpha > 0 }
+            let window = windows.first(where: \.isKeyWindow) ?? windows.first
+            guard var top = window?.rootViewController else { continue }
+            while true {
+                if let presented = top.presentedViewController {
+                    top = presented
+                } else if let navigation = top as? UINavigationController,
+                          let visible = navigation.visibleViewController {
+                    top = visible
+                } else if let tab = top as? UITabBarController,
+                          let selected = tab.selectedViewController {
+                    top = selected
+                } else {
+                    break
+                }
+            }
+            return top
+        }
+        return nil
     }
 
     var diagnosticReportText: String? {
         guard let result else { return nil }
         var lines: [String] = [
             "Sleeping Dogs game-data diagnostic report",
-            "Generated by SD Engine 0.5.2 (build 7)",
+            "Generated by SD Engine 0.5.3 (build 8)",
             "Contains file names, sizes and BIX directory metadata only; no asset contents.",
             "",
             "Folder: \(result.folderName)",
@@ -232,17 +495,36 @@ final class GameDataImportModel: ObservableObject {
         return String(data: data, encoding: .utf8)
     }
 
-    private func scan(url: URL, saveBookmark shouldSaveBookmark: Bool) {
+    private func scan(
+        url: URL,
+        saveBookmark shouldSaveBookmark: Bool,
+        securityScopedURL: URL? = nil
+    ) {
         guard !isScanning else { return }
         isScanning = true
         errorMessage = nil
         status = "Scanning \(url.lastPathComponent) read-only…"
 
+        // Start security-scoped access synchronously, before the detached
+        // scan is scheduled, so a picker grant (especially the HKShip.exe
+        // file grant) can never lapse between selection and scanning. The
+        // detached scan starts access again for its own duration; the
+        // counts are balanced by matching stops.
+        let didStartRootAccess = url.startAccessingSecurityScopedResource()
+        let didStartScopedAccess =
+            securityScopedURL?.startAccessingSecurityScopedResource() ?? false
+
         Task {
             let scanOutcome = await Task.detached(priority: .userInitiated) {
-                Self.scanFolder(url)
+                Self.scanFolder(url, securityScopedURL: securityScopedURL)
             }.value
 
+            if didStartScopedAccess {
+                securityScopedURL?.stopAccessingSecurityScopedResource()
+            }
+            if didStartRootAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
             isScanning = false
             switch scanOutcome {
             case .success(let scanResult):
@@ -283,10 +565,22 @@ final class GameDataImportModel: ObservableObject {
         case failure(String)
     }
 
-    nonisolated private static func scanFolder(_ rootURL: URL) -> ScanOutcome {
-        let didStartAccess = rootURL.startAccessingSecurityScopedResource()
+    nonisolated private static func scanFolder(
+        _ rootURL: URL,
+        securityScopedURL: URL?
+    ) -> ScanOutcome {
+        // Keep every granted scope open for the whole detached scan. For the
+        // HKShip.exe fallback the grant may be attached to the file while the
+        // scan root is its parent folder; for a folder selection both URLs
+        // are the same and starting access twice is balanced by two stops.
+        let didStartRootAccess = rootURL.startAccessingSecurityScopedResource()
+        let didStartScopedAccess =
+            securityScopedURL?.startAccessingSecurityScopedResource() ?? false
         defer {
-            if didStartAccess {
+            if didStartScopedAccess {
+                securityScopedURL?.stopAccessingSecurityScopedResource()
+            }
+            if didStartRootAccess {
                 rootURL.stopAccessingSecurityScopedResource()
             }
         }
@@ -295,7 +589,7 @@ final class GameDataImportModel: ObservableObject {
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: rootURL.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            return .failure("The selected item is not an accessible folder.")
+            return .failure("The selected folder is not accessible. iPadOS may have granted access to one file only; copy or move SleepingDogs into the SD Engine folder in the Files app and tap Scan app folder.")
         }
 
         let resourceKeys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .nameKey]
@@ -304,7 +598,7 @@ final class GameDataImportModel: ObservableObject {
             includingPropertiesForKeys: resourceKeys,
             options: [.skipsPackageDescendants],
             errorHandler: { _, _ in true }) else {
-            return .failure("The selected folder could not be enumerated.")
+            return .failure("The selected folder could not be listed. iPadOS may have granted access to one file only; copy or move SleepingDogs into the SD Engine folder in the Files app and tap Scan app folder.")
         }
 
         let rootPath = rootURL.standardizedFileURL.path
@@ -701,8 +995,10 @@ final class GameDataImportModel: ObservableObject {
 }
 
 /// Document picker subclass that attaches the presentation delegate at the
-/// point UIKit has actually created the sheet's presentation controller.
-final class GameDataFolderPickerViewController: UIDocumentPickerViewController {
+/// point UIKit has actually created the sheet's presentation controller, so
+/// swipe-to-dismiss is reported even if `presentationController` was still
+/// nil when the picker was configured.
+final class GameDataDocumentPickerViewController: UIDocumentPickerViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         presentationController?.delegate =
@@ -710,98 +1006,65 @@ final class GameDataFolderPickerViewController: UIDocumentPickerViewController {
     }
 }
 
-/// UIKit folder picker used instead of SwiftUI's `.fileImporter`.
+/// Delegate for the imperatively presented document picker.
 ///
-/// On Burhan's iPad, SwiftUI's folder importer could be opened and navigated,
-/// but tapping Open inside `SleepingDogs` did not deliver a selection. A
-/// directly configured `UIDocumentPickerViewController` gives us explicit
-/// delegate callbacks for both selection and cancellation while still opening
-/// the folder in place (`asCopy: false`), which is required for the
-/// security-scoped bookmark and read-only scan.
-struct GameDataFolderPicker: UIViewControllerRepresentable {
-    @Binding var isPresented: Bool
-    let onResult: @MainActor (Result<[URL], Error>) -> Void
+/// `UIDocumentPickerViewController.delegate` is weak, so
+/// `GameDataImportModel` retains this object (and the picker) until exactly
+/// one terminal callback has been delivered. The class is intentionally not
+/// `@MainActor`-isolated: the delegate protocols are nonisolated, UIKit calls
+/// them on the main thread, and the completion hops explicitly to the main
+/// actor before touching model state.
+final class GameDataDocumentPickerDelegate: NSObject,
+    UIDocumentPickerDelegate,
+    UIAdaptivePresentationControllerDelegate
+{
+    private let onResult: @MainActor (Result<[URL], Error>) -> Void
+    private var didFinish = false
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
+    init(onResult: @escaping @MainActor (Result<[URL], Error>) -> Void) {
+        self.onResult = onResult
+        super.init()
     }
 
-    func makeUIViewController(context: Context) -> GameDataFolderPickerViewController {
-        let picker = GameDataFolderPickerViewController(
-            forOpeningContentTypes: [.folder],
-            asCopy: false)
-        picker.delegate = context.coordinator
-        picker.allowsMultipleSelection = false
-        picker.shouldShowFileExtensions = true
-        picker.modalPresentationStyle = .formSheet
-        picker.presentationController?.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(
-        _ picker: GameDataFolderPickerViewController,
-        context: Context
+    func documentPicker(
+        _ controller: UIDocumentPickerViewController,
+        didPickDocumentsAt urls: [URL]
     ) {
-        // Keep the coordinator pointed at the latest binding/callback and
-        // reassert the single-folder configuration if SwiftUI updates us.
-        context.coordinator.parent = self
-        picker.delegate = context.coordinator
-        picker.allowsMultipleSelection = false
-        picker.presentationController?.delegate = context.coordinator
+        finish(with: .success(urls))
     }
 
-    final class Coordinator: NSObject,
-        UIDocumentPickerDelegate,
-        UIAdaptivePresentationControllerDelegate
-    {
-        var parent: GameDataFolderPicker
-        private var didFinish = false
+    func documentPickerWasCancelled(
+        _ controller: UIDocumentPickerViewController
+    ) {
+        finish(with: .failure(Self.cancellationError))
+    }
 
-        init(parent: GameDataFolderPicker) {
-            self.parent = parent
-        }
+    func presentationControllerDidDismiss(
+        _ presentationController: UIPresentationController
+    ) {
+        // Covers swipe-to-dismiss, which does not always go through
+        // `documentPickerWasCancelled`. The `didFinish` guard prevents this
+        // from overwriting a real selection.
+        finish(with: .failure(Self.cancellationError))
+    }
 
-        func documentPicker(
-            _ controller: UIDocumentPickerViewController,
-            didPickDocumentsAt urls: [URL]
-        ) {
-            finish(with: .success(urls))
-        }
+    private func finish(with result: Result<[URL], Error>) {
+        guard !didFinish else { return }
+        didFinish = true
 
-        func documentPickerWasCancelled(
-            _ controller: UIDocumentPickerViewController
-        ) {
-            finish(with: .failure(Self.cancellationError))
-        }
-
-        func presentationControllerDidDismiss(
-            _ presentationController: UIPresentationController
-        ) {
-            // Covers swipe-to-dismiss of the sheet, which does not always go
-            // through `documentPickerWasCancelled`. The `didFinish` guard in
-            // `finish` prevents this from overwriting a real selection.
-            finish(with: .failure(Self.cancellationError))
-        }
-
-        private func finish(with result: Result<[URL], Error>) {
-            guard !didFinish else { return }
-            didFinish = true
-
-            let parent = self.parent
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    parent.isPresented = false
-                    parent.onResult(result)
-                }
+        let onResult = self.onResult
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                onResult(result)
             }
         }
+    }
 
-        private static var cancellationError: NSError {
-            NSError(
-                domain: NSCocoaErrorDomain,
-                code: NSUserCancelledError,
-                userInfo: [NSLocalizedDescriptionKey: "Folder selection cancelled."])
-        }
+    private static var cancellationError: NSError {
+        NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSUserCancelledError,
+            userInfo: [NSLocalizedDescriptionKey: "Selection cancelled."])
     }
 }
 
@@ -829,34 +1092,61 @@ struct GameDataImportPanel: View {
                 .accessibilityLabel("Close game data panel")
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    model.presentImporter()
-                } label: {
-                    Label("Select PC folder", systemImage: "folder.badge.plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.isImporterPresented || model.isScanning)
+            // Three independent import routes, so one broken picker path
+            // cannot block the diagnostic scan:
+            // 1. folder picker, 2. HKShip.exe file picker, 3. app folder.
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Button {
+                        model.presentFolderPicker()
+                    } label: {
+                        Label("Select PC folder", systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.isImporterPresented || model.isScanning)
 
-                Button {
-                    model.rescan()
-                } label: {
-                    Label("Rescan", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .disabled(model.isImporterPresented || model.isScanning)
-
-                if let report = model.diagnosticReportText {
-                    ShareLink(item: report) {
-                        Label("Share report", systemImage: "square.and.arrow.up")
+                    Button {
+                        model.presentExecutablePicker()
+                    } label: {
+                        Label("Select HKShip.exe", systemImage: "doc.badge.plus")
                     }
                     .buttonStyle(.bordered)
+                    .disabled(model.isImporterPresented || model.isScanning)
                 }
-                if let report = model.diagnosticReportJSON {
-                    ShareLink(item: report) {
-                        Label("Share JSON", systemImage: "curlybraces")
+
+                HStack(spacing: 10) {
+                    Button {
+                        model.scanAppFolder()
+                    } label: {
+                        Label("Scan app folder", systemImage: "internaldrive")
                     }
                     .buttonStyle(.bordered)
+                    .disabled(model.isImporterPresented || model.isScanning)
+
+                    Button {
+                        model.rescan()
+                    } label: {
+                        Label("Rescan", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.isImporterPresented || model.isScanning)
+                }
+
+                if model.diagnosticReportText != nil || model.diagnosticReportJSON != nil {
+                    HStack(spacing: 10) {
+                        if let report = model.diagnosticReportText {
+                            ShareLink(item: report) {
+                                Label("Share report", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        if let report = model.diagnosticReportJSON {
+                            ShareLink(item: report) {
+                                Label("Share JSON", systemImage: "curlybraces")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
                 }
             }
 
@@ -891,7 +1181,7 @@ struct GameDataImportPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                Text("Select the SleepingDogs folder itself (the folder containing HKShip.exe), then tap Open. Do not select HKShip.exe. The app will not copy, move or modify the game files.")
+                Text("Three ways to import:\n1. Select PC folder: choose the SleepingDogs folder itself, then tap Open.\n2. Select HKShip.exe: choose HKShip.exe inside SleepingDogs; its folder is scanned.\n3. Scan app folder: in the Files app, copy or move SleepingDogs into the SD Engine folder, then tap Scan app folder.\nThe scan is read-only and does not modify the game files.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)

@@ -80,14 +80,9 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $gameDataImporter.isImporterPresented) {
-            GameDataFolderPicker(
-                isPresented: $gameDataImporter.isImporterPresented
-            ) { result in
-                gameDataImporter.handleImporterResult(result)
-            }
-            .ignoresSafeArea()
-        }
+        // No SwiftUI sheet/fileImporter here: GameDataImportModel presents
+        // UIDocumentPickerViewController imperatively from the topmost view
+        // controller, which proved more reliable on Burhan's iPad.
         .task {
             gameDataImporter.restoreSavedFolderIfNeeded()
         }

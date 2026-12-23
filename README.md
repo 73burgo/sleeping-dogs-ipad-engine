@@ -2,7 +2,7 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 4.2 provides:
+Milestone 4.3 provides:
 
 - A C++20 engine core with math, frame statistics, dynamic resolution,
   world-streaming cell/LOD logic and game-data inventory validation
@@ -10,10 +10,22 @@ Milestone 4.2 provides:
 - A native Metal renderer with directional shadows and materials
 - A streamed original city district with near/medium/far levels of detail,
   an enterable cafe interior, day/night cycle and weather states
-- Read-only import of the user's own Sleeping Dogs PC folder through a
-  UIKit `UIDocumentPickerViewController` folder picker (`asCopy: false`),
-  with explicit selection/cancellation handling and a persistent
-  security-scoped bookmark
+- Read-only import of the user's own Sleeping Dogs PC folder with three
+  independent routes, after both SwiftUI `.fileImporter` and a SwiftUI-sheet
+  UIKit picker failed to deliver a selection on Burhan's iPad:
+  1. **Select PC folder** presents `UIDocumentPickerViewController`
+     (`[.folder]`, `asCopy: false`) imperatively from the topmost view
+     controller of the active window scene, with the delegate retained
+     strongly by the model until selection/cancellation
+  2. **Select HKShip.exe** accepts an arbitrary file (`.data`/`.item`),
+     scans its parent folder while keeping the file's security scope open,
+     and reports clearly if iPadOS granted access to the file only
+  3. **Scan app folder** scans `Documents/SleepingDogs` (or game files
+     directly in `Documents`); `UIFileSharingEnabled` and
+     `LSSupportsOpeningDocumentsInPlace` expose the SD Engine folder in the
+     Files app so the game folder can be copied/moved there
+  Every route shows visible status/error messages; the folder route keeps a
+  persistent security-scoped bookmark
 - Recursive file inventory, edition detection, missing-core-file checks,
   BIG/BIX pairing warnings and conservative BIX header validation
 - A specific profile for Burhan's German Steam original (2012): `HKShip.exe`
