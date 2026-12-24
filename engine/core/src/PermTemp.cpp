@@ -256,23 +256,30 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                                         std::to_string(slotCount));
                 continue;
             }
-            // Material layout verified on the real archives: 8-word
-            // header, one 16-word template slot (0x5C19C934), then
-            // 8-word slots with the texture id at +6 words, plus a
-            // 4-word trailer. The old 12-word stride read every
-            // second slot wrong and missed the diffuse slot
-            // (0xDCE06689) in most world materials, which left most
-            // of the city untextured.
-            std::size_t cursor = chunk.dataOffset + 24 * 4;
+            // Material layout verified by full census of all
+            // 37,380 Game.big materials (24.12.2026): 8-word
+            // header, then vn[4] parameter records of 32 bytes:
+            // [paramHash, w1, 0,0,0,0, valueId, typeTag].
+            // typeTag 0x8B43FABF = texture; scalars/tint/template
+            // carry other tags and their "value" is a constant,
+            // not a texture id. The old layout skipped the first
+            // two records (24-word offset) and read past the end,
+            // so diffuse (0xDCE06689) was missed in most world
+            // materials and specular/normal maps were selected
+            // instead - the grey city. Census: strict param-hash
+            // selection resolves 99.7% of Game submeshes.
+            std::size_t cursor = chunk.dataOffset + 8 * 4;
             for (std::int32_t i = 0; i < slotCount; ++i) {
                 if (!rangeOk(cursor, 8 * 4, chunk.offset + chunk.totalSize))
                     break;
                 const std::uint32_t slotType = u32(perm + cursor);
                 const std::uint32_t textureId = u32(perm + cursor + 6 * 4);
+                const std::uint32_t typeTag = u32(perm + cursor + 7 * 4);
+                cursor += 8 * 4;
+                if (typeTag != 0x8B43FABFu) continue;
                 MaterialSlotInfo slot{slotType, textureId, chunk.resourceId};
                 result.materialSlots.push_back(slot);
                 slotsByMaterial[chunk.resourceId].push_back(slot);
-                cursor += 8 * 4;
             }
         } else if (chunk.type == kSkeletonType) {
             ++result.skeletonChunks;
@@ -305,92 +312,33 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
         }
     }
 
-    // Diffuse slot selection (1.1.0): the most frequent slot type in
-    // Burhan's Game.big#3329 is 0x5C19C934 (411x, always the same texture
-    // id) - a shader/template slot, not diffuse. The known diffuse type
-    // 0xDCE06689 appears only 78x and most selected meshes had diffuse=0.
-    // Score every slot by how well its texture id matches an actual
-    // texture descriptor in this entry (and a diffuse-looking name);
-    // penalize template types (many uses, almost no distinct ids).
-    std::map<std::uint32_t, std::string> descriptorNameById;
-    for (const auto& chunk : chunks)
-        if (chunk.type == kTextureType)
-            descriptorNameById[chunk.resourceId] = chunk.name;
-    struct SlotTypeStats {
-        std::size_t count = 0;
-        std::set<std::uint32_t> textureIds;
-        std::size_t descriptorMatches = 0;
-    };
-    std::map<std::uint32_t, SlotTypeStats> slotTypeStats;
-    for (const auto& slot : result.materialSlots) {
-        auto& stats = slotTypeStats[slot.slotType];
-        ++stats.count;
-        if (slot.textureId != 0 && slot.textureId != 0xFFFFFFFFu)
-            stats.textureIds.insert(slot.textureId);
-        if (descriptorNameById.count(slot.textureId))
-            ++stats.descriptorMatches;
-    }
     std::map<std::uint32_t, std::size_t> diffuseSlotChoiceCounts;
+    // Strict param-hash priority (census-verified semantics):
+    // diffuse, diffuse layers (roads/terrain), self-illum/neon
+    // (signs), damage overlay last. Specular/normal/noise/env
+    // params are never diffuse.
+    static constexpr std::uint32_t kDiffusePriority[] = {
+        0xDCE06689u, // diffuse (_D)
+        0x37D61377u, // diffuse layer / blend (roads)
+        0x05F95AF1u, // diffuse layer
+        0x19410F73u, // diffuse layer (terrain)
+        0xBEFFB144u, // self-illum (_SI signs)
+        0xEB411CDDu, // neon (_ASI)
+        0x2C7E2F69u, // damage/grime overlay (DMG_*)
+    };
     for (const auto& [materialId, slots] : slotsByMaterial) {
-        int bestScore = -1000000;
-        std::uint32_t bestTexture = 0;
-        std::uint32_t bestType = 0;
-        for (const auto& slot : slots) {
-            if (slot.textureId == 0 || slot.textureId == 0xFFFFFFFFu) continue;
-            const auto& stats = slotTypeStats[slot.slotType];
-            const bool isTemplate = stats.count >= 8 &&
-                stats.textureIds.size() <= 2;
-            // Slot semantics verified offline on the real archives
-            // (descriptor-name suffix per slot type): 0xCB460EC7 is
-            // specular (_S), 0xADBE1A5A / 0xA348DC23 / 0xECADC789 are
-            // normal (_N), 0xED7FCA06 is specular. Selecting them as
-            // diffuse produced magenta/alpha-packed surfaces and hid
-            // the real diffuse slot, so they are never diffuse.
-            if (slot.slotType == 0xCB460EC7u ||
-                slot.slotType == 0xADBE1A5Au ||
-                slot.slotType == 0xED7FCA06u ||
-                slot.slotType == 0xA348DC23u ||
-                slot.slotType == 0xECADC789u)
-                continue;
-            int score = 0;
-            if (slot.slotType == kDiffuseSlotType) score += 60;
-            // 0xBEFFB144 is emissive/sign (_SI): usable only when a
-            // material has no real diffuse slot.
-            if (slot.slotType == 0xBEFFB144u) score -= 30;
-            if (slot.slotType == 0x5C19C934u) score -= 80; // template slot
-            if (isTemplate) score -= 60;
-            const auto nameIt = descriptorNameById.find(slot.textureId);
-            if (nameIt != descriptorNameById.end()) {
-                // _S/_N are alpha-packed (magenta as diffuse): never
-                // select them when the descriptor name is known.
-                std::string upper = nameIt->second;
-                for (char& ch : upper)
-                    ch = static_cast<char>(std::toupper(
-                        static_cast<unsigned char>(ch)));
-                auto endsWith = [&](const char* suffix) {
-                    const std::size_t n = std::strlen(suffix);
-                    return upper.size() >= n &&
-                           upper.compare(upper.size() - n, n, suffix) == 0;
-                };
-                if (endsWith("_S") || endsWith("_N") ||
-                    upper.find("_S_") != std::string::npos ||
-                    upper.find("_N_") != std::string::npos)
-                    continue;
-                score += 120;
-                score += textureNameScore(nameIt->second) / 2;
+        for (const std::uint32_t wanted : kDiffusePriority) {
+            const auto it = std::find_if(
+                slots.begin(), slots.end(), [&](const MaterialSlotInfo& slot) {
+                    return slot.slotType == wanted &&
+                           slot.textureId != 0 &&
+                           slot.textureId != 0xFFFFFFFFu;
+                });
+            if (it != slots.end()) {
+                materialDiffuse[materialId] = it->textureId;
+                ++diffuseSlotChoiceCounts[wanted];
+                break;
             }
-            if (stats.count > 0)
-                score += static_cast<int>(50 * stats.descriptorMatches /
-                                          stats.count);
-            if (score > bestScore) {
-                bestScore = score;
-                bestTexture = slot.textureId;
-                bestType = slot.slotType;
-            }
-        }
-        if (bestTexture != 0 && bestScore > -40) {
-            materialDiffuse[materialId] = bestTexture;
-            ++diffuseSlotChoiceCounts[bestType];
         }
     }
     std::set<std::uint32_t> diffuseNeeded;

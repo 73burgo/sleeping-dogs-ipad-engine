@@ -1,4 +1,5 @@
 #include "sdie/ChunkTree.hpp"
+#include "sdie/Collision.hpp"
 #include "sdie/CityCatalog.hpp"
 #include "sdie/DdsDecode.hpp"
 #include "sdie/DynamicResolution.hpp"
@@ -153,7 +154,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.9.0", "engine version is 1.9.0");
+    passed &= check(sdie::engineVersion() == "2.0.0", "engine version is 2.0.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1245,13 +1246,14 @@ int main() {
         std::vector<std::uint8_t> perm;
         // Material 77 -> diffuse texture 42.
         {
-            // Real material layout: 8-word header, 16-word template
-            // slot, then 8-word slots (texture id at +6 words).
+            // Real material layout (census 24.12.2026): 8-word
+            // header, then 32-byte parameter records
+            // [paramHash, w1, 0,0,0,0, valueId, typeTag];
+            // typeTag 0x8B43FABF = texture.
             auto fields = words({0, 0, 0, 0, 1, 0, 0, 0});
-            auto templ = words(std::vector<std::int32_t>(16, 0));
             auto slot = words({static_cast<std::int32_t>(0xDCE06689U),
-                               0, 0, 0, 0, 0, 42, 0});
-            fields.insert(fields.end(), templ.begin(), templ.end());
+                               0, 0, 0, 0, 0, 42,
+                               static_cast<std::int32_t>(0x8B43FABFU)});
             fields.insert(fields.end(), slot.begin(), slot.end());
             auto chunk = resourceChunk(0xF5F8516FU, 77, fields);
             perm.insert(perm.end(), chunk.begin(), chunk.end());
@@ -1427,12 +1429,12 @@ int main() {
         std::vector<std::uint8_t> perm;
         {
             auto fields = words({0, 0, 0, 0, 2, 0, 0, 0});
-            auto templ = words(std::vector<std::int32_t>(16, 0));
-            auto slotA = words({static_cast<std::int32_t>(0x5C19C934U),
-                                0, 0, 0, 0, 0, 999, 0});
-            auto slotB = words({static_cast<std::int32_t>(0x63E8D31BU),
-                                0, 0, 0, 0, 0, 42, 0});
-            fields.insert(fields.end(), templ.begin(), templ.end());
+            auto slotA = words({static_cast<std::int32_t>(0xCB460EC7U),
+                                0, 0, 0, 0, 0, 999,
+                                static_cast<std::int32_t>(0x8B43FABFU)});
+            auto slotB = words({static_cast<std::int32_t>(0xDCE06689U),
+                                0, 0, 0, 0, 0, 42,
+                                static_cast<std::int32_t>(0x8B43FABFU)});
             fields.insert(fields.end(), slotA.begin(), slotA.end());
             fields.insert(fields.end(), slotB.begin(), slotB.end());
             auto material = resourceChunk(0xF5F8516FU, 77, "mat", fields);
@@ -1683,6 +1685,31 @@ int main() {
                         "havok bridge skin matrices + duration");
         if (!passed) return 1;
     }
+    // Collision (2.0.0): capsule vs wall AABB slides instead of
+    // passing through; ground height from a flat triangle.
+    {
+        const float capsule[5] = {0.0F, 0.0F, 0.0F, 0.38F, 1.8F};
+        const float displacement[3] = {2.0F, 0.0F, 1.0F};
+        // Wall at x >= 1, floor box top at y = 0.
+        const float boxes[12] = {
+            1.0F, -1.0F, -5.0F, 3.0F, 3.0F, 5.0F,
+            -5.0F, -1.0F, -5.0F, 5.0F, 0.0F, 5.0F};
+        float out[11] = {};
+        const int rc = sdie_collision_move(
+            capsule, displacement, 1, boxes, 2, nullptr, 0,
+            nullptr, out);
+        passed &= check(rc == 0, "collision move succeeds");
+        passed &= check(out[0] <= 1.0F - 0.38F + 0.02F,
+                        "capsule stops at wall, no pass-through");
+        passed &= check(out[2] > 0.5F, "capsule slides along wall");
+        float height = -99.0F;
+        const int found = sdie_collision_ground_height(
+            0.0F, 0.0F, 0.2F, 0.55F, 4.5F, boxes, 2, nullptr, 0,
+            nullptr, &height, nullptr);
+        passed &= check(found == 1 && nearlyEqual(height, 0.0, 0.01),
+                        "ground height from AABB top");
+    }
+
     std::cout << "All engine core tests passed.\n";
     return 0;
 }

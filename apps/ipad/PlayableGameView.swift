@@ -57,18 +57,24 @@ final class PlayableInputModel: ObservableObject {
     @Published var jumpPressed = false
     @Published var interactPressed = false
     @Published var punchPressed = false
+    @Published var blockPressed = false
+    @Published var dodgePressed = false
+    /// Temporary look offset from a drag; decays back to the
+    /// original behind-Wei camera (2.0.0, no free camera).
+    @Published var cameraLookYaw: Float = 0
+    @Published var cameraLookPitch: Float = 0
     @Published var isNight = true
     @Published var npcPositions: [SIMD3<Float>] = []
     @Published var carPosition = SIMD3<Float>(-2.5, 0, -30)
     @Published var targetPosition = SIMD3<Float>(8, 0, -18)
     @Published var hitFlash = false
     @Published var cameraYaw: Float = 0.12
-    @Published var cameraPitch: Float = 0.22
-    @Published var cameraDistance: Float = 5.6
+    @Published var cameraPitch: Float = 0.17
+    @Published var cameraDistance: Float = 4.3
     @Published var framesPerSecond: Double = 0
     @Published var renderScale: Double = 1
     @Published var playerPosition = SIMD3<Float>(0, 0, 12)
-    @Published var infoText = "Hong Kong night street. Interact near the door, shrine or market stalls."
+    @Published var infoText = "Hong Kong bei Nacht. Erkunde die Stadt, Wei."
     @Published var nearbyText = ""
     @Published var missionText = "Erreiche den Marktstand"
     @Published var money = 0
@@ -188,7 +194,37 @@ struct PlayableGameView: UIViewRepresentable {
         private var staticBuffer: MTLBuffer?
         private var staticDraws: [(texture: Int, start: Int, count: Int)] = []
         private var staticDirty = true
-        private var collisionBoxes: [(min: SIMD2<Float>, max: SIMD2<Float>)] = []
+        // Real collision (2.0.0): instance AABBs (all sizes, incl.
+        // buildings) + steep/flat triangles from the placed scene
+        // geometry itself, spatial-hashed. Ground height comes
+        // from those triangles/AABB tops, not a histogram guess.
+        private struct CollisionBox {
+            var min: SIMD2<Float>; var max: SIMD2<Float>
+            var bottom: Float; var top: Float
+        }
+        private var collisionBoxes: [CollisionBox] = []
+        private var groundBoxes: [CollisionBox] = []
+        private var collisionTriangles: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
+        private var triangleGrid: [Int: [Int]] = [:]
+        private var boxGrid: [Int: [Int]] = [:]
+        private var groundGrid: [Int: [Int]] = [:]
+        private var shadowPipeline: MTLRenderPipelineState?
+        private var shadowDepthState: MTLDepthStencilState?
+        private var cameraYawSmooth: Float = 0.12
+        private var cameraPitchSmooth: Float = 0.17
+        private var cameraDistanceSmooth: Float = 4.3
+        private var cameraTargetSmooth = SIMD3<Float>(0, 1.6, 8)
+        private var combatClip: String?
+        private var combatUntil: Float = -10
+        private var comboIndex = 0
+        private var lastPunchAt: Float = -10
+        private var blockUntil: Float = -10
+        private var wasBlockPressed = false
+        private var dodgeUntil: Float = -10
+        private var dodgeDirection = SIMD2<Float>(0, 1)
+        private var wasDodgePressed = false
+        private var lockTargetIndex: Int?
+        private var trafficCars: [(pos: SIMD3<Float>, yaw: Float, speed: Float)] = []
         private var sceneActivated = false
         /// Game-space origin (x, y ground, z up) at the market spawn;
         /// render space is relative to it: (x, z-up, -y). Verified
@@ -359,6 +395,13 @@ struct PlayableGameView: UIViewRepresentable {
                 float2 uv = in.position.xy / uniforms.viewport;
                 float vignette = 1.0 - 0.38 * pow(length(uv - 0.5) * 1.35, 2.0);
                 rgb *= clamp(vignette, 0.55, 1.0);
+                // Soft contact shadow discs encode alpha in
+                // color.a 0.5...0.9 (drawn last, blended, no
+                // depth write); everything else is opaque.
+                if (in.color.a > 0.5 && in.color.a < 0.95) {
+                    return float4(0.0, 0.0, 0.0,
+                                  (in.color.a - 0.5) * 1.6);
+                }
                 return float4(clamp(rgb, 0.0, 1.6), 1.0);
             }
             """
@@ -389,6 +432,27 @@ struct PlayableGameView: UIViewRepresentable {
             descriptor.depthAttachmentPixelFormat = .depth32Float
             descriptor.rasterSampleCount = 4
             pipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
+            let shadowDescriptor = MTLRenderPipelineDescriptor()
+            shadowDescriptor.vertexFunction = vertex
+            shadowDescriptor.fragmentFunction = fragment
+            shadowDescriptor.vertexDescriptor = vertexDescriptor
+            shadowDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            shadowDescriptor.colorAttachments[0].isBlendingEnabled = true
+            shadowDescriptor.colorAttachments[0].rgbBlendOperation = .add
+            shadowDescriptor.colorAttachments[0].alphaBlendOperation = .add
+            shadowDescriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            shadowDescriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            shadowDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+            shadowDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            shadowDescriptor.depthAttachmentPixelFormat = .depth32Float
+            shadowDescriptor.rasterSampleCount = 4
+            shadowPipeline = try? device.makeRenderPipelineState(
+                descriptor: shadowDescriptor)
+            let shadowDepth = MTLDepthStencilDescriptor()
+            shadowDepth.depthCompareFunction = .lessEqual
+            shadowDepth.isDepthWriteEnabled = false
+            shadowDepthState = device.makeDepthStencilState(
+                descriptor: shadowDepth)
 
             let depthDescriptor = MTLDepthStencilDescriptor()
             depthDescriptor.depthCompareFunction = .less
@@ -713,8 +777,11 @@ struct PlayableGameView: UIViewRepresentable {
                 // the offline preview render.
                 facing = -0.35
                 input.cameraYaw = Float.pi - 0.35
+                cameraYawSmooth = Float.pi - 0.35
+                cameraPitchSmooth = 0.16
+                cameraDistanceSmooth = 4.3
                 input.cameraPitch = 0.16
-                input.cameraDistance = 7.2
+                input.cameraDistance = 4.3
                 driveCar = SIMD3(6, 0, 10)
                 carZ = -30
                 input.infoText =
@@ -1218,9 +1285,19 @@ struct PlayableGameView: UIViewRepresentable {
             guard skeletonChunk != nil else { return }
             let punchAge = elapsed - punchTime
             let desired: String
-            if punchAge >= 0 && punchAge < 0.8 &&
-                animationChunks["STR_LCombo01_L_Jab_Hi"] != nil {
-                desired = "STR_LCombo01_L_Jab_Hi"
+            if elapsed < dodgeUntil &&
+                animationChunks["DEF_Evade_Dodge"] != nil {
+                desired = "DEF_Evade_Dodge"
+            } else if elapsed < blockUntil &&
+                animationChunks["DEF_Block_HI_Center"] != nil {
+                desired = "DEF_Block_HI_Center"
+            } else if punchAge >= 0 && punchAge < 0.8 &&
+                moveSpeed < 3.0, let combatClip,
+                animationChunks[combatClip] != nil {
+                desired = combatClip
+            } else if elapsed < combatUntil &&
+                animationChunks["STR_Idle_Ready"] != nil {
+                desired = "STR_Idle_Ready"
             } else if driving || moveSpeed < 0.15 {
                 desired = "LOC_Stand_Idle"
             } else if moveSpeed < 2.6 {
@@ -1236,7 +1313,7 @@ struct PlayableGameView: UIViewRepresentable {
                 animClip = desired
                 // Jab starts at its first frame; locomotion keeps
                 // phase continuity through the crossfade.
-                animTime = desired == "STR_LCombo01_L_Jab_Hi" ? 0 : animTime
+                animTime = desired.hasPrefix("STR_") || desired.hasPrefix("DEF_") ? 0 : animTime
                 animBlend = 0
             }
             animTime += dt * clipRate(animClip)
@@ -1257,7 +1334,7 @@ struct PlayableGameView: UIViewRepresentable {
             let prevData = prevClip.flatMap { animationChunks[$0] }
             var matrices = [Float](repeating: 0, count: 256 * 12)
             var rootDuration = [Float](repeating: 0, count: 4)
-            let jab = animClip == "STR_LCombo01_L_Jab_Hi"
+            let jab = animClip.hasPrefix("STR_") || animClip.hasPrefix("DEF_")
             let count = skeletonChunk.withUnsafeBytes { skeletonBytes in
                 clip.withUnsafeBytes { clipBytes in
                     (prevData ?? Data()).withUnsafeBytes { prevBytes in
@@ -1308,6 +1385,191 @@ struct PlayableGameView: UIViewRepresentable {
             return Array(matrices.prefix(Int(count) * 12))
         }
 
+
+        // MARK: - Real collision / ground (2.0.0)
+
+        private func gridKey(_ x: Float, _ z: Float) -> Int {
+            let gx = Int(floor(x / 4)) + 4096
+            let gz = Int(floor(z / 4)) + 4096
+            return gx * 16384 + gz
+        }
+
+        private func rebuildCollisionGrids() {
+            triangleGrid = [:]; boxGrid = [:]; groundGrid = [:]
+            for (index, tri) in collisionTriangles.enumerated() {
+                let loX = min(tri.0.x, tri.1.x, tri.2.x)
+                let hiX = max(tri.0.x, tri.1.x, tri.2.x)
+                let loZ = min(tri.0.z, tri.1.z, tri.2.z)
+                let hiZ = max(tri.0.z, tri.1.z, tri.2.z)
+                guard hiX - loX < 40, hiZ - loZ < 40 else { continue }
+                for gx in Int(floor(loX / 4))...Int(floor(hiX / 4)) {
+                    for gz in Int(floor(loZ / 4))...Int(floor(hiZ / 4)) {
+                        triangleGrid[(gx + 4096) * 16384 + gz + 4096,
+                                     default: []].append(index)
+                    }
+                }
+            }
+            func fill(_ boxes: [CollisionBox],
+                      into grid: inout [Int: [Int]]) {
+                for (index, box) in boxes.enumerated() {
+                    guard box.max.x - box.min.x < 120,
+                          box.max.y - box.min.y < 120 else { continue }
+                    for gx in Int(floor(box.min.x / 4))...Int(floor(box.max.x / 4)) {
+                        for gz in Int(floor(box.min.y / 4))...Int(floor(box.max.y / 4)) {
+                            grid[(gx + 4096) * 16384 + gz + 4096,
+                                 default: []].append(index)
+                        }
+                    }
+                }
+            }
+            fill(collisionBoxes, into: &boxGrid)
+            fill(groundBoxes, into: &groundGrid)
+        }
+
+        /// Highest walkable surface under (x,z) from real scene
+        /// triangles and ground AABB tops, within step-up/down
+        /// tolerance of the reference height. Nil = no geometry
+        /// there (caller keeps the last known street level).
+        private func groundHeightAt(x: Float, z: Float,
+                                    referenceY: Float) -> Float? {
+            guard sceneActive else { return 0 }
+            var best: Float?
+            func consider(_ y: Float) {
+                if y <= referenceY + 0.55 && y >= referenceY - 4.5 {
+                    if best == nil || y > best! { best = y }
+                }
+            }
+            for index in groundGrid[gridKey(x, z)] ?? [] {
+                let box = groundBoxes[index]
+                if x >= box.min.x && x <= box.max.x &&
+                    z >= box.min.y && z <= box.max.y {
+                    consider(box.top)
+                }
+            }
+            for index in triangleGrid[gridKey(x, z)] ?? [] {
+                let tri = collisionTriangles[index]
+                let a = tri.0, b = tri.1, c = tri.2
+                // Only mostly-flat triangles are floors/ramps.
+                let normal = simd_cross(b - a, c - a)
+                let length = simd_length(normal)
+                guard length > 0.0001,
+                      abs(normal.y) / length > 0.55 else { continue }
+                let denom = (b.z - c.z) * (a.x - c.x) +
+                    (c.x - b.x) * (a.z - c.z)
+                guard abs(denom) > 0.0001 else { continue }
+                let w0 = ((b.z - c.z) * (x - c.x) +
+                          (c.x - b.x) * (z - c.z)) / denom
+                let w1 = ((c.z - a.z) * (x - c.x) +
+                          (a.x - c.x) * (z - c.z)) / denom
+                let w2 = 1 - w0 - w1
+                if w0 >= -0.001 && w1 >= -0.001 && w2 >= -0.001 {
+                    consider(w0 * a.y + w1 * b.y + w2 * c.y)
+                }
+            }
+            return best
+        }
+
+        /// Push a vertical capsule (circle in XZ) out of walls:
+        /// building/prop AABBs of every size plus steep scene
+        /// triangles. Step-up surfaces (top within 0.5 m of the
+        /// feet) do not block. Returns the corrected position;
+        /// sliding along walls falls out of the push-out.
+        private func resolveCollisions(
+            _ position: SIMD3<Float>, radius: Float) -> SIMD3<Float>
+        {
+            guard sceneActive else { return position }
+            var pos = position
+            for _ in 0..<3 {
+                var moved = false
+                for index in boxGrid[gridKey(pos.x, pos.z)] ?? [] {
+                    let box = collisionBoxes[index]
+                    // Above the feet + step-up, or below the head:
+                    // not a wall for this capsule.
+                    if box.top <= pos.y + 0.5 ||
+                        box.bottom >= pos.y + 1.7 { continue }
+                    let closestX = min(max(pos.x, box.min.x), box.max.x)
+                    let closestZ = min(max(pos.z, box.min.y), box.max.y)
+                    let dx = pos.x - closestX
+                    let dz = pos.z - closestZ
+                    let distSq = dx * dx + dz * dz
+                    if distSq >= radius * radius { continue }
+                    if distSq > 0.000001 {
+                        let dist = sqrt(distSq)
+                        pos.x = closestX + dx / dist * radius
+                        pos.z = closestZ + dz / dist * radius
+                    } else {
+                        // Centre inside: exit through the nearest face.
+                        let exits: [(Float, Float, Float)] = [
+                            (pos.x - box.min.x, box.min.x - radius, pos.z),
+                            (box.max.x - pos.x, box.max.x + radius, pos.z),
+                            (pos.z - box.min.y, pos.x, box.min.y - radius),
+                            (box.max.y - pos.z, pos.x, box.max.y + radius)]
+                        let exit = exits.min { $0.0 < $1.0 }!
+                        pos.x = exit.1; pos.z = exit.2
+                    }
+                    moved = true
+                }
+                for index in triangleGrid[gridKey(pos.x, pos.z)] ?? [] {
+                    let tri = collisionTriangles[index]
+                    let minY = min(tri.0.y, tri.1.y, tri.2.y)
+                    let maxY = max(tri.0.y, tri.1.y, tri.2.y)
+                    if maxY <= pos.y + 0.5 || minY >= pos.y + 1.7 {
+                        continue
+                    }
+                    let normal = simd_cross(tri.1 - tri.0, tri.2 - tri.0)
+                    let length = simd_length(normal)
+                    guard length > 0.0001,
+                          abs(normal.y) / length <= 0.55 else { continue }
+                    // Closest point on the XZ-projected triangle.
+                    let p = SIMD2(pos.x, pos.z)
+                    let a = SIMD2(tri.0.x, tri.0.z)
+                    let b = SIMD2(tri.1.x, tri.1.z)
+                    let c = SIMD2(tri.2.x, tri.2.z)
+                    func closestOnSegment(
+                        _ p: SIMD2<Float>, _ a: SIMD2<Float>,
+                        _ b: SIMD2<Float>) -> SIMD2<Float> {
+                        let ab = b - a
+                        let t = min(1, max(0, simd_dot(p - a, ab) /
+                            max(simd_dot(ab, ab), 0.000001)))
+                        return a + ab * t
+                    }
+                    var closest = closestOnSegment(p, a, b)
+                    for candidate in [closestOnSegment(p, b, c),
+                                      closestOnSegment(p, c, a)]
+                    where simd_length(p - candidate) <
+                        simd_length(p - closest) {
+                        closest = candidate
+                    }
+                    let delta = p - closest
+                    let dist = simd_length(delta)
+                    if dist < radius && dist > 0.0001 {
+                        let pushed = closest + delta / dist * radius
+                        pos.x = pushed.x; pos.z = pushed.y
+                        moved = true
+                    }
+                }
+                if !moved { break }
+            }
+            return pos
+        }
+
+        /// Swept move: substeps of at most 0.15 m so a sprinting
+        /// player or a car can never tunnel through a wall.
+        private func moveWithCollision(
+            from start: SIMD3<Float>, delta: SIMD2<Float>,
+            radius: Float) -> SIMD3<Float>
+        {
+            var pos = start
+            let distance = simd_length(delta)
+            let steps = max(1, Int(ceil(distance / 0.15)))
+            for _ in 0..<steps {
+                pos.x += delta.x / Float(steps)
+                pos.z += delta.y / Float(steps)
+                pos = resolveCollisions(pos, radius: radius)
+            }
+            return pos
+        }
+
         private func npcPosition(_ index: Int) -> SIMD3<Float> {
             // Deterministic sidewalk loops.
             let speed: Float = 1.1 + Float(index) * 0.23
@@ -1315,15 +1577,21 @@ struct PlayableGameView: UIViewRepresentable {
             // In the Night Market the street corridor around the
             // spawn is only a few metres wide; the old +-6.8 m
             // sidewalk loop put NPCs inside stalls/buildings.
-            let span: Float = sceneActive ? 28 : 72
+            let span: Float = (index >= 2 && npcFlee[index] <= 0)
+                ? 0.001 : (sceneActive ? 28 : 72)
             let t = phase.truncatingRemainder(dividingBy: span * 2)
             let z = t < span ? -span / 2 + t : span / 2 - (t - span)
             let x: Float = sceneActive
                 ? (index % 2 == 0 ? -1.8 : 1.8)
                 : (index % 2 == 0 ? -6.8 : 6.8)
-            return SIMD3(x + npcKnockback[index] + npcFleeOffset[index].x,
-                         sceneActive ? groundY : 0,
-                         z + npcFleeOffset[index].y)
+            let nx = x + npcKnockback[index] + npcFleeOffset[index].x
+            let nz = z + npcFleeOffset[index].y
+            // NPCs stand on the real ground too (2.0.0).
+            let ny = sceneActive
+                ? (groundHeightAt(x: nx, z: nz,
+                                  referenceY: player.y) ?? groundY)
+                : 0
+            return SIMD3(nx, ny, nz)
         }
 
         private func update(dt: Float) {
@@ -1335,6 +1603,11 @@ struct PlayableGameView: UIViewRepresentable {
                 sceneOrigin = spawn.pos
                 groundY = 0
                 player = SIMD3(0, 0, 0)
+                driveCar = SIMD3(5, 0, 12)
+                trafficCars = []
+                collisionBoxes = []; groundBoxes = []
+                collisionTriangles = []
+                rebuildCollisionGrids()
                 velocityY = 0
                 driving = false
                 input.isDriving = false
@@ -1351,30 +1624,114 @@ struct PlayableGameView: UIViewRepresentable {
             }
             carZ += dt * 11
             if carZ > 52 { carZ = -52 }
+            // Ambient traffic (2.0.0): real vehicle meshes driving
+            // past on the street axis, ground-snapped, respawning
+            // ahead. Not in the pedestrian Night Market.
+            if sceneActive && input.districtName != "Night Market" {
+                if trafficCars.isEmpty {
+                    for i in 0..<3 {
+                        trafficCars.append((
+                            pos: player + SIMD3(
+                                i % 2 == 0 ? -4.5 : 4.5, 0,
+                                Float(i) * 38 - 30),
+                            yaw: i % 2 == 0 ? 0 : Float.pi,
+                            speed: 8 + Float(i) * 2.5))
+                    }
+                }
+                for i in trafficCars.indices {
+                    var car = trafficCars[i]
+                    car.pos.x += sin(car.yaw) * car.speed * dt
+                    car.pos.z += cos(car.yaw) * car.speed * dt
+                    car.pos.y = groundHeightAt(
+                        x: car.pos.x, z: car.pos.z,
+                        referenceY: car.pos.y) ?? car.pos.y
+                    if simd_length(SIMD2(car.pos.x - player.x,
+                                         car.pos.z - player.z)) > 110 {
+                        car.pos = player + SIMD3(
+                            car.yaw == 0 ? -4.5 : 4.5, 0,
+                            car.yaw == 0 ? -85 : 85)
+                        car.pos.y = player.y
+                    }
+                    trafficCars[i] = car
+                }
+            }
             // Simple car collision: push the player aside. No cars
             // drive through the pedestrian Night Market.
             if !sceneActive && abs(player.x + 2.5) < 1.6 && abs(player.z - carZ) < 2.6 && player.y < 1 {
                 player.x = player.x < -2.5 ? -4.4 : -0.6
-                input.infoText = "Watch the traffic!"
+                input.infoText = "Pass auf den Verkehr auf!"
             }
+            // Original combat rules (2.0.0): Wei never punches
+            // while sprinting or driving. Punch roots him in a
+            // fighting stance, locks onto the nearest NPC and
+            // chains the real combo clips; block and dodge are
+            // their own states. Sprinting into a punch first
+            // brakes into the stance (no attack that press).
+            let sprinting = input.isRunning && moveSpeed > 3.0
+            if input.blockPressed && !wasBlockPressed && !driving {
+                blockUntil = elapsed + 0.7
+                input.infoText = "Block!"
+            }
+            wasBlockPressed = input.blockPressed
+            if input.dodgePressed && !wasDodgePressed && !driving &&
+                grounded {
+                dodgeUntil = elapsed + 0.45
+                let back = SIMD2(-sin(facing), -cos(facing))
+                dodgeDirection = back
+                input.infoText = "Ausweichen!"
+            }
+            wasDodgePressed = input.dodgePressed
             if input.punchPressed && !wasPunchPressed {
-                punchTime = elapsed
-                var hit = false
-                for index in 0..<4 {
-                    let npc = npcPosition(index)
-                    if simd_length(SIMD2(player.x - npc.x, player.z - npc.z)) < 1.9 {
+                if driving {
+                    input.infoText = "Nicht beim Fahren schlagen."
+                } else if sprinting {
+                    input.infoText = "Erst stehen bleiben — Kampfhaltung!"
+                    combatUntil = elapsed + 0.6
+                } else if elapsed >= blockUntil && elapsed >= dodgeUntil {
+                    // Lock-on: face the nearest NPC in range.
+                    var nearest: (Int, Float)?
+                    for index in 0..<4 {
+                        let npc = npcPosition(index)
+                        let dist = simd_length(SIMD2(
+                            player.x - npc.x, player.z - npc.z))
+                        if dist < 4.5 && (nearest == nil ||
+                            dist < nearest!.1) {
+                            nearest = (index, dist)
+                            facing = atan2(npc.x - player.x,
+                                           npc.z - player.z)
+                        }
+                    }
+                    lockTargetIndex = nearest?.0
+                    if elapsed - lastPunchAt > 1.1 { comboIndex = 0 }
+                    lastPunchAt = elapsed
+                    punchTime = elapsed
+                    let comboClips = [
+                        "STR_LCombo01_L_Jab_Hi",
+                        "STR_LCombo02_R_Cross_Hi",
+                        "STR_LCombo03_L_Hook_Hi",
+                        "STR_LCombo04_R_Overhand_Hi",
+                        "STR_LCombo05_L_Uppercut_Hi",
+                        "STR_HCombo01_SideKick_Mid"]
+                    combatClip = comboClips[comboIndex % comboClips.count]
+                    comboIndex += 1
+                    combatUntil = elapsed + 0.75
+                    var hit = false
+                    if let target = nearest, target.1 < 2.0 {
+                        let index = target.0
+                        let npc = npcPosition(index)
                         npcKnockback[index] += npc.x >= player.x ? 1.6 : -1.6
                         npcFlee[index] = 2.5
-                        let away = SIMD2(npc.x - player.x, npc.z - player.z)
+                        let away = SIMD2(npc.x - player.x,
+                                         npc.z - player.z)
                         npcFleeDir[index] = away / max(simd_length(away), 0.01)
                         hit = true
                     }
-                }
-                input.hitFlash = true
-                input.infoText = hit ? "Treffer! NPC flieht."
-                                     : "Schlag! Geh näher an einen NPC."
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [input] in
-                    input.hitFlash = false
+                    input.hitFlash = true
+                    input.infoText = hit ? "Treffer! NPC flieht."
+                                         : "Schlag! Geh näher an einen NPC."
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [input] in
+                        input.hitFlash = false
+                    }
                 }
             }
             wasPunchPressed = input.punchPressed
@@ -1434,9 +1791,10 @@ struct PlayableGameView: UIViewRepresentable {
                     move = SIMD2(stick.xAxis.value, -stick.yAxis.value)
                 }
                 let look = pad.rightThumbstick
-                input.cameraYaw -= look.xAxis.value * dt * 2.2
-                input.cameraPitch = min(1.2, max(0.08,
-                    input.cameraPitch + look.yAxis.value * dt * 1.6))
+                input.cameraLookYaw = min(1.2, max(-1.2,
+                    input.cameraLookYaw - look.xAxis.value * dt * 2.2))
+                input.cameraLookPitch = min(0.5, max(-0.25,
+                    input.cameraLookPitch + look.yAxis.value * dt * 1.2))
                 running = running || pad.leftShoulder.isPressed
                 jump = jump || pad.buttonA.isPressed
                 interact = interact || pad.buttonB.isPressed
@@ -1448,12 +1806,16 @@ struct PlayableGameView: UIViewRepresentable {
                 let throttle = -move.y
                 driveYaw -= move.x * dt * 1.7 * (throttle >= 0 ? 1 : -1)
                 let speed = throttle * (running ? 22 : 13)
-                driveCar.x += sin(driveYaw) * speed * dt
-                driveCar.z += cos(driveYaw) * speed * dt
+                let carDelta = SIMD2(sin(driveYaw), cos(driveYaw)) *
+                    speed * dt
+                driveCar = moveWithCollision(
+                    from: driveCar, delta: carDelta, radius: 1.15)
                 if sceneActive {
                     driveCar.x = min(3600, max(-3600, driveCar.x))
                     driveCar.z = min(3600, max(-3600, driveCar.z))
-                    driveCar.y = groundY
+                    driveCar.y = groundHeightAt(
+                        x: driveCar.x, z: driveCar.z,
+                        referenceY: driveCar.y) ?? driveCar.y
                 } else {
                     driveCar.x = min(40, max(-40, driveCar.x))
                     driveCar.z = min(47, max(-47, driveCar.z))
@@ -1461,17 +1823,33 @@ struct PlayableGameView: UIViewRepresentable {
                 player = driveCar
                 facing = driveYaw
                 moveSpeed = abs(speed)
-                input.cameraYaw += (driveYaw + Float.pi - input.cameraYaw) * min(1, dt * 2)
-            } else if magnitude > 0.08 {
+                input.cameraYaw = driveYaw + Float.pi
+            } else if elapsed < dodgeUntil {
+                // Dodge: quick step back, collision-checked.
+                player = moveWithCollision(
+                    from: player, delta: dodgeDirection * 6.5 * dt,
+                    radius: 0.38)
+                moveSpeed = 6.5
+            } else if magnitude > 0.08 &&
+                elapsed >= combatUntil && elapsed >= blockUntil {
+                // Original camera-relative movement: stick up is
+                // away from the camera behind Wei.
                 let direction = move / max(simd_length(move), 0.001)
-                let yaw = input.cameraYaw
+                let yaw = cameraYawSmooth
                 let forward = SIMD2<Float>(-sin(yaw), -cos(yaw))
                 let right = SIMD2<Float>(cos(yaw), -sin(yaw))
                 let world = right * direction.x + forward * -direction.y
-                let speed: Float = running ? 8.5 : 4.2
-                player.x += world.x * speed * magnitude * dt
-                player.z += world.y * speed * magnitude * dt
-                facing = atan2(world.x, world.y)
+                let speed: Float = running ? 7.6 : 3.4
+                player = moveWithCollision(
+                    from: player,
+                    delta: world * speed * magnitude * dt,
+                    radius: 0.38)
+                // Face movement smoothly like the original.
+                let targetFacing = atan2(world.x, world.y)
+                var turn = targetFacing - facing
+                while turn > Float.pi { turn -= 2 * Float.pi }
+                while turn < -Float.pi { turn += 2 * Float.pi }
+                facing += turn * min(1, dt * 14)
                 moveSpeed = speed * magnitude
             }
             walkPhase += dt * (2 + moveSpeed * 1.55)
@@ -1482,35 +1860,30 @@ struct PlayableGameView: UIViewRepresentable {
             wasJumpPressed = jump
             velocityY -= 16 * dt
             player.y += velocityY * dt
-            let floorY: Float = sceneActive ? groundY : 0
+            // Ground from real geometry (2.0.0): highest walkable
+            // triangle/AABB top under Wei. The histogram street
+            // level is only the fallback where no geometry is
+            // resident yet - no more glitching through the floor.
+            let floorY: Float = sceneActive
+                ? (groundHeightAt(x: player.x, z: player.z,
+                                  referenceY: player.y) ?? groundY)
+                : 0
+            if grounded && velocityY <= 0 {
+                // Stick to slopes/stairs while walking.
+                if abs(player.y - floorY) < 0.6 {
+                    player.y = floorY
+                    velocityY = 0
+                }
+            }
             if player.y <= floorY {
                 player.y = floorY
                 velocityY = 0
                 grounded = true
             }
-            // Collision: circle vs solid AABBs, world bounds.
             if sceneActive {
-                // Whole city extent (~4.4 x 4.7 km) around the
-                // spawn origin; streaming follows continuously.
                 player.x = min(3600, max(-3600, player.x))
                 player.z = min(3600, max(-3600, player.z))
-                for box in collisionBoxes {
-                    let closestX = min(max(player.x, box.min.x), box.max.x)
-                    let closestZ = min(max(player.z, box.min.y), box.max.y)
-                    let dx = player.x - closestX
-                    let dz = player.z - closestZ
-                    let distanceSquared = dx * dx + dz * dz
-                    let radius: Float = 0.45
-                    if distanceSquared < radius * radius && player.y < 1.2 {
-                        if distanceSquared > 0.0001 {
-                            let distance = sqrt(distanceSquared)
-                            player.x = closestX + dx / distance * radius
-                            player.z = closestZ + dz / distance * radius
-                        } else {
-                            player.x = box.max.x + radius
-                        }
-                    }
-                }
+                player = resolveCollisions(player, radius: 0.38)
             } else {
                 player.x = min(42, max(-42, player.x))
                 player.z = min(48, max(-48, player.z))
@@ -1540,19 +1913,17 @@ struct PlayableGameView: UIViewRepresentable {
                     driving = false
                     input.isDriving = false
                     player.x += 2.2
-                    input.infoText = "Ausgestiegen. Interact am Auto = wieder fahren."
+                    input.infoText = "Ausgestiegen. Einsteigen am Auto = wieder fahren."
                 } else if carDistance < 3.2 {
                     driving = true
                     input.isDriving = true
                     player = driveCar
-                    input.infoText = "Du fährst! Stick hoch/runter = Gas/Bremse, Run = Turbo, Interact = aussteigen."
+                    input.infoText = "Du fährst! Stick hoch/runter = Gas/Bremse, Laufen = Turbo, Aussteigen = raus."
                 } else if simd_length(SIMD2(player.x - 9.7, player.z - 4)) < 3 {
                     let doorDistance = simd_length(SIMD2(player.x - 9.7, player.z - 4))
                     _ = doorDistance
                     doorOpen.toggle()
-                    input.infoText = doorOpen
-                        ? "Door opened. Real textures: \(metalTextures.count) uploaded to Metal."
-                        : "Door closed."
+                    input.infoText = doorOpen ? "Tür geöffnet." : "Tür geschlossen."
                 } else {
                     input.infoText =
                         "Position \(String(format: "%.1f, %.1f", player.x, player.z)) · " +
@@ -1561,6 +1932,43 @@ struct PlayableGameView: UIViewRepresentable {
             }
             wasInteractPressed = interact
             doorAngle += ((doorOpen ? Float.pi / 2 : 0) - doorAngle) * min(1, dt * 6)
+            // Original Sleeping Dogs camera (2.0.0): locked
+            // behind Wei at shoulder height, auto-follows his
+            // facing while moving, pulls back when sprinting /
+            // driving, smooth damped. A drag only adds a
+            // temporary look offset that decays back - no free
+            // camera, no pinch zoom.
+            input.cameraLookYaw *= max(0, 1 - dt * 1.4)
+            input.cameraLookPitch *= max(0, 1 - dt * 1.4)
+            let desiredYaw: Float
+            if driving {
+                desiredYaw = driveYaw + Float.pi
+            } else if let lockTargetIndex, elapsed < combatUntil + 1.2 {
+                let npc = npcPosition(lockTargetIndex)
+                desiredYaw = atan2(player.x - npc.x, player.z - npc.z)
+            } else if moveSpeed > 0.4 {
+                desiredYaw = facing + Float.pi
+            } else {
+                desiredYaw = cameraYawSmooth
+            }
+            var yawDelta = desiredYaw - cameraYawSmooth
+            while yawDelta > Float.pi { yawDelta -= 2 * Float.pi }
+            while yawDelta < -Float.pi { yawDelta += 2 * Float.pi }
+            cameraYawSmooth += yawDelta * min(1, dt * (driving ? 3.2 : 2.4))
+            let desiredPitch: Float = driving ? 0.24
+                : (moveSpeed > 5 ? 0.20 : 0.16)
+            cameraPitchSmooth += (desiredPitch - cameraPitchSmooth) *
+                min(1, dt * 3)
+            let desiredDistance: Float = driving ? 7.6
+                : (moveSpeed > 5 ? 5.4 : 4.3)
+            cameraDistanceSmooth +=
+                (desiredDistance - cameraDistanceSmooth) * min(1, dt * 2.5)
+            input.cameraYaw = cameraYawSmooth
+            input.cameraPitch = cameraPitchSmooth
+            input.cameraDistance = cameraDistanceSmooth
+            let cameraTarget = player + SIMD3(0, 1.55, 0)
+            cameraTargetSmooth += (cameraTarget - cameraTargetSmooth) *
+                min(1, dt * 10)
             advanceAnimation(dt: dt)
             input.playerPosition = player
             if sceneActive {
@@ -1653,17 +2061,40 @@ struct PlayableGameView: UIViewRepresentable {
             return byEntry.values.sorted { rank($0) > rank($1) }
         }
 
+        /// Soft elliptical contact shadow (2.0.0) replacing the
+        /// black box under Wei/NPCs: radial alpha falloff disc,
+        /// drawn last with blending and no depth write (batch -1).
+        private func appendSoftShadow(
+            origin: SIMD3<Float>, radius: Float,
+            into batches: inout [Int: [Vertex]])
+        {
+            let segments = 20
+            let center = Vertex(
+                px: origin.x, py: origin.y + 0.03, pz: origin.z,
+                nx: 0, ny: 1, nz: 0, u: 0.5, v: 0.5,
+                r: 0, g: 0, b: 0, a: 0.82)
+            for segment in 0..<segments {
+                let a0 = Float(segment) / Float(segments) * 2 * Float.pi
+                let a1 = Float(segment + 1) / Float(segments) * 2 * Float.pi
+                func rim(_ angle: Float) -> Vertex {
+                    Vertex(px: origin.x + cos(angle) * radius,
+                           py: origin.y + 0.03,
+                           pz: origin.z + sin(angle) * radius * 0.82,
+                           nx: 0, ny: 1, nz: 0, u: 0.5, v: 0.5,
+                           r: 0, g: 0, b: 0, a: 0.5)
+                }
+                batches[-1, default: []].append(contentsOf: [
+                    center, rim(a0), rim(a1)])
+            }
+        }
+
         private func appendCharacter(
             groups: [[RealMesh]], groupIndex: Int, origin: SIMD3<Float>,
             facing: Float, phase: Float, amount: Float, punch: Float,
             shirt: SIMD4<Float>, animated: Bool = false,
             into batches: inout [Int: [Vertex]])
         {
-            // Contact shadow.
-            appendBox(Box(center: origin + SIMD3(0, 0.03, 0),
-                          size: SIMD3(0.85, 0.03, 0.85), texture: 0,
-                          color: SIMD4(0.07, 0.07, 0.09, 1), solid: false),
-                      into: &batches)
+            appendSoftShadow(origin: origin, radius: 0.52, into: &batches)
             if !groups.isEmpty {
                 var group = groups[groupIndex % groups.count]
                 // ULTRALOWPED ships animation frames as separate meshes
@@ -1958,19 +2389,23 @@ struct PlayableGameView: UIViewRepresentable {
                             name.contains("SKIN_HEAD") &&
                             !$0.skinData.isEmpty
                     }
+                    // Original PED variety (2.0.0): walkers use
+                    // different walk cycles, one NPC idles with
+                    // hands in pockets, one stands arms crossed.
                     let clipName = fleeing
-                        ? "LOC_Run_CYC" : "PED_Walk_CYC_2"
+                        ? "LOC_Run_CYC"
+                        : index == 3 ? "PED_Idle_HandsInPockets"
+                        : index == 2 ? "PED_Stand_CrossArms"
+                        : index == 1 ? "PED_Walk_CYC_3"
+                        : "PED_Walk_CYC_2"
                     if let matrices = clipSkinMatrices(
                         clipName,
                         time: elapsed * (fleeing ? 1.4 : 1) +
                             Float(index) * 0.73),
                        !bodyMeshes.isEmpty {
                         let origin = npcPosition(index)
-                        appendBox(Box(
-                            center: origin + SIMD3(0, 0.03, 0),
-                            size: SIMD3(0.85, 0.03, 0.85), texture: 0,
-                            color: SIMD4(0.07, 0.07, 0.09, 1),
-                            solid: false), into: &batches)
+                        appendSoftShadow(origin: origin, radius: 0.5,
+                                         into: &batches)
                         for mesh in bodyMeshes + headMeshes {
                             appendSkinnedMesh(
                                 mesh, matrices: matrices,
@@ -1995,14 +2430,22 @@ struct PlayableGameView: UIViewRepresentable {
                                 punch: -10, shirt: npcShirts[index],
                                 into: &batches)
             }
-            // Traffic car + drivable car (real vehicle mesh if
-            // loaded) - stage street only, not the Night Market.
+            // Drivable car everywhere (real vehicle mesh), plus
+            // ambient traffic outside the pedestrian market.
             if !sceneActive {
                 appendCar(center: SIMD3(-2.5, 0, carZ), yaw: 0,
                           color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
-                appendCar(center: driveCar, yaw: driveYaw,
-                          color: SIMD4(0.3, 0.4, 0.55, 1), into: &batches)
             }
+            for car in trafficCars where sceneActive {
+                appendCar(center: car.pos, yaw: car.yaw,
+                          color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
+                appendSoftShadow(origin: car.pos, radius: 2.2,
+                                 into: &batches)
+            }
+            appendCar(center: driveCar, yaw: driveYaw,
+                      color: SIMD4(0.3, 0.4, 0.55, 1), into: &batches)
+            appendSoftShadow(origin: driveCar, radius: 2.2,
+                             into: &batches)
             // Punch arm swing (fallback only; with Havok animation
             // the real jab clip moves Wei's arm).
             let punchPhase = elapsed - punchTime
@@ -2182,6 +2625,8 @@ struct PlayableGameView: UIViewRepresentable {
             staticBatches = [:]
             staticDraws = []
             collisionBoxes = []
+            groundBoxes = []
+            collisionTriangles = []
             guard sceneActive, !realMeshes.isEmpty else { return }
             var meshesById: [UInt32: [RealMesh]] = [:]
             for mesh in realMeshes where mesh.resourceId != 0 {
@@ -2258,18 +2703,33 @@ struct PlayableGameView: UIViewRepresentable {
                         groundBins[bin, default: 0] +=
                             1 / (1 + distance * 0.05)
                     }
-                    // Collision follows the player: ground-level
-                    // AABBs within 70 m, rebuilt on every replan.
-                    if !isGeo, extent.x < 14, extent.y < 14,
-                       extent.z > 0.4, extent.z < 8,
-                       lo.z < sceneOrigin.z + player.y + 2.5,
-                       hi.z > sceneOrigin.z + player.y + 0.4,
-                       reach < 70 {
+                    // Real collision (2.0.0): every solid instance
+                    // near the player, buildings included - the old
+                    // extent<14 filter let Wei walk through every
+                    // large building. Foliage/signs/lamps do not
+                    // block; merged geo becomes ground.
+                    if reach < 95, extent.x < 90, extent.y < 90,
+                       extent.z > 0.22 {
                         let a = gameToRender(lo)
                         let b = gameToRender(hi)
-                        collisionBoxes.append((
+                        let box = CollisionBox(
                             min: SIMD2(min(a.x, b.x), min(a.z, b.z)),
-                            max: SIMD2(max(a.x, b.x), max(a.z, b.z))))
+                            max: SIMD2(max(a.x, b.x), max(a.z, b.z)),
+                            bottom: min(a.y, b.y), top: max(a.y, b.y))
+                        let nonSolid = ["FOL_", "LEAV", "PALM", "SGN_",
+                            "SIGN", "LAMP", "LIGHT", "LANTERN", "DECAL",
+                            "BLOB", "WIRE", "CABLE", "BANNER", "FLAG"]
+                            .contains { name.contains($0) }
+                        if isGeo || extent.z < 1.1 ||
+                            name.contains("ROAD") || name.contains("GROUND") ||
+                            name.contains("FLOOR") || name.contains("STAIR") ||
+                            name.contains("RAMP") || name.contains("SIDEWALK") ||
+                            name.contains("PAVER") || name.contains("GEO") {
+                            groundBoxes.append(box)
+                        }
+                        if !isGeo && !nonSolid && extent.z > 0.4 {
+                            collisionBoxes.append(box)
+                        }
                     }
                 }
             }
@@ -2303,6 +2763,32 @@ struct PlayableGameView: UIViewRepresentable {
                 }
                 if vertexBudget <= 0 { break }
             }
+            // Collision triangles from the placed geometry itself
+            // (2.0.0): near the player, capped, spatial-hashed.
+            // This is what stops Wei at stall counters, railings,
+            // stairs and sloped walls the AABBs approximate badly,
+            // and what the ground snap raycasts against.
+            var triCount = 0
+            for vertices in staticBatches.values {
+                var i = 0
+                while i + 2 < vertices.count && triCount < 90_000 {
+                    let a = SIMD3(vertices[i].px, vertices[i].py, vertices[i].pz)
+                    let b = SIMD3(vertices[i + 1].px, vertices[i + 1].py,
+                                  vertices[i + 1].pz)
+                    let c = SIMD3(vertices[i + 2].px, vertices[i + 2].py,
+                                  vertices[i + 2].pz)
+                    i += 3
+                    let center = (a + b + c) / 3
+                    if abs(center.x - player.x) > 55 ||
+                        abs(center.z - player.z) > 55 ||
+                        center.y < player.y - 6 ||
+                        center.y > player.y + 8 { continue }
+                    collisionTriangles.append((a, b, c))
+                    triCount += 1
+                }
+                if triCount >= 90_000 { break }
+            }
+            rebuildCollisionGrids()
             let triangles = staticBatches.values.reduce(0) { $0 + $1.count } / 3
             let catalogCells = catalogStreamingActive
                 ? catalog.scenes.count : allScenes.count
@@ -2357,19 +2843,45 @@ struct PlayableGameView: UIViewRepresentable {
             let isGround = upperName.hasPrefix("ROAD") ||
                 upperName.hasPrefix("RD_") || upperName.contains("GROUND") ||
                 upperName.contains("MARKETFLOOR")
+            // Unmapped diffuse (2.0.0): fall back to a real
+            // material of the same family instead of flat grey -
+            // stalls get stall canvas, signs sign diffuse, glass
+            // window glass, wood wood, metal metal.
+            func fallbackTexture() -> Int {
+                if isGround {
+                    return namedTexture(
+                        ["MARKETROAD001_D", "ASPHALTROUGH002_D",
+                         "HERRINGBONE001_D", "STREETGRND"],
+                        procedural: "asphalt")
+                }
+                let families: [([String], [String], String)] = [
+                    (["STALL", "AWNING", "TARP", "CANOPY"],
+                     ["MARKETSTALL001_D", "TARP001_D", "AWNING"], "wood"),
+                    (["SIGN", "SGN", "NEON", "BILLBOARD"],
+                     ["SGN_", "SIGN"], "plaster"),
+                    (["GLASS", "WINDOW"],
+                     ["GENERICWINDOWGLASS001_D", "WINDOWGLASS"], "tile"),
+                    (["WOOD", "CRATE", "PLANK", "DOOR"],
+                     ["WOODPLANK001_D", "WOODCRATE001_D", "DOOR"], "wood"),
+                    (["METAL", "PIPE", "ACUNIT", "DUCT", "RAIL", "FENCE"],
+                     ["METAL001_D", "METALDIRTY001_D", "PIPE"], "concrete"),
+                    (["BRICK"], ["BRICKWALLOLD001_D", "BRICK"], "brick"),
+                    (["TILE"], ["TILESMALL001_D", "TILE"], "tile"),
+                    (["CONCRETE", "WALL", "BLD", "BUILDING", "FACADE",
+                      "STOREFRONT", "SHOP"],
+                     ["PLASTER001_D", "ALLEYGREYWALL001_D",
+                      "CONCRETE001_D", "STOREFRONT001_D"], "concrete"),
+                ]
+                for (tokens, textures, procedural) in families
+                where tokens.contains(where: { upperName.contains($0) }) {
+                    return namedTexture(textures, procedural: procedural)
+                }
+                return namedTexture(
+                    ["PLASTER001_D", "CONCRETE001_D", "WALL_D"],
+                    procedural: "concrete")
+            }
             let textureIndex = mappedTextureValid(mesh.textureIndex)
-                ? mesh.textureIndex
-                : isGround
-                    ? namedTexture(["MARKETROAD001_D", "ASPHALTROUGH002_D",
-                                    "HERRINGBONE001_D", "STREETGRND"],
-                                   procedural: "asphalt")
-                    : namedTexture(["BRICKWALLOLD001_D", "ALLEYGREYWALL001_D",
-                                    "PLASTER001_D", "CONCRETEWALL001_D",
-                                    "WALL_D"],
-                                   // Neutral concrete, not red brick:
-                                   // most unmapped scene meshes are
-                                   // pipes, AC units and stalls.
-                                   procedural: "concrete")
+                ? mesh.textureIndex : fallbackTexture()
             let texName = mappedTextureValid(mesh.textureIndex)
                 ? textureNames[mesh.textureIndex].uppercased() : ""
             // Illuminated signs (_SI/_ASI/SGN) glow at night.
@@ -2671,12 +3183,10 @@ struct PlayableGameView: UIViewRepresentable {
             // head composite passes contactShadow: false - this box
             // at shoulder height was the black plane in 1.4.1).
             if contactShadow {
-            appendBox(Box(center: origin + SIMD3(0, 0.04, 0),
-                          size: SIMD3(max(1.2, remappedExtent.x * scale), 0.03,
-                                      max(1.2, remappedExtent.z * scale)),
-                          texture: 0, color: SIMD4(0.08, 0.08, 0.1, 1),
-                          solid: false),
-                      into: &batches)
+                appendSoftShadow(
+                    origin: origin,
+                    radius: max(0.6, remappedExtent.x * scale * 0.6),
+                    into: &batches)
             }
         }
 
@@ -2736,12 +3246,18 @@ struct PlayableGameView: UIViewRepresentable {
             let aspect = Float(max(view.drawableSize.width, 1) /
                                max(view.drawableSize.height, 1))
             let projection = perspective(
-                fovY: 1.05, aspect: aspect, near: 0.1, far: sceneActive ? 420 : 160)
-            let target = player + SIMD3<Float>(0, 1.6, 0)
+                fovY: 0.98, aspect: aspect, near: 0.1, far: sceneActive ? 420 : 160)
+            // Shoulder-offset target like the original: Wei sits
+            // slightly left of centre, camera behind/right.
+            let yaw = cameraYawSmooth + input.cameraLookYaw
+            let pitch = min(0.75, max(0.02,
+                cameraPitchSmooth + input.cameraLookPitch))
+            let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
+            let target = cameraTargetSmooth + right * 0.45
             let cameraOffset = SIMD3<Float>(
-                sin(input.cameraYaw) * cos(input.cameraPitch),
-                sin(input.cameraPitch),
-                cos(input.cameraYaw) * cos(input.cameraPitch)) * input.cameraDistance
+                sin(yaw) * cos(pitch),
+                sin(pitch),
+                cos(yaw) * cos(pitch)) * cameraDistanceSmooth
             let viewMatrix = lookAt(
                 eye: target + cameraOffset, center: target,
                 up: SIMD3<Float>(0, 1, 0))
@@ -2771,7 +3287,7 @@ struct PlayableGameView: UIViewRepresentable {
             encoder.setVertexBuffer(buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-            for draw in draws {
+            for draw in draws where draw.texture >= 0 {
                 let texture = metalTextures[min(draw.texture, metalTextures.count - 1)]
                 encoder.setFragmentTexture(texture, index: 0)
                 encoder.drawPrimitives(
@@ -2788,6 +3304,17 @@ struct PlayableGameView: UIViewRepresentable {
                         type: .triangle, vertexStart: draw.start,
                         vertexCount: draw.count)
                 }
+            }
+            // Soft shadows last: blended, depth-tested, no write.
+            if let shadowPipeline, let shadowDepthState,
+               let shadow = draws.first(where: { $0.texture == -1 }) {
+                encoder.setRenderPipelineState(shadowPipeline)
+                encoder.setDepthStencilState(shadowDepthState)
+                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                encoder.setFragmentTexture(metalTextures[0], index: 0)
+                encoder.drawPrimitives(
+                    type: .triangle, vertexStart: shadow.start,
+                    vertexCount: shadow.count)
             }
             encoder.endEncoding()
             commandBuffer.present(drawable)

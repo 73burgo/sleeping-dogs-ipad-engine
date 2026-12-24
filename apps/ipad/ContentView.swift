@@ -16,7 +16,6 @@ struct ContentView: View {
     @State private var isTextureGalleryVisible = false
     @State private var joystickOffset = CGSize.zero
     @State private var lastCameraDrag: CGSize?
-    @State private var lastPinchScale: CGFloat = 1
     @State private var minimapTile: RealTexturePreview?
     @State private var minimapTileName = ""
     @State private var hudRing: RealTexturePreview?
@@ -46,7 +45,6 @@ struct ContentView: View {
                              input: input)
                 .ignoresSafeArea()
                 .gesture(cameraDragGesture)
-                .gesture(pinchGesture)
 
             VStack {
                 HStack(alignment: .top) {
@@ -91,23 +89,34 @@ struct ContentView: View {
                                         in: RoundedRectangle(cornerRadius: 12))
                             .foregroundStyle(.white)
                         HStack(spacing: 12) {
-                            controlButton("Punch", systemImage: "hand.raised.fill",
+                            controlButton("Schlag", systemImage: "hand.raised.fill",
                                           isActive: input.hitFlash) {
                                 input.punchPressed = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                     input.punchPressed = false
                                 }
                             }
-                            controlButton(input.isNight ? "Day" : "Night",
-                                          systemImage: input.isNight ? "sun.max.fill" : "moon.fill",
-                                          isActive: input.isNight) {
-                                input.isNight.toggle()
+                            controlButton("Block", systemImage: "shield.fill",
+                                          isActive: input.blockPressed) {
+                                input.blockPressed = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                    input.blockPressed = false
+                                }
                             }
-                            controlButton("Run", systemImage: "figure.run",
+                            controlButton("Ausweichen", systemImage: "figure.roll",
+                                          isActive: input.dodgePressed) {
+                                input.dodgePressed = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    input.dodgePressed = false
+                                }
+                            }
+                            controlButton("Laufen", systemImage: "figure.run",
                                           isActive: input.isRunning) {
                                 input.isRunning.toggle()
                             }
-                            controlButton("Interact", systemImage: "hand.tap") {
+                            controlButton(input.isDriving ? "Aussteigen" : "Einsteigen",
+                                          systemImage: "car.fill",
+                                          isActive: input.isDriving) {
                                 input.interactPressed = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                     input.interactPressed = false
@@ -116,7 +125,7 @@ struct ContentView: View {
                             controlButton("Stadt", systemImage: "building.2.fill") {
                                 input.districtRequest += 1
                             }
-                            controlButton("Jump", systemImage: "arrow.up.circle.fill") {
+                            controlButton("Springen", systemImage: "arrow.up.circle.fill") {
                                 input.jumpPressed = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                     input.jumpPressed = false
@@ -305,7 +314,7 @@ struct ContentView: View {
                      "\(first.width)×\(first.height) \(first.format)")
                     .lineLimit(1)
             }
-            Text("Left stick move · drag camera · pinch zoom")
+            Text("Stick bewegen · Kamera folgt Wei wie im Original")
                 .font(.caption2)
         }
         .font(.system(.caption, design: .monospaced))
@@ -492,9 +501,12 @@ struct ContentView: View {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
                 if let last = lastCameraDrag {
-                    input.cameraYaw -= Float(value.translation.width - last.width) * 0.008
-                    input.cameraPitch = min(1.2, max(0.08,
-                        input.cameraPitch +
+                    // Temporary look only; decays back behind Wei.
+                    input.cameraLookYaw = min(1.2, max(-1.2,
+                        input.cameraLookYaw -
+                        Float(value.translation.width - last.width) * 0.008))
+                    input.cameraLookPitch = min(0.5, max(-0.25,
+                        input.cameraLookPitch +
                         Float(value.translation.height - last.height) * 0.006))
                 }
                 lastCameraDrag = value.translation
@@ -502,14 +514,4 @@ struct ContentView: View {
             .onEnded { _ in lastCameraDrag = nil }
     }
 
-    private var pinchGesture: some Gesture {
-        MagnificationGesture()
-            .onChanged { scale in
-                let delta = scale / max(lastPinchScale, 0.01)
-                input.cameraDistance = min(18, max(4.5,
-                    input.cameraDistance / Float(delta)))
-                lastPinchScale = scale
-            }
-            .onEnded { _ in lastPinchScale = 1 }
-    }
 }
