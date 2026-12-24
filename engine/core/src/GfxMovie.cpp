@@ -256,6 +256,49 @@ bool parseEditText(const std::uint8_t* data, std::size_t size,
     return true;
 }
 
+// SWF MATRIX at data[pos..]: scale / rotate-skew / translate,
+// byte-aligned afterwards. Advances pos past it.
+bool parseMatrix(const std::uint8_t* data, std::size_t size,
+                 std::size_t& pos, Placement& placement) {
+    if (pos >= size) return false;
+    BitReader reader{data + pos, size - pos, 0, true};
+    if (reader.bits(1) != 0) { // has scale
+        const int scaleBits = static_cast<int>(reader.bits(5));
+        placement.scaleX = static_cast<float>(
+            reader.signedBits(scaleBits)) / 65536.0F;
+        placement.scaleY = static_cast<float>(
+            reader.signedBits(scaleBits)) / 65536.0F;
+    }
+    if (reader.bits(1) != 0) { // has rotate/skew
+        const int rotateBits = static_cast<int>(reader.bits(5));
+        reader.signedBits(rotateBits);
+        reader.signedBits(rotateBits);
+    }
+    const int translateBits = static_cast<int>(reader.bits(5));
+    placement.translateX =
+        static_cast<float>(reader.signedBits(translateBits));
+    placement.translateY =
+        static_cast<float>(reader.signedBits(translateBits));
+    if (!reader.ok) return false;
+    pos += (reader.bitPos + 7) / 8;
+    return pos <= size;
+}
+
+// CXFORMWITHALPHA at data[pos..] (skipped, byte-aligned after).
+bool skipColorTransform(const std::uint8_t* data, std::size_t size,
+                        std::size_t& pos) {
+    if (pos >= size) return false;
+    BitReader reader{data + pos, size - pos, 0, true};
+    const bool hasAdd = reader.bits(1) != 0;
+    const bool hasMult = reader.bits(1) != 0;
+    const int count = static_cast<int>(reader.bits(4));
+    const int terms = (hasAdd ? 4 : 0) + (hasMult ? 4 : 0);
+    for (int i = 0; i < terms; ++i) reader.signedBits(count);
+    if (!reader.ok) return false;
+    pos += (reader.bitPos + 7) / 8;
+    return pos <= size;
+}
+
 bool parsePlaceObject2(const std::uint8_t* data, std::size_t size,
                        Placement& placement) {
     if (size < 3) return false;
@@ -267,40 +310,59 @@ bool parsePlaceObject2(const std::uint8_t* data, std::size_t size,
         placement.characterId = u16(data + pos);
         pos += 2;
     }
-    if ((flags & 0x04U) != 0) { // has matrix
-        BitReader reader{data + pos, size - pos, 0, true};
-        if (reader.bits(1) != 0) { // has scale
-            const int scaleBits = static_cast<int>(reader.bits(5));
-            placement.scaleX = static_cast<float>(
-                reader.signedBits(scaleBits)) / 65536.0F;
-            placement.scaleY = static_cast<float>(
-                reader.signedBits(scaleBits)) / 65536.0F;
-        }
-        if (reader.bits(1) != 0) { // has rotate/skew
-            const int rotateBits = static_cast<int>(reader.bits(5));
-            reader.signedBits(rotateBits);
-            reader.signedBits(rotateBits);
-        }
-        const int translateBits = static_cast<int>(reader.bits(5));
-        placement.translateX =
-            static_cast<float>(reader.signedBits(translateBits));
-        placement.translateY =
-            static_cast<float>(reader.signedBits(translateBits));
-        if (!reader.ok) return false;
-        pos += (reader.bitPos + 7) / 8;
+    if ((flags & 0x04U) != 0 && // has matrix
+        !parseMatrix(data, size, pos, placement)) {
+        return false;
     }
-    if ((flags & 0x08U) != 0) { // color transform with alpha
-        // Skip: bit-packed RGBA multipliers/offsets.
-        BitReader reader{data + pos, size - pos, 0, true};
-        const bool hasAdd = reader.bits(1) != 0;
-        const bool hasMult = reader.bits(1) != 0;
-        const int count = static_cast<int>(reader.bits(4));
-        const int terms = (hasAdd ? 4 : 0) + (hasMult ? 4 : 0);
-        for (int i = 0; i < terms; ++i) reader.signedBits(count);
-        pos += (reader.bitPos + 7) / 8;
+    if ((flags & 0x08U) != 0 && // color transform with alpha
+        !skipColorTransform(data, size, pos)) {
+        return false;
     }
     if ((flags & 0x10U) != 0) pos += 2; // ratio
-    if ((flags & 0x20U) != 0) {         // instance name
+    if (pos > size) return false;
+    if ((flags & 0x20U) != 0) { // instance name
+        placement.name = readCString(data, size, pos);
+    }
+    return pos <= size;
+}
+
+// PlaceObject3 (tag 70; 1,361 in the real movies, 1,324 of
+// them inside sprites). Two flag bytes, then depth, optional
+// class name, character, matrix, color transform, ratio and
+// instance name; clip depth / filters / blend mode / cache /
+// visible / background / clip actions follow the name and are
+// not needed for layout, so parsing stops there.
+bool parsePlaceObject3(const std::uint8_t* data, std::size_t size,
+                       Placement& placement) {
+    if (size < 4) return false;
+    const std::uint8_t flags = data[0];
+    const std::uint8_t flags2 = data[1];
+    placement.depth = u16(data + 2);
+    placement.placeObject3 = true;
+    std::size_t pos = 4;
+    const bool hasCharacter = (flags & 0x02U) != 0;
+    const bool hasClassName = (flags2 & 0x08U) != 0;
+    const bool hasImage = (flags2 & 0x10U) != 0;
+    if (hasClassName || (hasImage && hasCharacter)) {
+        (void)readCString(data, size, pos); // class name
+        if (pos > size) return false;
+    }
+    if (hasCharacter) {
+        if (pos + 2 > size) return false;
+        placement.characterId = u16(data + pos);
+        pos += 2;
+    }
+    if ((flags & 0x04U) != 0 &&
+        !parseMatrix(data, size, pos, placement)) {
+        return false;
+    }
+    if ((flags & 0x08U) != 0 &&
+        !skipColorTransform(data, size, pos)) {
+        return false;
+    }
+    if ((flags & 0x10U) != 0) pos += 2; // ratio
+    if (pos > size) return false;
+    if ((flags & 0x20U) != 0) { // instance name
         placement.name = readCString(data, size, pos);
     }
     return pos <= size;
@@ -329,24 +391,19 @@ bool inflate(const std::uint8_t* data, std::size_t size,
     return result == Z_STREAM_END;
 }
 
-Movie parseTagStream(const std::uint8_t* data, std::size_t size) {
-    Movie movie;
-    BitReader reader{data, size, 0, true};
-    float stage[4] = {0, 0, 0, 0};
-    if (!readRect(reader, stage)) {
-        movie.error = "bad stage rect";
-        return movie;
+// One timeline's tag stream. spriteId 0 = root; DefineSprite
+// bodies recurse with their character id so nested placements
+// (96% of the real layout) are kept with their parent.
+// Returns false on a structural error (tag overrun / missing
+// End); `error` then says why. Depth-capped: corrupt nesting
+// must not blow the stack.
+bool parseTags(const std::uint8_t* data, std::size_t size,
+               std::size_t pos, std::uint16_t spriteId, int depth,
+               Movie& movie, std::string& error) {
+    if (depth > 16) {
+        error = "sprite nesting too deep";
+        return false;
     }
-    movie.stageWidth = stage[2] - stage[0];
-    movie.stageHeight = stage[3] - stage[1];
-    std::size_t pos = reader.bytePos();
-    if (pos + 4 > size) {
-        movie.error = "truncated header";
-        return movie;
-    }
-    movie.frameRate = static_cast<float>(u16(data + pos)) / 256.0F;
-    movie.frameCount = u16(data + pos + 2);
-    pos += 4;
     int frame = 0;
     while (pos + 2 <= size) {
         const std::uint16_t header = u16(data + pos);
@@ -354,19 +411,21 @@ Movie parseTagStream(const std::uint8_t* data, std::size_t size) {
         const std::uint16_t type = header >> 6;
         std::size_t length = header & 0x3FU;
         if (length == 0x3FU) {
-            if (pos + 4 > size) break;
+            if (pos + 4 > size) {
+                error = "truncated tag length";
+                return false;
+            }
             length = u32(data + pos);
             pos += 4;
         }
         if (pos + length > size) {
-            movie.error = "tag overruns movie";
-            return movie;
+            error = "tag overruns movie";
+            return false;
         }
         const std::uint8_t* body = data + pos;
         switch (type) {
         case 0: // End
-            movie.success = true;
-            return movie;
+            return true;
         case 1: // ShowFrame
             ++frame;
             break;
@@ -374,14 +433,26 @@ Movie parseTagStream(const std::uint8_t* data, std::size_t size) {
         case 59: // DoInitAction
             movie.actionScriptBytes += length;
             break;
-        case 26: { // PlaceObject2
+        case 26:   // PlaceObject2
+        case 70: { // PlaceObject3
             Placement placement;
             placement.frame = frame;
-            if (parsePlaceObject2(body, length, placement)) {
+            placement.spriteId = spriteId;
+            const bool ok = type == 26
+                ? parsePlaceObject2(body, length, placement)
+                : parsePlaceObject3(body, length, placement);
+            if (ok) {
+                if (spriteId == 0) ++movie.rootPlacementCount;
                 movie.placements.push_back(std::move(placement));
             }
             break;
         }
+        case 28: // RemoveObject2
+            if (length >= 2) {
+                movie.removals.push_back(
+                    {u16(body), spriteId, frame});
+            }
+            break;
         case 37: { // DefineEditText
             EditText text;
             if (parseEditText(body, length, text)) {
@@ -389,9 +460,17 @@ Movie parseTagStream(const std::uint8_t* data, std::size_t size) {
             }
             break;
         }
-        case 39: // DefineSprite
+        case 39: { // DefineSprite: id, frame count, tag stream
             ++movie.spriteCount;
+            if (length >= 4) {
+                const std::uint16_t spriteCharacterId = u16(body);
+                if (!parseTags(body, length, 4, spriteCharacterId,
+                               depth + 1, movie, error)) {
+                    return false;
+                }
+            }
             break;
+        }
         case 56:   // ExportAssets
         case 76: { // SymbolClass
             if (length >= 2) {
@@ -403,7 +482,9 @@ Movie parseTagStream(const std::uint8_t* data, std::size_t size) {
                     entry.characterId = u16(body + at);
                     at += 2;
                     entry.name = readCString(body, length, at);
-                    if (!entry.name.empty()) {
+                    // Unterminated last name (at ran past the
+                    // body) is corrupt, not an export.
+                    if (!entry.name.empty() && at <= length) {
                         movie.exports.push_back(std::move(entry));
                     }
                 }
@@ -417,12 +498,50 @@ Movie parseTagStream(const std::uint8_t* data, std::size_t size) {
             }
             break;
         }
+        case 1000: // GFx custom (counted, not executed)
+        case 1009:
+            movie.gfxCustomTagBytes += length;
+            break;
         default:
-            break; // shapes, bitmaps, GFx custom tags, ...
+            break; // shapes, bitmaps, ...
         }
         pos += length;
     }
-    movie.success = true; // tag stream consumed without overrun
+    // All 88 real movies end with an End tag; a stream that
+    // just runs out is truncated and must not report success
+    // with a silently partial layout.
+    error = "missing End tag (truncated movie)";
+    return false;
+}
+
+Movie parseTagStream(const std::uint8_t* data, std::size_t size) {
+    Movie movie;
+    BitReader reader{data, size, 0, true};
+    float stage[4] = {0, 0, 0, 0};
+    if (!readRect(reader, stage)) {
+        movie.error = "bad stage rect";
+        return movie;
+    }
+    movie.stageWidth = stage[2] - stage[0];
+    movie.stageHeight = stage[3] - stage[1];
+    if (!(movie.stageWidth > 0.0F) || !(movie.stageHeight > 0.0F)) {
+        movie.error = "empty stage rect";
+        return movie;
+    }
+    std::size_t pos = reader.bytePos();
+    if (pos + 4 > size) {
+        movie.error = "truncated header";
+        return movie;
+    }
+    movie.frameRate = static_cast<float>(u16(data + pos)) / 256.0F;
+    movie.frameCount = u16(data + pos + 2);
+    pos += 4;
+    std::string error;
+    if (!parseTags(data, size, pos, 0, 0, movie, error)) {
+        movie.error = error;
+        return movie;
+    }
+    movie.success = true;
     return movie;
 }
 

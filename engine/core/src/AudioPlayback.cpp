@@ -137,6 +137,9 @@ const char* vehicleEngineEvent(const char* vehicleClass) noexcept {
 float footstepStrideMeters(float speedMetersPerSecond) noexcept {
     // Walk (3.4 m/s in the playable view) -> ~1.05 m stride, sprint
     // (7.6 m/s) -> ~1.9 m; clamped so slow shuffles still step.
+    // NaN speed must not yield a NaN stride (cadence would
+    // accumulate NaN and never step again).
+    if (!std::isfinite(speedMetersPerSecond)) return 0.7F;
     const float stride = 0.55F + 0.18F * speedMetersPerSecond;
     if (stride < 0.7F) {
         return 0.7F;
@@ -147,6 +150,14 @@ float footstepStrideMeters(float speedMetersPerSecond) noexcept {
 int FootstepCadence::update(float distanceDeltaMeters,
                             float speedMetersPerSecond, bool grounded,
                             bool driving) noexcept {
+    // NaN comparisons are all false: without this guard a NaN
+    // delta poisons accumulatedMeters permanently.
+    if (!std::isfinite(distanceDeltaMeters) ||
+        !std::isfinite(speedMetersPerSecond) ||
+        !std::isfinite(accumulatedMeters)) {
+        accumulatedMeters = 0.0F;
+        return 0;
+    }
     if (!grounded || driving || speedMetersPerSecond < 0.6F ||
         distanceDeltaMeters <= 0.0F) {
         // Standing/airborne/driving: forget the partial stride so
@@ -254,10 +265,13 @@ AudioCategory longFormAudioCategory(LongFormAudio kind) noexcept {
 float distanceGain(float distance, float minDistance,
                    float maxDistance) noexcept {
     if (!(distance >= 0.0F) || !(maxDistance > 0.0F)) return 0.0F;
-    const float nearDistance =
-        minDistance > 0.0F ? minDistance : 1.0F;
-    if (distance <= nearDistance) return 1.0F;
     if (distance >= maxDistance) return 0.0F;
+    // Near must stay below max: with min >= max the old order
+    // returned full gain beyond maxDistance and divided by
+    // (1 - near/max) <= 0 in the falloff.
+    const float nearDistance = std::min(
+        minDistance > 0.0F ? minDistance : 1.0F, maxDistance * 0.5F);
+    if (distance <= nearDistance) return 1.0F;
     // Inverse falloff shaped to reach exactly 0 at maxDistance:
     // g = (near/d - near/max) / (1 - near/max), smoothstepped.
     const float inverse =

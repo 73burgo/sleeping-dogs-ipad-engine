@@ -52,7 +52,7 @@ Neues Modul `sdie::skookum`
   Literale mit Klassifikation). Gegen echte Einträge verifiziert
   (372: 13 Klassen/805 Literale/25 Mission-Keys/3 NIS;
   220: 8/710/16/11; 567: 9/532/19/9; 183: 2/12/0/1).
-- `missionDefinitions()` — **alle 82 `<mission>`-Definitionen**
+- `missionDefinitions()` — **alle 83 `<mission>`-Definitionen** (FINAL-RESET-Korrektur: `RP_M_SU` ergänzt, s. FINAL-RESET-CAMPAIGN.md)
   der Metagame-XML (inkl. Demo/MP, nichts gefiltert):
   Scriptclass, Titel-Key (`$SGTITLE_…`), Kind-Gameslices in
   Spielreihenfolge, Prerequisites aus dem ausgelieferten
@@ -60,7 +60,7 @@ Neues Modul `sdie::skookum`
   Namen = mehrere UND-Voraussetzungen, z. B. `M_WED` braucht
   `R_NP_03` **und** `M_BTB`), Restore-/Complete-Marker und —
   wo identifiziert — Global.big-Entry des Skookum-Binarys
-  (**41 von 82**, identifiziert über exakte Missionsnamen-
+  (**41 von 83**, identifiziert über exakte Missionsnamen-
   Literale ≥10 Treffer bzw. Objective-/Settings-Literale:
   u. a. M_BSL→1037, M_HS→215, M_WTHK→937, M_TBH→408,
   M_CK1/2/3→362/652/60, Popstar/Hotshot-Teile s. u.).

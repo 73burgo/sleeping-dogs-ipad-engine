@@ -1,20 +1,34 @@
 #include "sdie/DynamicResolution.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace sdie {
+namespace {
+// NaN survives std::max/std::clamp comparisons and would
+// poison the smoothed frame time forever (every later
+// comparison false, scale never adjusts again). Sanitise
+// every input at the boundary instead.
+float finiteOr(float value, float fallback) noexcept {
+    return std::isfinite(value) ? value : fallback;
+}
+} // namespace
 
 DynamicResolutionController::DynamicResolutionController(float targetFrameTimeMilliseconds,
                                                          float minimumScale,
                                                          float maximumScale) noexcept
-    : targetFrameTimeMilliseconds_(std::max(targetFrameTimeMilliseconds, 1.0F)),
-      minimumScale_(std::clamp(minimumScale, 0.1F, 1.0F)),
-      maximumScale_(std::clamp(maximumScale, minimumScale_, 1.0F)),
+    : targetFrameTimeMilliseconds_(
+          std::max(finiteOr(targetFrameTimeMilliseconds, 16.67F), 1.0F)),
+      minimumScale_(
+          std::clamp(finiteOr(minimumScale, 0.55F), 0.1F, 1.0F)),
+      maximumScale_(std::clamp(finiteOr(maximumScale, 1.0F),
+                               minimumScale_, 1.0F)),
       scale_(maximumScale_),
       smoothedFrameTimeMilliseconds_(targetFrameTimeMilliseconds_) {}
 
 bool DynamicResolutionController::addFrameTime(float frameTimeMilliseconds) noexcept {
-    if (frameTimeMilliseconds <= 0.0F || frameTimeMilliseconds > 250.0F) {
+    if (!std::isfinite(frameTimeMilliseconds) ||
+        frameTimeMilliseconds <= 0.0F || frameTimeMilliseconds > 250.0F) {
         return false;
     }
 

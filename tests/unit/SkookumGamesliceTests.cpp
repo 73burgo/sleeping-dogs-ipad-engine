@@ -67,7 +67,7 @@ int main() {
     // Catalog: all metagame mission definitions.
     std::size_t defCount = 0;
     const MissionDefinition* defs = missionDefinitions(defCount);
-    passed &= check(defCount == 82, "82 mission definitions");
+    passed &= check(defCount == 83, "83 mission definitions");
     passed &= check(validateCatalog(), "catalog validates");
     const MissionDefinition* ve = findMissionDefinition("M_VE");
     passed &= check(ve != nullptr && ve->globalEntry == 372 &&
@@ -139,7 +139,7 @@ int main() {
     passed &= check(spawnCount == 13 &&
                         std::strcmp(spawns[12].name, "SP_M_VE_2") == 0,
                     "13 mission spawn sets from Game.big");
-    passed &= check(sdie_skookum_definition_count() == 82 &&
+    passed &= check(sdie_skookum_definition_count() == 83 &&
                         sdie_skookum_binding_count() == 12 &&
                         sdie_skookum_binding_entry(0) == 372,
                     "C bridge");

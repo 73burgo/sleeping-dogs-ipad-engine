@@ -51,10 +51,32 @@ enum class LiteralKind {
     AudioEvent, // Play_*/play_*/Stop_*/stop_* Wwise event (Teil C)
 };
 
+// Expression-node context of a string literal, from byte
+// patterns verified 24.12.2026 over all 711 binaries / 49,537
+// string literals (FINAL RESET census, docs/FINAL-RESET-
+// CAMPAIGN.md). Node framing: tag u8 + u16 source index +
+// payload; string literal = 0x04 <u16> 0x04 <u32 len> <bytes>.
+// The u16 rises monotonically inside a routine and resets
+// 2,393 times across the corpus (routine boundaries).
+enum class LiteralContext {
+    Other,
+    // Preceded by ff ff ff ff 00 00 / ff ff ff ff 01 /
+    // ff ff ff ff 00: argument of an invocation node (0x0e).
+    InvocationArgument,
+    // Preceded by 05 <u16-1> 00 03 00: first statement of a
+    // 0x05 block node (3,979 occurrences).
+    BlockFirst,
+    // Preceded by a single 0x00/0x01/0x02 byte (argument count
+    // or receiver marker of the enclosing node).
+    AfterCountByte,
+};
+
 struct GamesliceLiteral {
     std::size_t offset = 0; // byte offset inside the binary
     std::string text;
     LiteralKind kind = LiteralKind::Other;
+    std::uint16_t sourceIndex = 0; // u16 in the literal node
+    LiteralContext context = LiteralContext::Other;
 };
 
 struct GamesliceBinary {
@@ -65,6 +87,23 @@ struct GamesliceBinary {
     std::size_t missionKeyCount = 0;
     std::size_t nisPathCount = 0;
     std::size_t audioEventCount = 0; // Play_*/Stop_* literals
+    // Expression census (candidates, NOT an interpreter):
+    std::size_t sourceIndexResets = 0; // routine boundaries
+    std::size_t invocationArgumentCount = 0;
+    std::size_t blockFirstCount = 0;
+    // String literal directly followed by the exact concat/print
+    // operator node 0e <u16> 00 01 47 bf 8a f0 ff ff ff ff
+    // (4,003 of 4,155 0x0e-after-string cases in the corpus).
+    std::size_t concatOperatorCount = 0;
+    // Anchored non-string literal candidates 04 <u16> <kind>
+    // <4-byte payload>: kind 2 = integer, 3 = float32,
+    // 6 = symbol (e.g. 04 <u16> 06 e7 64 a8 e0 in debug-print
+    // routines). Anchored = preceded by 0x00/0x01/0x02 or the
+    // invocation head and followed by a known node tag; still
+    // candidates until the full expression grammar is decoded.
+    std::size_t intLiteralCandidates = 0;
+    std::size_t floatLiteralCandidates = 0;
+    std::size_t symbolLiteralCandidates = 0;
     std::string error;
 };
 
@@ -106,7 +145,7 @@ struct MissionDefinition {
     const char* completeMarker;  // "" if none
 };
 
-// All <mission> definitions from the metagame XML (82; demo/MP
+// All <mission> definitions from the metagame XML (83; demo/MP
 // missions included and named as such, nothing filtered out).
 const MissionDefinition* missionDefinitions(std::size_t& count);
 const MissionDefinition* findMissionDefinition(const char* name);

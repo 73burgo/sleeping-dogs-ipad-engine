@@ -183,6 +183,12 @@ const char* const kDefChildren80[] = {nullptr};
 const char* const kDefRequires80[] = {nullptr};
 const char* const kDefChildren81[] = {"TNB_1_Meeting_Demo", "TNB_2_Brawl_Demo", "TNB_3_Chase_Demo", "TNB_4_Capture_Demo"};
 const char* const kDefRequires81[] = {nullptr};
+// RP_M_SU: replay variant of M_SU found in the FINAL RESET
+// re-audit (83rd <mission> in entry 406, previously missed;
+// plaintext title not stored, no dependency-graph item, Skookum
+// entry not separately identified -- M_SU binary is entry 860).
+const char* const kDefChildren82[] = {"SU1", "SU2", "SU3", "SU4", "SU5", "SU6"};
+const char* const kDefRequires82[] = {nullptr};
 const MissionDefinition kDefinitions[] = {
     {"E_DS", "DemoStart", "$SGTITLE_DEMO_START", kDefChildren0, 1, kDefRequires0, 0, -1, 0u, 0u, 0x00000000u, "Locations-E_DS", ""},
     {"C_R_Start", "RaceStartCase", "$SGTITLE_RACE_CASE_START", kDefChildren1, 2, kDefRequires1, 1, 658, 4u, 20342u, 0x833896EAu, "Locations-C_R_Start", ""},
@@ -266,6 +272,7 @@ const MissionDefinition kDefinitions[] = {
     {"GoSleepBeforeImportantVisitor", "GoSleepBeforeImportantVisitor", "$MISSION_FIRST_SAFEHOUSE_SLEEP", kDefChildren79, 0, kDefRequires79, 1, -1, 0u, 0u, 0x00000000u, "Locations-SFCT-CT", ""},
     {"DemoStartPoint", "DemoStartPoint", "$SGTITLE_DEMO_START_POINT", kDefChildren80, 0, kDefRequires80, 0, -1, 0u, 0u, 0x00000000u, "", ""},
     {"M_TNB_Demo", "TNBMission", "", kDefChildren81, 4, kDefRequires81, 0, -1, 0u, 0u, 0x00000000u, "Locations-TNB_Fail_Spawn", "EndLocations-M_TNB"},
+    {"RP_M_SU", "SUMission", "", kDefChildren82, 6, kDefRequires82, 0, -1, 0u, 0u, 0x00000000u, "Locations-SU_spawn", "EndLocations-M_SU"},
 };
 
 const GamesliceEntryRef kBindEntries0[] = {{372, 13u, 79343u, 0xFF6053B7u, 805u}};
@@ -401,6 +408,8 @@ GamesliceBinary parseGamesliceBinary(const std::uint8_t* data,
     }
     // String-literal nodes: 0x04 <u16> 0x04 <u32 len> <bytes>.
     std::size_t i = 8; // literals never overlap the header
+    bool haveSourceIndex = false;
+    std::uint16_t previousSourceIndex = 0;
     while (i + 8 <= dataSize) {
         if (result.literals.size() >= 200000) {
             result.error = "literal count cap exceeded";
@@ -425,6 +434,78 @@ GamesliceBinary parseGamesliceBinary(const std::uint8_t* data,
                         reinterpret_cast<const char*>(data + i + 8),
                         length);
                     literal.kind = classifyLiteral(literal.text);
+                    literal.sourceIndex = static_cast<std::uint16_t>(
+                        data[i + 1] |
+                        (static_cast<std::uint16_t>(data[i + 2])
+                         << 8U));
+                    if (haveSourceIndex &&
+                        literal.sourceIndex < previousSourceIndex) {
+                        ++result.sourceIndexResets;
+                    }
+                    haveSourceIndex = true;
+                    previousSourceIndex = literal.sourceIndex;
+                    // Context patterns (corpus-verified, see
+                    // header): invocation head, 0x05 block start,
+                    // or a single count/receiver byte.
+                    const auto byteAt = [&](std::size_t pos) {
+                        return pos < dataSize ? data[pos]
+                                              : std::uint8_t{0};
+                    };
+                    if (i >= 6 && byteAt(i - 6) == 0xFF &&
+                        byteAt(i - 5) == 0xFF &&
+                        byteAt(i - 4) == 0xFF &&
+                        byteAt(i - 3) == 0xFF &&
+                        byteAt(i - 2) == 0x00 &&
+                        byteAt(i - 1) == 0x00) {
+                        literal.context =
+                            LiteralContext::InvocationArgument;
+                    } else if (i >= 5 && byteAt(i - 5) == 0xFF &&
+                               byteAt(i - 4) == 0xFF &&
+                               byteAt(i - 3) == 0xFF &&
+                               byteAt(i - 2) == 0xFF &&
+                               (byteAt(i - 1) == 0x00 ||
+                                byteAt(i - 1) == 0x01)) {
+                        literal.context =
+                            LiteralContext::InvocationArgument;
+                    } else if (i >= 6 && byteAt(i - 6) == 0x05 &&
+                               static_cast<std::uint16_t>(
+                                   byteAt(i - 5) |
+                                   (static_cast<std::uint16_t>(
+                                        byteAt(i - 4))
+                                    << 8U)) ==
+                                   static_cast<std::uint16_t>(
+                                       literal.sourceIndex - 1) &&
+                               byteAt(i - 3) == 0x00 &&
+                               byteAt(i - 2) == 0x03 &&
+                               byteAt(i - 1) == 0x00) {
+                        literal.context = LiteralContext::BlockFirst;
+                    } else if (i >= 1 && byteAt(i - 1) <= 0x02) {
+                        literal.context =
+                            LiteralContext::AfterCountByte;
+                    }
+                    if (literal.context ==
+                        LiteralContext::InvocationArgument) {
+                        ++result.invocationArgumentCount;
+                    } else if (literal.context ==
+                               LiteralContext::BlockFirst) {
+                        ++result.blockFirstCount;
+                    }
+                    // Concat/print operator node right after the
+                    // string: 0e <u16> 00 01 47 bf 8a f0 ff ff ff ff
+                    const std::size_t end = i + 8 + length;
+                    if (end + 13 <= dataSize && data[end] == 0x0E &&
+                        data[end + 3] == 0x00 &&
+                        data[end + 4] == 0x01 &&
+                        data[end + 5] == 0x47 &&
+                        data[end + 6] == 0xBF &&
+                        data[end + 7] == 0x8A &&
+                        data[end + 8] == 0xF0 &&
+                        data[end + 9] == 0xFF &&
+                        data[end + 10] == 0xFF &&
+                        data[end + 11] == 0xFF &&
+                        data[end + 12] == 0xFF) {
+                        ++result.concatOperatorCount;
+                    }
                     if (literal.kind == LiteralKind::MissionKey) {
                         ++result.missionKeyCount;
                     } else if (literal.kind == LiteralKind::NisPath) {
@@ -440,6 +521,45 @@ GamesliceBinary parseGamesliceBinary(const std::uint8_t* data,
             }
         }
         ++i;
+    }
+    // Anchored non-string literal candidates (kind 2/3/6). A
+    // candidate must sit outside every string-literal span, be
+    // preceded by a count byte or the invocation head, and be
+    // followed by a known expression tag. Candidates only --
+    // the full expression grammar is not decoded yet.
+    std::size_t spanIndex = 0;
+    for (std::size_t pos = 8; pos + 8 < dataSize; ++pos) {
+        while (spanIndex < result.literals.size() &&
+               result.literals[spanIndex].offset +
+                       8 + result.literals[spanIndex].text.size() <=
+                   pos) {
+            ++spanIndex;
+        }
+        if (spanIndex < result.literals.size() &&
+            pos >= result.literals[spanIndex].offset &&
+            pos < result.literals[spanIndex].offset + 8 +
+                      result.literals[spanIndex].text.size()) {
+            continue;
+        }
+        if (data[pos] != 0x04) continue;
+        const std::uint8_t kind = data[pos + 3];
+        if (kind != 2 && kind != 3 && kind != 6) continue;
+        const std::uint8_t after = data[pos + 8];
+        if (!(after <= 0x06 || after == 0x0E)) continue;
+        const bool anchored =
+            data[pos - 1] <= 0x02 ||
+            (pos >= 5 && data[pos - 5] == 0xFF &&
+             data[pos - 4] == 0xFF && data[pos - 3] == 0xFF &&
+             data[pos - 2] == 0xFF);
+        if (!anchored) continue;
+        if (kind == 2) {
+            ++result.intLiteralCandidates;
+        } else if (kind == 3) {
+            ++result.floatLiteralCandidates;
+        } else {
+            ++result.symbolLiteralCandidates;
+        }
+        pos += 7; // skip payload; loop adds the last step
     }
     result.valid = true;
     return result;
@@ -518,8 +638,8 @@ bool validateCatalog() {
                 return false;
             }
         }
-        // Three definitions carry no title in the XML
-        // (M_CALIBRATE, SafehouseSleep, M_TNB_Demo); a non-empty
+        // Four definitions carry no $-title in the XML
+        // (M_CALIBRATE, SafehouseSleep, M_TNB_Demo, RP_M_SU); a non-empty
         // title must be a $-key.
         if (def.titleKey == nullptr ||
             (def.titleKey[0] != '\0' && def.titleKey[0] != '$')) {

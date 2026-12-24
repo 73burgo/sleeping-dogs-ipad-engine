@@ -54,6 +54,26 @@ private func sdieRoadSample(_ laneId: Int32, _ distance: Float,
 @_silgen_name("sdie_road_nearest")
 private func sdieRoadNearest(_ x: Float, _ y: Float,
                              _ maxDist: Float, _ seed: Int32) -> Int32
+// FINAL RESET: original topology + pedestrian-lane class.
+@_silgen_name("sdie_road_nearest_ex")
+private func sdieRoadNearestEx(_ x: Float, _ y: Float,
+                               _ maxDist: Float, _ seed: Int32,
+                               _ pedestrianOnly: Int32,
+                               _ out: UnsafeMutablePointer<Float>?)
+    -> Int32
+@_silgen_name("sdie_road_pick_successor")
+private func sdieRoadPickSuccessor(_ laneId: Int32, _ seed: Int32,
+                                   _ pedestrianOnly: Int32) -> Int32
+@_silgen_name("sdie_road_lanes_near")
+private func sdieRoadLanesNear(_ x: Float, _ y: Float,
+                               _ radius: Float,
+                               _ pedestrianOnly: Int32,
+                               _ out: UnsafeMutablePointer<Int32>?,
+                               _ maxOut: Int32) -> Int32
+@_silgen_name("sdie_road_lane_info")
+private func sdieRoadLaneInfo(_ laneId: Int32,
+                              _ out: UnsafeMutablePointer<Float>?)
+    -> Int32
 
 // Vehicle physics bridge (engine/core/src/VehiclePhysics.cpp, 2.4.0;
 // per-class handling table decoded from Global.big, 2.5.0).
@@ -98,6 +118,10 @@ private func sdieCrowdConfigure(_ densityPer100m: Float,
 private func sdieCrowdBeginSegments()
 @_silgen_name("sdie_crowd_add_segment")
 private func sdieCrowdAddSegment(
+    _ ax: Float, _ ay: Float, _ bx: Float, _ by: Float,
+    _ z: Float, _ width: Float, _ kind: Int32) -> Int32
+@_silgen_name("sdie_crowd_add_segment_directed")
+private func sdieCrowdAddSegmentDirected(
     _ ax: Float, _ ay: Float, _ bx: Float, _ by: Float,
     _ z: Float, _ width: Float, _ kind: Int32) -> Int32
 @_silgen_name("sdie_crowd_step")
@@ -174,6 +198,17 @@ final class PlayableInputModel: ObservableObject {
     @Published var cameraDistance: Float = 4.3
     @Published var framesPerSecond: Double = 0
     @Published var renderScale: Double = 1
+    /// Honest frame times (FINAL RESET): average/worst frame
+    /// time in ms and 1% low FPS over the last 240 frames.
+    /// Average FPS alone hides hitches; these are what a
+    /// "60 FPS" claim has to be judged by.
+    @Published var frameTimeMilliseconds: Double = 0
+    @Published var worstFrameTimeMilliseconds: Double = 0
+    @Published var onePercentLowFramesPerSecond: Double = 0
+    /// Map / HUD editor / dev menu / main menu open: gameplay
+    /// update is paused (the world must not run on behind a
+    /// full-screen overlay), rendering continues.
+    @Published var isOverlayPaused = false
     @Published var playerPosition = SIMD3<Float>(0, 0, 12)
     @Published var infoText = "Hong Kong bei Nacht. Erkunde die Stadt, Wei."
     @Published var nearbyText = ""
@@ -360,7 +395,14 @@ struct PlayableGameView: UIViewRepresentable {
             }
         }
         private var groundY: Float = 0
+        // Spawn clearance (FINAL RESET): district spawns were
+        // verified for density, not clearance - Night Market
+        // spawn sits inside a market-stall AABB, Ferry Terminal
+        // inside bench/palm/bush AABBs (offline instance audit).
+        private var spawnValidationPending = true
+        private var spawnAnchor = SIMD3<Float>(0, 0, 0)
         private var lastPlanGamePos = SIMD2<Float>(1e9, 1e9)
+        private var lastStreamRetryAt: Float = -10
         private var lastDistrictRequest = 0
         private var districtIndex = 0
         /// District spawns in game coordinates (x, y ground, z up),
@@ -535,7 +577,6 @@ struct PlayableGameView: UIViewRepresentable {
         private var dodgeUntil: Float = -10
         private var dodgeDirection = SIMD2<Float>(0, 1)
         private var wasDodgePressed = false
-        private var lockTargetIndex: Int?
         // Enemy combat (2.1.0): three thugs with the C++ state
         // machine (approach/circle/telegraph/strike/recover/
         // hit-stun/KO) and real THG_*/STR_Reac_*/GRD_KO_* clips.
@@ -569,7 +610,7 @@ struct PlayableGameView: UIViewRepresentable {
         // lanes (left-hand traffic, segment speed limits).
         private var roadLoaded = false
         private var roadChunkKey = 0
-        private var laneCars: [(lane: Int, dist: Float, speed: Float)] = []
+        private var laneCars: [(lane: Int, dist: Float, speed: Float, lap: Int)] = []
         private var sceneActivated = false
         /// Game-space origin (x, y ground, z up) at the market spawn;
         /// render space is relative to it: (x, z-up, -y). Verified
@@ -583,7 +624,6 @@ struct PlayableGameView: UIViewRepresentable {
         private var elapsed: Float = 0
         private var punchTime: Float = -10
         private var wasPunchPressed = false
-        private var npcKnockback: [Float] = [0, 0, 0, 0]
         private var carZ: Float = -34
         private var vertexBuffers: [MTLBuffer] = []
         private var bufferIndex = 0
@@ -591,6 +631,11 @@ struct PlayableGameView: UIViewRepresentable {
         private var lastTime: CFTimeInterval = 0
         private var frameCount = 0
         private var fpsAccumulator: Double = 0
+        /// Ring of recent frame times (seconds) for worst /
+        /// 1% low; totalFrameCount never resets (shadow
+        /// half-rate parity used the resetting frameCount).
+        private var frameTimeRing: [Double] = []
+        private var totalFrameCount = 0
         private var lastInfoText = ""
         private var infoTextSince: Float = 0
         private var currentScale: CGFloat = 1
@@ -627,14 +672,11 @@ struct PlayableGameView: UIViewRepresentable {
         private var hasHavokAnimation: Bool {
             skeletonChunk != nil && animationChunks[animClip] != nil
         }
-        private var npcFlee: [Float] = [0, 0, 0, 0]
-        private var npcFleeDir: [SIMD2<Float>] = Array(repeating: SIMD2(1, 0), count: 4)
-        private var npcFleeOffset: [SIMD2<Float>] = Array(repeating: SIMD2(0, 0), count: 4)
         // Crowd rendering (2.5.0): peds simulated by the C++
         // TrueCrowd module, read back per frame in render space
         // and sorted nearest-first for the distance render caps.
-        // The 4 legacy loop NPCs above stay as the fallback when
-        // no crowd is resident (no segments / no NPC meshes).
+        // No crowd resident = no ambient NPCs (FINAL RESET: the
+        // 4 legacy loop NPCs on invented paths are gone).
         private struct CrowdPed {
             var pos = SIMD3<Float>(0, 0, 0) // render space
             var heading: Float = 0 // game space atan2(dx, dy)
@@ -649,7 +691,6 @@ struct PlayableGameView: UIViewRepresentable {
         private var crowdSegmentsReady = false
         private var crowdRoadWasLoaded = false
         private var crowdResetPending = true
-        private var crowdSeedUntil: Float = -10
         /// Flattened threat rows [kind, x, y, vx, vy, radius]
         /// queued by combat events, consumed by updateCrowd.
         private var crowdThreatPulse: [Float] = []
@@ -2256,6 +2297,8 @@ struct PlayableGameView: UIViewRepresentable {
             if sceneActive && !sceneActivated {
                 sceneActivated = true
                 player = SIMD3(0, 0, 0)
+                spawnValidationPending = true
+                spawnAnchor = player
                 // Spawn looks south-west down the market street
                 // (stalls west, render z +5..+30); the default yaw
                 // faced a storefront wall 7 m ahead. Verified in
@@ -2507,8 +2550,12 @@ struct PlayableGameView: UIViewRepresentable {
                 lodBySceneKey["\(scene.entryIndex)#\(scene.name)"] =
                     catalogLod[index]
             }
+            // Unknown under catalog streaming = culled, not
+            // near: defaulting to 0 rendered extracted scenes
+            // the catalog planner never activated (double
+            // placement over the streamed cell).
             let synced = allScenes.map {
-                lodBySceneKey["\($0.entryIndex)#\($0.name)"] ?? 0
+                lodBySceneKey["\($0.entryIndex)#\($0.name)"] ?? 3
             }
             if synced != sceneLod {
                 sceneLod = synced
@@ -2834,27 +2881,13 @@ struct PlayableGameView: UIViewRepresentable {
 
         private func sceneBoxes() -> [Box] {
             if sceneActive {
-                // Safety floor under the original geo ground. 2.5
-                // fix: tint was 0.20 over already-dark asphalt, so
-                // wherever geo had not streamed (or was culled)
-                // the Night Market floor was a smooth near-black
-                // blue slab - Burhan's 2.4 screenshot. Now full
-                // asphalt brightness, finer UV detail, only
-                // 0.18 m down so holes read as street, not a pit.
-                let roadTex = namedTexture(
-                    ["RDS_ASPHALT001_D", "SWK_MARKETROAD001_D",
-                     "TRN_STREETGRND003_D", "ASPHALTROUGH002_D"],
-                    procedural: "asphalt")
-                // Top at groundY-0.06: plugs streaming holes at
-                // street level (was -0.35, Wei floated over a
-                // pit) while staying below real geo.
-                let floorCenter = SIMD3(
-                    (player.x / 20).rounded() * 20, groundY - 0.31,
-                    (player.z / 20).rounded() * 20)
-                return [Box(center: floorCenter,
-                            size: SIMD3(220, 0.5, 220), texture: roadTex,
-                            color: SIMD4(1.05, 1.05, 1.08, 1), solid: false,
-                            uvScale: 64)]
+                // FINAL RESET: no safety floor. The old 220 m
+                // asphalt plate under Wei plugged streaming
+                // holes with invented geometry - exactly the
+                // empty slab Burhan rejected. Ground is the
+                // original geo placement only; a hole now reads
+                // as a streaming bug to fix, not as street.
+                return []
             }
             let proceduralCycle = ["brick", "plaster", "concrete", "tile",
                                    "shutter", "wood", "facade"]
@@ -3261,12 +3294,16 @@ struct PlayableGameView: UIViewRepresentable {
             // does not saturate at district heights. NaN in
             // the cache is a negative entry: off-geometry
             // queries used to rescan the grid every frame.
+            // Reference bucket at 0.05 m: the old 0.5 m bucket
+            // reused a result computed with a different
+            // step-up window (surface up to 0.5 m too high/low
+            // at bucket edges = kerb pop / sink).
             let cacheKey = ((Int(min(7000, max(-7000,
                                 floor(x * 2)))) + 8192) * 16384 +
                             (Int(min(7000, max(-7000,
-                                floor(z * 2)))) + 8192)) * 1024 +
-                min(1023, max(0, Int(
-                    (min(255, max(-256, referenceY)) + 256) * 2)))
+                                floor(z * 2)))) + 8192)) * 16384 +
+                min(16383, max(0, Int(
+                    (min(255, max(-256, referenceY)) + 256) * 20)))
             if let cached = groundHeightCache[cacheKey] {
                 return cached.isNaN ? nil : cached
             }
@@ -3392,15 +3429,16 @@ struct PlayableGameView: UIViewRepresentable {
                 for index in triangleIndices {
                     let tri = collisionTriangles[index]
                     guard tri.solid else { continue }
-                    // Wide steep panels are canopy/awning/
-                    // facade sheets; their AABB (if solid)
-                    // already blocks. Narrow triangles are
-                    // trunks, counters, railings.
-                    let spanX = max(tri.a.x, tri.b.x, tri.c.x) -
-                        min(tri.a.x, tri.b.x, tri.c.x)
-                    let spanZ = max(tri.a.z, tri.b.z, tri.c.z) -
-                        min(tri.a.z, tri.b.z, tri.c.z)
-                    if spanX > 2.5 && spanZ > 2.5 { continue }
+                    // Wide steep triangles are merged-geo
+                    // facades: geo instances get no wall AABB
+                    // (their box spans whole blocks), so these
+                    // triangles are the only thing stopping Wei
+                    // walking through geo buildings. The old
+                    // span>2.5 skip removed exactly them.
+                    // Canopy/awning sheets are already non-solid
+                    // by name classification; the inside-exit
+                    // below is capped at 2 m so a huge facade
+                    // can never teleport Wei across a building.
                     let minY = min(tri.a.y, tri.b.y, tri.c.y)
                     let maxY = max(tri.a.y, tri.b.y, tri.c.y)
                     if maxY <= pos.y + 0.5 || minY >= pos.y + 1.7 {
@@ -3509,28 +3547,58 @@ struct PlayableGameView: UIViewRepresentable {
             return pos
         }
 
-        private func npcPosition(_ index: Int) -> SIMD3<Float> {
-            // Deterministic sidewalk loops.
-            let speed: Float = 1.1 + Float(index) * 0.23
-            let phase = elapsed * speed + Float(index) * 17
-            // In the Night Market the street corridor around the
-            // spawn is only a few metres wide; the old +-6.8 m
-            // sidewalk loop put NPCs inside stalls/buildings.
-            let span: Float = (index >= 2 && npcFlee[index] <= 0)
-                ? 0.001 : (sceneActive ? 28 : 72)
-            let t = phase.truncatingRemainder(dividingBy: span * 2)
-            let z = t < span ? -span / 2 + t : span / 2 - (t - span)
-            let x: Float = sceneActive
-                ? (index % 2 == 0 ? -1.8 : 1.8)
-                : (index % 2 == 0 ? -6.8 : 6.8)
-            let nx = x + npcKnockback[index] + npcFleeOffset[index].x
-            let nz = z + npcFleeOffset[index].y
-            // NPCs stand on the real ground too (2.0.0).
-            let ny = sceneActive
-                ? (groundHeightAt(x: nx, z: nz,
-                                  referenceY: player.y) ?? groundY)
-                : 0
-            return SIMD3(nx, ny, nz)
+        /// Capsule at `pos` touches no solid box/triangle and
+        /// stands on real ground geometry.
+        private func capsuleClear(_ pos: SIMD3<Float>) -> Bool {
+            guard groundHeightAt(x: pos.x, z: pos.z,
+                                 referenceY: pos.y) != nil
+            else { return false }
+            let resolved = resolveCollisions(pos, radius: 0.38)
+            return simd_length(SIMD2(resolved.x - pos.x,
+                                     resolved.z - pos.z)) < 0.01
+        }
+
+        /// Deterministic nearest-clear-point search around the
+        /// spawn: spiral rings, first candidate with real
+        /// ground at street level and a clear capsule wins.
+        /// Runs after collision rebuilds until the spawn is
+        /// proven clear; never invents a position far away
+        /// (12 m cap, then keeps the spawn and stops trying).
+        private func validateSpawnClearance() {
+            guard sceneActive, spawnValidationPending,
+                  !collisionBoxes.isEmpty ||
+                    !collisionTriangles.isEmpty else { return }
+            if capsuleClear(player) {
+                spawnAnchor = player
+                spawnValidationPending = false
+                return
+            }
+            var ring: Float = 0.5
+            while ring <= 12 {
+                for step in 0..<16 {
+                    let angle = Float(step) / 16 * 2 * Float.pi +
+                        ring * 0.37
+                    let x = player.x + cos(angle) * ring
+                    let z = player.z + sin(angle) * ring
+                    guard let y = groundHeightAt(
+                        x: x, z: z, referenceY: player.y),
+                        abs(y - player.y) <= 1.5 else { continue }
+                    let candidate = SIMD3<Float>(x, y, z)
+                    if capsuleClear(candidate) {
+                        player = candidate
+                        groundY = y
+                        velocityY = 0
+                        cameraTargetSmooth =
+                            SIMD3(x, y + 1.55, z)
+                        spawnAnchor = candidate
+                        spawnValidationPending = false
+                        return
+                    }
+                }
+                ring += 0.5
+            }
+            spawnAnchor = player
+            spawnValidationPending = false
         }
 
         // MARK: - Crowd (2.5.0 TrueCrowd rendering integration)
@@ -3539,49 +3607,28 @@ struct PlayableGameView: UIViewRepresentable {
         /// corridor around it carries the densest crowd.
         private static let crowdMarketSpawn = SIMD2<Float>(1039, -240)
 
-        /// Walk segments for the C++ crowd, derived from real
-        /// city data: Night Market lanes along the verified
-        /// market corridor (render x -1.8/0/1.8, the same lanes
-        /// the legacy NPC loops used, plus cross lanes), and
-        /// sidewalk lines offset from the original RoadNetwork
-        /// traffic lanes around Wei (both kerbs, successor lanes
-        /// followed). Falls back to the legacy NPC corridor when
-        /// neither source yields segments. Rebuilt when Wei moves
-        /// 45 m from the anchor; peds survive the swap (Rejoin).
+        /// Walk segments for the C++ crowd: ONLY original
+        /// RoadNetwork pedestrian lanes (speed-0 segments plus
+        /// the intersection lanes connecting them, verified on
+        /// Game.big entry 569: 140 segment lanes, 454 with
+        /// connectors, Night Market loop included). Each lane
+        /// spline is sampled into directed pieces (a -> b is
+        /// the original lane direction; the C++ crowd never
+        /// walks them backwards). Where the original data has
+        /// no pedestrian lane (most districts), the crowd is
+        /// honestly inert: no invented market corridor, no
+        /// kerb-offset lines, no legacy loop. Rebuilt when Wei
+        /// moves 45 m from the anchor; peds survive the swap
+        /// (Rejoin).
         private func rebuildCrowdSegments(gamePos: SIMD2<Float>) {
             sdieCrowdBeginSegments()
             var added = 0
-            func add(_ a: SIMD2<Float>, _ b: SIMD2<Float>,
-                     _ z: Float, _ width: Float, _ kind: Int32) {
-                if added < 240 &&
-                    sdieCrowdAddSegment(a.x, a.y, b.x, b.y,
-                                        z, width, kind) >= 0 {
-                    added += 1
-                }
-            }
-            // Night Market lanes (absolute game coordinates).
-            if simd_length(gamePos - Self.crowdMarketSpawn) < 115 {
-                let origin = Self.crowdMarketSpawn
-                func marketPoint(_ renderX: Float,
-                                 _ renderZ: Float) -> SIMD2<Float> {
-                    SIMD2(origin.x + renderX, origin.y - renderZ)
-                }
-                for laneX: Float in [-1.8, 0, 1.8] {
-                    var z: Float = -34
-                    while z < 34 {
-                        add(marketPoint(laneX, z),
-                            marketPoint(laneX, z + 17),
-                            16.1, laneX == 0 ? 3.2 : 2.4, 2)
-                        z += 17
-                    }
-                }
-                for crossZ: Float in [-24, -8, 8, 24] {
-                    add(marketPoint(-3.2, crossZ),
-                        marketPoint(3.2, crossZ), 16.1, 2.4, 2)
-                }
-            }
-            // Sidewalks from the original traffic lanes.
             if roadLoaded {
+                var laneIds = [Int32](repeating: -1, count: 48)
+                let laneCount = laneIds.withUnsafeMutableBufferPointer {
+                    sdieRoadLanesNear(gamePos.x, gamePos.y, 105, 1,
+                                      $0.baseAddress, 48)
+                }
                 func laneSample(_ lane: Int,
                                 _ dist: Float) -> [Float]? {
                     var out = [Float](repeating: 0, count: 7)
@@ -3591,84 +3638,60 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                     return ok == 1 ? out : nil
                 }
-                var queue: [Int] = []
-                for seed in stride(from: 0, to: 48, by: 3) {
-                    let lane = sdieRoadNearest(
-                        gamePos.x, gamePos.y, 150, Int32(seed))
-                    if lane >= 0 && !queue.contains(Int(lane)) {
-                        queue.append(Int(lane))
+                for index in 0..<max(0, Int(laneCount)) {
+                    let lane = Int(laneIds[index])
+                    guard lane >= 0,
+                          let first = laneSample(lane, 0)
+                    else { continue }
+                    var info = [Float](repeating: 0, count: 7)
+                    let infoOk = info.withUnsafeMutableBufferPointer {
+                        sdieRoadLaneInfo(Int32(lane), $0.baseAddress)
                     }
-                    if queue.count >= 10 { break }
-                }
-                var visited = Set<Int>()
-                var processed = 0
-                while processed < queue.count && processed < 24 &&
-                        added < 240 {
-                    let lane = queue[processed]
-                    processed += 1
-                    if visited.contains(lane) { continue }
-                    visited.insert(lane)
-                    guard let first = laneSample(lane, 0) else {
-                        continue
-                    }
+                    // Intersection connector = crossing pace,
+                    // pedestrian segment = market pace.
+                    let kind: Int32 =
+                        infoOk == 1 && info[6] > 0.5 ? 3 : 2
                     let length = first[4]
-                    let successor = Int(first[6])
-                    if successor >= 0 && queue.count < 24 &&
-                        !visited.contains(successor) {
-                        queue.append(successor)
-                    }
-                    // Sample the lane every ~14 m; peds walk the
-                    // kerb lines 4.3 m either side of the lane.
-                    var prevLeft: (SIMD2<Float>, Float)?
-                    var prevRight: (SIMD2<Float>, Float)?
-                    var dist: Float = 0
-                    while dist <= length {
-                        guard let sample = laneSample(lane, dist)
+                    var prev: [Float]? = first
+                    var dist: Float = 12
+                    while added < 240 {
+                        let at = min(dist, length)
+                        guard let sample = laneSample(lane, at)
                         else { break }
-                        let point = SIMD2<Float>(sample[0], sample[1])
-                        if simd_length(point - gamePos) > 105 {
-                            prevLeft = nil
-                            prevRight = nil
-                        } else {
-                            let heading = sample[3]
-                            let perp = SIMD2<Float>(cos(heading),
-                                                    -sin(heading))
-                            let left = point + perp * 4.3
-                            let right = point - perp * 4.3
-                            if let prev = prevLeft {
-                                add(prev.0, left,
-                                    (prev.1 + sample[2]) / 2, 2.6, 1)
+                        if let prev {
+                            let a = SIMD2<Float>(prev[0], prev[1])
+                            let b = SIMD2<Float>(sample[0], sample[1])
+                            let mid = (a + b) / 2
+                            if simd_length(mid - gamePos) <= 75 &&
+                                simd_length(b - a) >= 1.0 &&
+                                sdieCrowdAddSegmentDirected(
+                                    a.x, a.y, b.x, b.y,
+                                    (prev[2] + sample[2]) / 2,
+                                    1.2, kind) >= 0 {
+                                added += 1
                             }
-                            if let prev = prevRight {
-                                add(prev.0, right,
-                                    (prev.1 + sample[2]) / 2, 2.6, 1)
-                            }
-                            prevLeft = (left, sample[2])
-                            prevRight = (right, sample[2])
                         }
-                        dist += 14
+                        prev = sample
+                        if at >= length { break }
+                        dist += 12
                     }
-                }
-            }
-            // Fallback: legacy NPC corridor around Wei.
-            if added == 0 {
-                let z = sceneOrigin.z + player.y
-                let offsets: [Float] = sceneActive
-                    ? [-1.8, 1.8] : [-6.8, 6.8]
-                for offset in offsets {
-                    add(SIMD2(gamePos.x + offset, gamePos.y + 34),
-                        SIMD2(gamePos.x + offset, gamePos.y - 34),
-                        z, 2.6, sceneActive ? 2 : 0)
+                    if added >= 240 { break }
                 }
             }
             crowdAnchor = gamePos
-            crowdSegmentsReady = added > 0
-            if crowdPeds.isEmpty {
-                // Seed fill: allow closer spawns for the first
-                // seconds so the market is already alive when
-                // Wei arrives, then restore no-pop-in distance.
-                crowdSeedUntil = elapsed + 2.5
+            // Built for this anchor even when empty: otherwise
+            // updateCrowd rebuilt (and rescanned lanes) every
+            // frame in districts without pedestrian lanes.
+            crowdSegmentsReady = true
+            if added == 0 {
+                // No original pedestrian lane here: clear any
+                // peds carried over from the last district
+                // instead of leaving them standing in the road.
+                sdieCrowdReset(0x5D1E_2501, 64)
+                crowdPeds = []
             }
+            // No seed fill: peds spawn in the 16-55 m annulus
+            // only, never pop in beside Wei.
         }
 
         /// Step the C++ crowd with this frame's threats (combat
@@ -3690,13 +3713,13 @@ struct PlayableGameView: UIViewRepresentable {
                 rebuildCrowdSegments(gamePos: gamePos)
             }
             crowdRoadWasLoaded = roadLoaded
-            // TrueCrowd density: packed at the market, ordinary
-            // sidewalk flow elsewhere; seed fill spawns closer.
+            // Density is a frame-budget target, not original
+            // TrueCrowd data (unproven); placement/direction
+            // are original pedestrian lanes only.
             let nearMarket =
                 simd_length(gamePos - Self.crowdMarketSpawn) < 75
             sdieCrowdConfigure(nearMarket ? 13 : 11,
-                               nearMarket ? 3.8 : 3.2,
-                               elapsed < crowdSeedUntil ? 6 : 16)
+                               nearMarket ? 3.8 : 3.2, 16)
             var threats = crowdThreatPulse
             crowdThreatPulse = []
             func vehicleThreat(pos: SIMD3<Float>, yaw: Float,
@@ -3777,6 +3800,8 @@ struct PlayableGameView: UIViewRepresentable {
                 sceneOrigin = spawn.pos
                 groundY = 0
                 player = SIMD3(0, 0, 0)
+                spawnValidationPending = true
+                spawnAnchor = player
                 driveCar = SIMD3(5, 0, 12)
                 trafficCars = []
                 laneCars = []
@@ -3818,28 +3843,82 @@ struct PlayableGameView: UIViewRepresentable {
                         lastStaticRebuildGamePos) > 30 {
                     staticDirty = true
                 }
+                // Failed entry decodes retry after 30 s, but
+                // replans only happened on 25 m movement or
+                // queue drain: standing still over a failed
+                // cell left a permanent hole. Periodic replan
+                // while failures are outstanding.
+                if catalogStreamingActive &&
+                    !failedEntryUntil.isEmpty &&
+                    elapsed - lastStreamRetryAt > 5 {
+                    lastStreamRetryAt = elapsed
+                    replanStreaming(force: true)
+                }
             }
             carZ += dt * 11
             if carZ > 52 { carZ = -52 }
-            // Lane traffic (2.1.0): cars drive the original
-            // RoadNetwork lanes around Wei (left-hand traffic,
-            // segment speed limits, successor lanes at junctions).
-            // Speed-0 pedestrian segments (Night Market) excluded
-            // by the parser's drivable-lane pick.
+            // Lane traffic: cars drive ONLY original RoadNetwork
+            // lanes (left-hand traffic, segment speed limits,
+            // original directed topology at junctions incl. turn
+            // choices). No RoadNetwork chunk -> no traffic at
+            // all; the old straight-line fallback cars beside
+            // Wei were invented and are gone. Car count is a
+            // frame budget, not original density (segment
+            // density fields are exposed but unproven).
             if sceneActive && roadLoaded {
                 let gamePos = playerGamePosition()
+                func spawnLaneCar(_ index: Int)
+                    -> (lane: Int, dist: Float, speed: Float,
+                        lap: Int)? {
+                    // Nearest drivable spline point, then offset
+                    // along the lane so the car never pops in
+                    // beside Wei or at a distant lane start.
+                    for attempt in 0..<8 {
+                        var pick = [Float](repeating: 0, count: 3)
+                        let lane = pick.withUnsafeMutableBufferPointer {
+                            sdieRoadNearestEx(
+                                gamePos.x, gamePos.y, 260,
+                                Int32(index * 7 + attempt * 13 + 1),
+                                0, $0.baseAddress)
+                        }
+                        guard lane >= 0 else { return nil }
+                        if laneCars.contains(where: {
+                            $0.lane == Int(lane)
+                        }) { continue }
+                        var info = [Float](repeating: 0, count: 7)
+                        let infoOk =
+                            info.withUnsafeMutableBufferPointer {
+                                sdieRoadLaneInfo(lane, $0.baseAddress)
+                            }
+                        guard infoOk == 1, info[0] > 0,
+                              info[2] < 0.5 else { continue }
+                        let length = info[1]
+                        let along = pick[1]
+                        let offset = Float(45 + index * 9)
+                        var dist = index % 2 == 0
+                            ? along + offset : along - offset
+                        if dist < 0 || dist > length {
+                            dist = index % 2 == 0
+                                ? along - offset : along + offset
+                        }
+                        guard dist >= 0, dist <= length else {
+                            continue
+                        }
+                        return (lane: Int(lane), dist: dist,
+                                speed: info[0] * 0.7, lap: 0)
+                    }
+                    return nil
+                }
                 if laneCars.isEmpty {
                     for i in 0..<6 {
-                        let lane = sdieRoadNearest(
-                            gamePos.x, gamePos.y, 260, Int32(i * 7 + 1))
-                        if lane >= 0 {
-                            laneCars.append((lane: Int(lane),
-                                             dist: Float(i) * 17,
-                                             speed: 8))
+                        if let car = spawnLaneCar(i) {
+                            laneCars.append(car)
                         }
                     }
                 }
                 trafficCars = []
+                var survivors: [(lane: Int, dist: Float,
+                                 speed: Float, lap: Int)] = []
                 for i in laneCars.indices {
                     var car = laneCars[i]
                     var out = [Float](repeating: 0, count: 7)
@@ -3847,74 +3926,79 @@ struct PlayableGameView: UIViewRepresentable {
                         sdieRoadSample(Int32(car.lane), car.dist,
                                        $0.baseAddress)
                     }
-                    if ok == 0 {
-                        car.lane = Int(sdieRoadNearest(
-                            gamePos.x, gamePos.y, 260, Int32(i * 13 + 3)))
-                        car.dist = 0
-                        laneCars[i] = car
-                        continue
+                    // Speed 0 = pedestrian lane: traffic must
+                    // never be here; despawn instead of the old
+                    // invented 4 m/s floor through the market.
+                    guard ok == 1, out[5] > 0 else { continue }
+                    var limit = out[5]
+                    // Headway: same-lane car ahead caps speed so
+                    // the fleet cannot overlap/merge through
+                    // each other at junctions.
+                    for other in laneCars where other.lane == car.lane
+                        && other.dist > car.dist {
+                        let gap = other.dist - car.dist
+                        if gap < 10 {
+                            limit = min(limit, other.speed *
+                                max(0, (gap - 5) / 5))
+                        }
                     }
-                    let limit = max(out[5], 4)
                     car.speed += (limit - car.speed) * min(1, dt)
                     car.dist += car.speed * dt
                     if car.dist >= out[4] {
-                        let successor = Int(out[6])
+                        car.lap += 1
+                        let successor = sdieRoadPickSuccessor(
+                            Int32(car.lane),
+                            Int32(i * 31 + car.lap * 7), 0)
                         if successor >= 0 {
-                            car.lane = successor
+                            car.lane = Int(successor)
                             car.dist = 0
+                        } else if let respawn = spawnLaneCar(i) {
+                            car = respawn
                         } else {
-                            car.lane = Int(sdieRoadNearest(
-                                gamePos.x, gamePos.y, 260,
-                                Int32(i * 29 + 5)))
-                            car.dist = 0
+                            continue
                         }
+                        survivors.append(car)
+                        continue
                     }
-                    // Game (x, y, z-up) -> render relative to origin.
                     let render = SIMD3<Float>(
                         out[0] - sceneOrigin.x,
                         out[2] - sceneOrigin.z,
                         -(out[1] - sceneOrigin.y))
                     if simd_length(SIMD2(render.x - player.x,
                                          render.z - player.z)) > 190 {
-                        car.lane = Int(sdieRoadNearest(
-                            gamePos.x, gamePos.y, 220,
-                            Int32(i * 41 + Int(elapsed) % 97)))
-                        car.dist = 0
-                    } else {
-                        trafficCars.append((
-                            pos: render, yaw: Float.pi - out[3],
-                            speed: car.speed))
+                        if let respawn = spawnLaneCar(i) {
+                            survivors.append(respawn)
+                        }
+                        continue
                     }
-                    laneCars[i] = car
+                    trafficCars.append((
+                        pos: render, yaw: Float.pi - out[3],
+                        speed: car.speed))
+                    survivors.append(car)
                 }
-            } else if sceneActive &&
-                        input.districtName != "Night Market" {
-                // Fallback until RoadNetwork chunk is extracted.
-                if trafficCars.isEmpty {
-                    for i in 0..<3 {
-                        trafficCars.append((
-                            pos: player + SIMD3(
-                                i % 2 == 0 ? -4.5 : 4.5, 0,
-                                Float(i) * 38 - 30),
-                            yaw: i % 2 == 0 ? 0 : Float.pi,
-                            speed: 8 + Float(i) * 2.5))
+                laneCars = survivors
+            } else if sceneActive {
+                // No original lane data resident: inert.
+                laneCars = []
+                trafficCars = []
+            }
+            // Lane cars push Wei aside instead of driving
+            // through him (circle approximation of the car
+            // footprint; original vehicle-pedestrian reaction
+            // is not decoded).
+            if sceneActive && !driving {
+                for car in trafficCars {
+                    let delta = SIMD2(player.x - car.pos.x,
+                                      player.z - car.pos.z)
+                    let dist = simd_length(delta)
+                    if dist > 0.01 && dist < 2.0 &&
+                        abs(player.y - car.pos.y) < 1.5 {
+                        let push = delta / dist * (2.0 - dist)
+                        player.x += push.x
+                        player.z += push.y
+                        player = resolveCollisions(
+                            player, radius: 0.38)
                     }
-                }
-                for i in trafficCars.indices {
-                    var car = trafficCars[i]
-                    car.pos.x += sin(car.yaw) * car.speed * dt
-                    car.pos.z += cos(car.yaw) * car.speed * dt
-                    car.pos.y = groundHeightAt(
-                        x: car.pos.x, z: car.pos.z,
-                        referenceY: car.pos.y) ?? car.pos.y
-                    if simd_length(SIMD2(car.pos.x - player.x,
-                                         car.pos.z - player.z)) > 110 {
-                        car.pos = player + SIMD3(
-                            car.yaw == 0 ? -4.5 : 4.5, 0,
-                            car.yaw == 0 ? -85 : 85)
-                        car.pos.y = player.y
-                    }
-                    trafficCars[i] = car
                 }
             }
             // Simple car collision: push the player aside. No cars
@@ -4049,11 +4133,9 @@ struct PlayableGameView: UIViewRepresentable {
                     input.infoText = "Erst stehen bleiben — Kampfhaltung!"
                     combatUntil = elapsed + 0.6
                 } else if elapsed >= blockUntil && elapsed >= dodgeUntil {
-                    // Lock-on: face the nearest NPC in range.
-                    // With a resident crowd (2.5.0) that is the
-                    // nearest ped; the legacy loop NPCs only
-                    // exist when no crowd is rendered.
-                    var nearest: (Int, Float)?
+                    // Lock-on: face the nearest resident crowd
+                    // ped in range (original pedestrian lanes
+                    // only; no legacy loop NPCs exist).
                     if !crowdPeds.isEmpty {
                         for ped in crowdPeds {
                             let dist = simd_length(SIMD2(
@@ -4065,20 +4147,7 @@ struct PlayableGameView: UIViewRepresentable {
                                 break // crowdPeds is nearest-first
                             }
                         }
-                    } else {
-                        for index in 0..<4 {
-                            let npc = npcPosition(index)
-                            let dist = simd_length(SIMD2(
-                                player.x - npc.x, player.z - npc.z))
-                            if dist < 4.5 && (nearest == nil ||
-                                dist < nearest!.1) {
-                                nearest = (index, dist)
-                                facing = atan2(npc.x - player.x,
-                                               npc.z - player.z)
-                            }
-                        }
                     }
-                    lockTargetIndex = nearest?.0
                     // Combat panic (2.5.0): every swing scares
                     // the crowd around Wei (C++ threat kind 0).
                     let fightPos = playerGamePosition()
@@ -4127,15 +4196,6 @@ struct PlayableGameView: UIViewRepresentable {
                         enemies[target.0].pendingHit =
                             sdieComboDamage(Int32(comboIndex - 1))
                         hit = true
-                    } else if let target = nearest, target.1 < 2.0 {
-                        let index = target.0
-                        let npc = npcPosition(index)
-                        npcKnockback[index] += npc.x >= player.x ? 1.6 : -1.6
-                        npcFlee[index] = 2.5
-                        let away = SIMD2(npc.x - player.x,
-                                         npc.z - player.z)
-                        npcFleeDir[index] = away / max(simd_length(away), 0.01)
-                        hit = true
                     }
                     // 2.5.0 audio: swing always, impact on hit;
                     // combo steps 6/7 are the kick finishers.
@@ -4154,26 +4214,6 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
             wasPunchPressed = input.punchPressed
-            for index in npcKnockback.indices {
-                npcKnockback[index] *= max(0, 1 - dt * 2.5)
-                // NPCs evade a sprinting/driving player and flee after hits.
-                let npc = npcPosition(index)
-                let dist = simd_length(SIMD2(player.x - npc.x, player.z - npc.z))
-                if dist < 3.2 && (input.isRunning || driving) && npcFlee[index] <= 0 {
-                    npcFlee[index] = 1.2
-                    let away = SIMD2(npc.x - player.x, npc.z - player.z)
-                    npcFleeDir[index] = away / max(simd_length(away), 0.01)
-                }
-                if npcFlee[index] > 0 {
-                    npcFlee[index] -= dt
-                    npcFleeOffset[index] += npcFleeDir[index] * dt * 4.5
-                    npcFleeOffset[index].x = min(2.2, max(-2.2, npcFleeOffset[index].x))
-                    npcFleeOffset[index].y = min(14, max(-14, npcFleeOffset[index].y))
-                } else {
-                    npcFleeOffset[index] *= max(0, 1 - dt * 0.7)
-                }
-            }
-
             // Enemy combat update: enemies exist only when an
             // explicit mission/story trigger creates them with
             // aggro=true. The old unconditional spawn of three
@@ -4320,7 +4360,7 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                 }
             }
-            input.npcPositions = (0..<4).map { npcPosition($0) }
+            input.npcPositions = crowdPeds.prefix(4).map { $0.pos }
             input.carPosition = SIMD3(-2.5, 0, carZ)
             var move = SIMD2<Float>(Float(input.joystick.dx), Float(input.joystick.dy))
             var running = input.isRunning
@@ -4711,13 +4751,6 @@ struct PlayableGameView: UIViewRepresentable {
                 desiredYaw = cameraYawSmooth
             } else if driving {
                 desiredYaw = driveYaw + Float.pi - input.cameraLookYaw
-            } else if let lockTargetIndex,
-                      elapsed < combatUntil + 1.2 {
-                let npc = npcPosition(lockTargetIndex)
-                desiredYaw = atan2(player.x - npc.x,
-                                   player.z - npc.z) -
-                    input.cameraLookYaw
-                followRate = 2.0
             } else if moveSpeed > 0.4 {
                 desiredYaw = facing + Float.pi - input.cameraLookYaw
             } else {
@@ -5593,10 +5626,6 @@ struct PlayableGameView: UIViewRepresentable {
                                 shirt: SIMD4(0.92, 0.9, 0.86, 1),
                                 animated: true, into: &batches)
             }
-            // NPCs: other real character groups, fleeing when scared.
-            let npcShirts: [SIMD4<Float>] = [
-                SIMD4(0.35, 0.45, 0.6, 1), SIMD4(0.6, 0.55, 0.4, 1),
-                SIMD4(0.4, 0.55, 0.45, 1), SIMD4(0.55, 0.5, 0.45, 1)]
             // NPCs with real bodies + PED Havok clips (1.9.0):
             // AM_* SKIN_BODY + matching SKIN_HEAD, skinned with
             // PED_Walk_CYC_2 / PED_Idle_HandsInPockets.
@@ -5677,62 +5706,11 @@ struct PlayableGameView: UIViewRepresentable {
             }
             let npcBodies = npcSetsCache
             if !crowdPeds.isEmpty && !npcBodies.isEmpty {
-                // TrueCrowd peds replace the 4 legacy loop NPCs
-                // (2.5.0); same skinning budget, real density.
+                // Ambient NPCs exist only as crowd peds on
+                // original pedestrian lanes (FINAL RESET).
+                // No resident crowd = no NPCs, never the old
+                // 4 legacy loop bodies on invented paths.
                 appendCrowd(npcBodies: npcBodies, into: &batches)
-            } else {
-            for index in 0..<4 {
-                let fleeing = npcFlee[index] > 0
-                if !npcBodies.isEmpty {
-                    let set = npcBodies[index % npcBodies.count]
-                    let bodyMeshes = set.body
-                    let headMeshes = set.head
-                    // Original PED variety (2.0.0): walkers use
-                    // different walk cycles, one NPC idles with
-                    // hands in pockets, one stands arms crossed.
-                    let clipName = fleeing
-                        ? "LOC_Run_CYC"
-                        : index == 3 ? "PED_Idle_HandsInPockets"
-                        : index == 2 ? "PED_Stand_CrossArms"
-                        : index == 1 ? "PED_Walk_CYC_3"
-                        : "PED_Walk_CYC_2"
-                    // Bind-pose identity fallback: a missing clip
-                    // must never fall back to the headless
-                    // body-only character group (2.3.0).
-                    let matrices = clipSkinMatrices(
-                        clipName,
-                        time: elapsed * (fleeing ? 1.4 : 1) +
-                            Float(index) * 0.73,
-                        female: set.female)
-                        ?? Self.identitySkinMatrices
-                    if !bodyMeshes.isEmpty {
-                        let origin = npcPosition(index)
-                        appendSoftShadow(origin: origin, radius: 0.5,
-                                         into: &batches)
-                        for mesh in bodyMeshes + headMeshes {
-                            appendSkinnedMesh(
-                                mesh, matrices: matrices,
-                                origin: origin,
-                                facing: fleeing
-                                    ? atan2(npcFleeDir[index].x,
-                                            npcFleeDir[index].y)
-                                    : (index % 2 == 0 ? 0 : Float.pi),
-                                tint: SIMD4(1.1, 1.1, 1.1, 1),
-                                into: &batches)
-                        }
-                        continue
-                    }
-                }
-                appendCharacter(groups: groups, groupIndex: index + 1,
-                                origin: npcPosition(index),
-                                facing: fleeing
-                                    ? atan2(npcFleeDir[index].x, npcFleeDir[index].y)
-                                    : (index % 2 == 0 ? 0 : Float.pi),
-                                phase: elapsed * (fleeing ? 11 : 6) + Float(index) * 2,
-                                amount: fleeing ? 1 : 0.55,
-                                punch: -10, shirt: npcShirts[index],
-                                into: &batches)
-            }
             }
 
             // Winston beside Wei during the story NIS (2.1.0),
@@ -6032,6 +6010,9 @@ struct PlayableGameView: UIViewRepresentable {
                 var solidSurface: Bool
                 var foliage: Bool
                 var radius: Float
+                // Original BLOCKING/COLLISION proxy: triangles
+                // feed collision, never the render batches.
+                var collisionOnly: Bool = false
             }
             struct PlacedDedupKey: Hashable {
                 var modelId: UInt32
@@ -6040,6 +6021,7 @@ struct PlayableGameView: UIViewRepresentable {
             var placed: [Placed] = []
             var activeScenes = 0
             var seenInstances = Set<PlacedDedupKey>()
+            var seenCollision = Set<PlacedDedupKey>()
             // Ground height estimate: histogram of instance
             // translation z within 60 m (offline-verified at all
             // district spawns; the mode is the street level).
@@ -6103,19 +6085,24 @@ struct PlayableGameView: UIViewRepresentable {
                     && instance.refIndex < cell.refs.count {
                     let ref = cell.refs[instance.refIndex]
                     let name = ref.name.uppercased()
-                    // Invisible helpers: decals, collision/blocking
-                    // volumes and rain-stopper plates (Central:
-                    // 63 m flat RAINSTOPPER at +8.7 m) never render.
-                    if name.contains("DECAL") || name.hasPrefix("BLOB") ||
+                    // Invisible helpers: decals and rain-stopper
+                    // plates never render. BLOCKING/COLLISION
+                    // instances (428 in Game.big: storefront
+                    // collision, building footprints, staircases)
+                    // are original collision proxies - they never
+                    // render either, but their triangles are the
+                    // most authentic wall data in the placement
+                    // and were previously thrown away entirely.
+                    let collisionProxy =
                         name.contains("COLLISION") ||
-                        name.contains("BLOCKING") ||
+                        name.contains("BLOCKING")
+                    if name.contains("DECAL") || name.hasPrefix("BLOB") ||
                         name.contains("RAINSTOPPER") {
                         continue
                     }
                     guard instance.matrix.count == 16,
                           instance.box.count == 6 else { continue }
                     let meshes = meshesById[ref.modelId] ?? []
-                    guard !meshes.isEmpty else { continue }
                     var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
                     var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
                     for corner in 0..<8 {
@@ -6139,13 +6126,84 @@ struct PlayableGameView: UIViewRepresentable {
                         simd_length(SIMD2(extent.x, extent.y)) / 2
                     let isGeo = instance.w2 == 15
                     let diag = simd_length(extent)
+                    // Role classification (Wei-im-Baum fix):
+                    // foliage/trees/signs/lamps are never ground
+                    // and never a wall AABB (canopy footprint);
+                    // only geo, named ground and low flat
+                    // surfaces at street level lift Wei.
+                    let foliage = ["FOL_", "LEAV", "PALM", "TREE",
+                        "TRUNK", "BRANCH", "BUSH", "IVY", "GRASS",
+                        "FLOWER", "PLANT", "HEDGE"]
+                        .contains { name.contains($0) }
+                    let isWater = ["SRF_WATER", "WATERSURFACE",
+                                   "WATERGROUND", "WATERLEVEL"]
+                        .contains { name.contains($0) }
+                    let nonSolid = foliage || isWater ||
+                        ["SGN_", "SIGN", "LAMP", "LIGHT",
+                         "LANTERN", "DECAL", "BLOB", "WIRE",
+                         "CABLE", "BANNER", "FLAG", "AWNING",
+                         "CANOPY", "TARP"]
+                        .contains { name.contains($0) }
+                    let groundName = ["ROAD", "GROUND", "GRND",
+                        "FLOOR", "STAIR", "RAMP", "SIDEWALK",
+                        "PAVER", "PAVEMENT", "PLAZA", "STREET",
+                        "ASPHALT", "MARKETFLOOR", "GEO", "CELL_",
+                        "TERRAIN", "LAWN"]
+                        .contains { name.contains($0) }
+                    let groundSurface = !foliage && !isWater &&
+                        (collisionProxy
+                            ? name.contains("STAIR")
+                            : (isGeo || groundName ||
+                               (extent.z < 0.55 &&
+                                lo.z <= groundZ + 1.0 && !nonSolid)))
+                    // Collision from original SceneChunk
+                    // placement, independent of mesh residency
+                    // and render LOD: a building/stall whose
+                    // mesh has not streamed yet (or was ring-
+                    // culled) still blocks and still carries
+                    // ground. Before, Wei walked through every
+                    // not-yet-resident instance and could spawn
+                    // inside one. Deduped across overlapping
+                    // cells like the render path.
+                    if reach < 95, extent.x < 90, extent.y < 90,
+                       extent.z > 0.22 {
+                        let collisionKey = PlacedDedupKey(
+                            modelId: ref.modelId,
+                            quantized: instance.matrix.map {
+                                Int32(min(2_000_000_000, max(
+                                    -2_000_000_000,
+                                    (($0.isFinite ? $0 : 0) * 50)
+                                        .rounded())))
+                            })
+                        if seenCollision.insert(collisionKey).inserted {
+                            let a = gameToRender(lo)
+                            let b = gameToRender(hi)
+                            let box = CollisionBox(
+                                min: SIMD2(min(a.x, b.x),
+                                           min(a.z, b.z)),
+                                max: SIMD2(max(a.x, b.x),
+                                           max(a.z, b.z)),
+                                bottom: min(a.y, b.y),
+                                top: max(a.y, b.y))
+                            if groundSurface {
+                                groundBoxes.append(box)
+                            }
+                            if !isGeo && !nonSolid &&
+                                extent.z > 0.4 {
+                                collisionBoxes.append(box)
+                            }
+                        }
+                    }
+                    // Rendering still needs a resident mesh.
+                    guard !meshes.isEmpty else { continue }
                     // Floating foliage plates only: flat, wide and
                     // clearly above street level. The old blanket
                     // diag > 14 rule deleted real park/hospital
                     // lawns (VICPARKGEO013_GRASS 174 m diag at
                     // ground level) and whole trees, leaving grey
                     // ground in Victoria Park.
-                    if (name.contains("FOL_") || name.contains("GRASS") ||
+                    if !collisionProxy &&
+                        (name.contains("FOL_") || name.contains("GRASS") ||
                         name.contains("LEAVES") ||
                         name.contains("FLOWERBED")) &&
                         extent.z < 0.6 && diag > 7 &&
@@ -6155,19 +6213,19 @@ struct PlayableGameView: UIViewRepresentable {
                     // Distance-ring LOD: density near Wei, only
                     // larger silhouettes far away; geo (merged
                     // ground/building shells) always survives.
-                    if reach > 340 { continue }
+                    if reach > 340 && !collisionProxy { continue }
                     // Merged-cell shell (CELL_xxx geo, DIFFUSE_CELL
                     // atlas) is the far LOD: near Wei it covers
                     // detailed roads/facades with flat atlas
                     // patches (offline-verified). It fills only
                     // beyond 110 m centre distance; road/building
                     // geo (the actual ground) always stays.
-                    if isGeo && distance < 110 && diag > 80 &&
+                    if !collisionProxy && isGeo && distance < 110 && diag > 80 &&
                         (name.hasPrefix("CELL_")
                          || name.contains("NIGHTMARKET")) {
                         continue
                     }
-                    if !isGeo {
+                    if !isGeo && !collisionProxy {
                         if reach > 220 && diag < 6 { continue }
                         if reach > 130 && diag < 2.2 { continue }
                         if reach > 60 && diag < 0.9 { continue }
@@ -6186,66 +6244,15 @@ struct PlayableGameView: UIViewRepresentable {
                         })
                     guard seenInstances.insert(dedupKey).inserted
                     else { continue }
-                    // Role classification (Wei-im-Baum fix):
-                    // foliage/trees/signs/lamps are never ground
-                    // and never a wall AABB (canopy footprint);
-                    // only geo, named ground and low flat
-                    // surfaces at street level lift Wei.
-                    let foliage = ["FOL_", "LEAV", "PALM", "TREE",
-                        "TRUNK", "BRANCH", "BUSH", "IVY", "GRASS",
-                        "FLOWER", "PLANT", "HEDGE"]
-                        .contains { name.contains($0) }
-                    // Real water surfaces (SRF_WATER001,
-                    // WATERGROUND/WATERSURFACE in Game.big)
-                    // are neither ground nor wall: Wei must
-                    // not walk on the harbour. WATERFRONT
-                    // roads/geo deliberately do not match.
-                    let isWater = ["SRF_WATER", "WATERSURFACE",
-                                   "WATERGROUND", "WATERLEVEL"]
-                        .contains { name.contains($0) }
-                    let nonSolid = foliage || isWater ||
-                        ["SGN_", "SIGN", "LAMP", "LIGHT",
-                         "LANTERN", "DECAL", "BLOB", "WIRE",
-                         "CABLE", "BANNER", "FLAG", "AWNING",
-                         "CANOPY", "TARP"]
-                        .contains { name.contains($0) }
-                    let groundName = ["ROAD", "GROUND", "GRND",
-                        "FLOOR", "STAIR", "RAMP", "SIDEWALK",
-                        "PAVER", "PAVEMENT", "PLAZA", "STREET",
-                        "ASPHALT", "MARKETFLOOR", "GEO", "CELL_",
-                        "TERRAIN", "LAWN"]
-                        .contains { name.contains($0) }
-                    let groundSurface = !foliage && !isWater &&
-                        (isGeo || groundName ||
-                         (extent.z < 0.55 &&
-                          lo.z <= groundZ + 1.0 && !nonSolid))
                     placed.append(Placed(
                         instance: instance, meshes: meshes,
                         distance: max(reach, 0), isGeo: isGeo,
                         center: center,
                         groundSurface: groundSurface,
-                        solidSurface: !nonSolid,
+                        solidSurface: collisionProxy || !nonSolid,
                         foliage: foliage,
-                        radius: diag / 2))
-                    // Real collision (2.0.0): every solid instance
-                    // near the player, buildings included.
-                    // Foliage/signs/lamps do not block; merged geo
-                    // becomes ground.
-                    if reach < 95, extent.x < 90, extent.y < 90,
-                       extent.z > 0.22 {
-                        let a = gameToRender(lo)
-                        let b = gameToRender(hi)
-                        let box = CollisionBox(
-                            min: SIMD2(min(a.x, b.x), min(a.z, b.z)),
-                            max: SIMD2(max(a.x, b.x), max(a.z, b.z)),
-                            bottom: min(a.y, b.y), top: max(a.y, b.y))
-                        if groundSurface {
-                            groundBoxes.append(box)
-                        }
-                        if !isGeo && !nonSolid && extent.z > 0.4 {
-                            collisionBoxes.append(box)
-                        }
-                    }
+                        radius: diag / 2,
+                        collisionOnly: collisionProxy))
                 }
             }
             // Safety cap only (simulation peak ~15k at the spawns):
@@ -6273,7 +6280,7 @@ struct PlayableGameView: UIViewRepresentable {
             // budget. Placed is nearest-first, so the budget
             // drops far silhouettes, never the street at Wei.
             let triangleBudget = 2_400_000
-            for item in placed {
+            for item in placed where !item.collisionOnly {
                 let renderCenter = gameToRender(item.center)
                 let dx = renderCenter.x - player.x
                 let dz = renderCenter.z - player.z
@@ -6443,6 +6450,16 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
             rebuildCollisionGrids()
+            // Spawn may only become provably blocked once the
+            // stall/building around it streams in; revalidate
+            // while Wei is still at the spawn anchor.
+            if !spawnValidationPending &&
+                simd_length(SIMD2(player.x - spawnAnchor.x,
+                                  player.z - spawnAnchor.z)) < 2.5 &&
+                !capsuleClear(player) {
+                spawnValidationPending = true
+            }
+            validateSpawnClearance()
             let catalogCells = catalogStreamingActive
                 ? catalog.scenes.count : allScenes.count
             let label = "\(input.districtName) · Stadt-Streaming: " +
@@ -7141,18 +7158,42 @@ struct PlayableGameView: UIViewRepresentable {
             let rawDt = lastTime == 0 ? 1.0 / 60.0
                 : min(max(now - lastTime, 0.001), 1.0)
             let dt = Float(min(rawDt, 0.05))
+            let firstFrame = lastTime == 0
             lastTime = now
-            if !input.isPaused {
+            if !input.isPaused && !input.isOverlayPaused {
                 update(dt: dt)
             }
+            // Frozen pause frame does not need 60 Hz rendering
+            // (battery/heat); pause frames are excluded from
+            // the stats/governor below.
+            let wantedRate = input.isPaused ? 10 : 60
+            if view.preferredFramesPerSecond != wantedRate {
+                view.preferredFramesPerSecond = wantedRate
+            }
 
-            frameCount += 1
+            totalFrameCount += 1
             textureFrameCounter += 1
-            // Governor sees the real frame time, not the
-            // gameplay-clamped dt (a 100 ms frame used to
-            // report as 50 ms / 20 FPS floor).
-            fpsAccumulator += rawDt
-            if frameCount >= 30 {
+            // Stats/governor only measure gameplay frames:
+            // the 10 Hz pause rendering (or a menu overlay)
+            // must not read as 10 FPS and degrade SSAO/scale
+            // for the resume, nor pollute the frame-time ring.
+            let statsActive = !input.isPaused &&
+                !input.isOverlayPaused
+            if statsActive {
+                frameCount += 1
+                if !firstFrame {
+                    frameTimeRing.append(rawDt)
+                    if frameTimeRing.count > 240 {
+                        frameTimeRing.removeFirst(
+                            frameTimeRing.count - 240)
+                    }
+                }
+                // Governor sees the real frame time, not the
+                // gameplay-clamped dt (a 100 ms frame used to
+                // report as 50 ms / 20 FPS floor).
+                fpsAccumulator += rawDt
+            }
+            if statsActive && frameCount >= 30 {
                 let fps = Double(frameCount) / max(fpsAccumulator, 0.001)
                 frameCount = 0
                 fpsAccumulator = 0
@@ -7188,9 +7229,23 @@ struct PlayableGameView: UIViewRepresentable {
                 }
                 shadowHalfRate = fps < 57
                 let scale = currentScale
+                let ring = frameTimeRing
+                let averageMs = ring.isEmpty ? 0
+                    : ring.reduce(0, +) / Double(ring.count) * 1000
+                let worstMs = (ring.max() ?? 0) * 1000
+                let slowCount = max(1, ring.count / 100)
+                let slowAverage = ring.sorted(by: >)
+                    .prefix(slowCount)
+                    .reduce(0, +) / Double(slowCount)
+                let onePercentLow = slowAverage > 0
+                    ? 1 / slowAverage : 0
                 DispatchQueue.main.async { [input] in
                     input.framesPerSecond = fps
                     input.renderScale = Double(scale)
+                    input.frameTimeMilliseconds = averageMs
+                    input.worstFrameTimeMilliseconds = worstMs
+                    input.onePercentLowFramesPerSecond =
+                        onePercentLow
                 }
             }
 
@@ -7370,7 +7425,7 @@ struct PlayableGameView: UIViewRepresentable {
                 bottom: -shadowRadius, top: shadowRadius,
                 near: 5, far: 185) * lightView
             let renderShadow = !shadowHalfRate ||
-                frameCount % 2 == 0 || lastShadowMVP == nil
+                totalFrameCount % 2 == 0 || lastShadowMVP == nil
             var uniforms = Uniforms(
                 mvp: projection * viewMatrix,
                 lightDirection: lightDirection,

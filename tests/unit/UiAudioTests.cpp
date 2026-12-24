@@ -5,6 +5,8 @@
 
 #include "sdie/AudioPlayback.hpp"
 #include "sdie/CampaignIntro.hpp"
+#include "sdie/DynamicResolution.hpp"
+#include "sdie/FrameStats.hpp"
 #include "sdie/GfxMovie.hpp"
 #include "sdie/Localization.hpp"
 #include "sdie/StoryMissions.hpp"
@@ -356,6 +358,148 @@ int main() {
                         "GfxMovie rejects tiny chunk");
     }
 
+    // ---- GfxMovie FINAL RESET: sprite timelines, PO3, removal ----
+    {
+        // MATRIX bytes: no scale/rotate, 10-bit translate.
+        auto matrixBytes = [](int tx, int ty) {
+            std::vector<std::uint8_t> out;
+            std::uint32_t acc = 0;
+            int accBits = 0;
+            auto push = [&](std::uint32_t value, int count) {
+                acc = (acc << count) |
+                      (value & ((1U << count) - 1U));
+                accBits += count;
+                while (accBits >= 8) {
+                    accBits -= 8;
+                    out.push_back(static_cast<std::uint8_t>(
+                        acc >> accBits));
+                }
+            };
+            push(0, 1);
+            push(0, 1);
+            push(10, 5);
+            push(static_cast<std::uint32_t>(tx), 10);
+            push(static_cast<std::uint32_t>(ty), 10);
+            if (accBits > 0) {
+                out.push_back(static_cast<std::uint8_t>(
+                    acc << (8 - accBits)));
+            }
+            return out;
+        };
+        auto place2 = [&](std::uint16_t depth, std::uint16_t character,
+                          int tx, int ty) {
+            std::vector<std::uint8_t> body;
+            body.push_back(0x06); // hasCharacter | hasMatrix
+            put16(body, depth);
+            put16(body, character);
+            const auto matrix = matrixBytes(tx, ty);
+            body.insert(body.end(), matrix.begin(), matrix.end());
+            return body;
+        };
+        // Sprite 100: one placement + removal + ShowFrame + End.
+        std::vector<std::uint8_t> sprite;
+        put16(sprite, 100);
+        put16(sprite, 1);
+        putTag(sprite, 26, place2(1, 62, 10, 20));
+        std::vector<std::uint8_t> removal;
+        put16(removal, 1);
+        putTag(sprite, 28, removal);
+        putTag(sprite, 1, {});
+        putTag(sprite, 0, {});
+        // Root: stage RECT (reuse 15-bit packing), rate, count,
+        // sprite definition, PlaceObject3 with name, End.
+        std::vector<std::uint8_t> swf;
+        {
+            std::uint32_t acc = 0;
+            int accBits = 0;
+            auto push = [&](std::uint32_t value, int count) {
+                acc = (acc << count) |
+                      (value & ((1U << count) - 1U));
+                accBits += count;
+                while (accBits >= 8) {
+                    accBits -= 8;
+                    swf.push_back(static_cast<std::uint8_t>(
+                        acc >> accBits));
+                }
+            };
+            push(16, 5);
+            push(0, 16);
+            push(25600, 16);
+            push(0, 16);
+            push(14400, 16);
+            if (accBits > 0) {
+                swf.push_back(static_cast<std::uint8_t>(
+                    acc << (8 - accBits)));
+            }
+        }
+        put16(swf, 30 * 256);
+        put16(swf, 1);
+        putTag(swf, 39, sprite);
+        std::vector<std::uint8_t> place3;
+        place3.push_back(0x26); // character | matrix | name
+        place3.push_back(0x00);
+        put16(place3, 3);   // depth
+        put16(place3, 100); // character = the sprite
+        const auto matrix = matrixBytes(-50, 60);
+        place3.insert(place3.end(), matrix.begin(), matrix.end());
+        const char* instance = "mc_hud";
+        place3.insert(place3.end(), instance,
+                      instance + std::strlen(instance) + 1);
+        putTag(swf, 70, place3);
+        const std::size_t withoutEnd = swf.size();
+        putTag(swf, 0, {});
+        auto makeChunk = [](const std::vector<std::uint8_t>& payload) {
+            std::vector<std::uint8_t> compressed(
+                compressBound(static_cast<uLong>(payload.size())));
+            uLongf compressedSize = compressed.size();
+            compress(compressed.data(), &compressedSize,
+                     payload.data(),
+                     static_cast<uLong>(payload.size()));
+            compressed.resize(compressedSize);
+            std::vector<std::uint8_t> chunk(96, 0);
+            std::memcpy(chunk.data() + 88, "CFX", 3);
+            chunk.insert(chunk.end(), compressed.begin(),
+                         compressed.end());
+            return chunk;
+        };
+        const auto chunk = makeChunk(swf);
+        const auto movie =
+            sdie::gfx::parseGfxChunk(chunk.data(), chunk.size());
+        passed &= check(movie.success && movie.spriteCount == 1 &&
+                            movie.placements.size() == 2 &&
+                            movie.rootPlacementCount == 1 &&
+                            movie.removals.size() == 1 &&
+                            movie.removals[0].spriteId == 100 &&
+                            movie.removals[0].depth == 1,
+                        "GfxMovie recurses into sprite timelines");
+        passed &= check(movie.placements.size() == 2,
+                        "GfxMovie placement count for detail checks");
+        if (movie.placements.size() == 2) {
+        const auto& nested = movie.placements[0];
+        const auto& root = movie.placements[1];
+        passed &= check(nested.spriteId == 100 &&
+                            nested.characterId == 62 &&
+                            nearly(nested.translateX, 10) &&
+                            nearly(nested.translateY, 20) &&
+                            root.spriteId == 0 && root.placeObject3 &&
+                            root.characterId == 100 &&
+                            root.name == "mc_hud" &&
+                            nearly(root.translateX, -50) &&
+                            nearly(root.translateY, 60),
+                        "GfxMovie nested + PlaceObject3 placement");
+        }
+        // Truncated movie (no End tag) must not report success.
+        const std::vector<std::uint8_t> truncated(
+            swf.begin(),
+            swf.begin() + static_cast<std::ptrdiff_t>(withoutEnd));
+        const auto truncatedChunk = makeChunk(truncated);
+        passed &= check(!sdie::gfx::parseGfxChunk(
+                             truncatedChunk.data(),
+                             truncatedChunk.size())
+                             .success,
+                        "GfxMovie rejects missing End tag");
+    }
+
     // ---- Story/intro Teil C regressions ----
     {
         using namespace sdie::story;
@@ -435,6 +579,70 @@ int main() {
                                              outDy * outDy),
                                    100.0F),
                         "blip clamps to ring");
+    }
+
+    // ---- FINAL RESET: honest frame times + NaN guards ----
+    {
+        sdie::FrameStats stats;
+        // 95 frames at 16 ms, 5 hitches at 50 ms: average FPS
+        // looks fine (~56), p95/worst/over-budget expose it.
+        for (int i = 0; i < 95; ++i) stats.addFrame(16.0);
+        for (int i = 0; i < 5; ++i) stats.addFrame(50.0);
+        passed &= check(stats.sampleCount() == 100 &&
+                            nearly(static_cast<float>(
+                                       stats.percentileFrameTimeMilliseconds(0.95)),
+                                   16.0F) &&
+                            nearly(static_cast<float>(
+                                       stats.percentileFrameTimeMilliseconds(1.0)),
+                                   50.0F) &&
+                            nearly(static_cast<float>(
+                                       stats.worstFrameTimeMilliseconds()),
+                                   50.0F) &&
+                            stats.framesOverBudget() == 5 &&
+                            stats.onePercentLowFramesPerSecond() < 25.0,
+                        "frame stats expose hitches behind average");
+        stats.addFrame(std::nan(""));
+        stats.addFrame(-1.0);
+        passed &= check(stats.sampleCount() == 100,
+                        "frame stats reject NaN/negative");
+        sdie::FrameStats empty;
+        passed &= check(empty.percentileFrameTimeMilliseconds(0.95) == 0 &&
+                            empty.framesOverBudget() == 0,
+                        "frame stats empty is zero, not NaN");
+
+        // NaN frame time must not poison the governor forever.
+        sdie::DynamicResolutionController governor;
+        passed &= check(!governor.addFrameTime(std::nan("")) &&
+                            std::isfinite(
+                                governor.smoothedFrameTimeMilliseconds()),
+                        "dynamic resolution rejects NaN frame");
+        bool changed = false;
+        for (int i = 0; i < 90; ++i) {
+            changed = governor.addFrameTime(33.0F) || changed;
+        }
+        passed &= check(changed && governor.scale() < 1.0F,
+                        "dynamic resolution still reacts after NaN");
+        sdie::DynamicResolutionController broken(
+            std::nan(""), std::nan(""), std::nan(""));
+        passed &= check(std::isfinite(broken.scale()) &&
+                            broken.scale() > 0.0F &&
+                            broken.scale() <= 1.0F,
+                        "dynamic resolution sanitises NaN parameters");
+
+        // Audio guards: min >= max, NaN cadence/stride.
+        passed &= check(sdie::distanceGain(80.0F, 100.0F, 60.0F) == 0.0F &&
+                            sdie::distanceGain(10.0F, 100.0F, 60.0F) > 0.0F &&
+                            sdie::distanceGain(10.0F, 100.0F, 60.0F) <= 1.0F,
+                        "distance gain with min >= max stays sane");
+        sdie::FootstepCadence cadence;
+        passed &= check(cadence.update(std::nan(""), 3.0F, true,
+                                       false) == 0 &&
+                            cadence.accumulatedMeters == 0.0F &&
+                            cadence.update(1.2F, 3.4F, true, false) >= 1,
+                        "footstep cadence recovers from NaN delta");
+        passed &= check(std::isfinite(
+                            sdie::footstepStrideMeters(std::nan(""))),
+                        "footstep stride finite for NaN speed");
     }
 
     if (!passed) return 1;

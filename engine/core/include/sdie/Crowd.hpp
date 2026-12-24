@@ -1,10 +1,17 @@
 #pragma once
 
-// Crowd 2.4.0: dense ambient pedestrians for the native engine,
-// modelled on the original TrueCrowd concept (density target,
-// spawn/despawn ring around Wei, sidewalk flow, panic reactions)
-// but implemented clean-room as pure logic: the Swift/Metal layer
-// only renders the bodies this module simulates.
+// Crowd: ambient pedestrians on ORIGINAL pedestrian lanes.
+// FINAL RESET (Worker C): the caller registers directed pieces
+// of RoadNetwork pedestrian lanes only (speed-0 segments + their
+// intersection connectors, Game.big entry 569). No segments =
+// no pedestrians; invented sidewalk/market-corridor lines and
+// the legacy loop NPCs are gone. Density, walk speed, panic
+// radii and appearance-set choice remain clean-room COMPAT
+// values (original TrueCrowd density/behaviour data is not
+// decoded yet), but placement and walking direction are
+// original lane data: directed segments are only ever walked
+// a -> b, continuation only onto segments starting at b, and a
+// dead end despawns instead of reversing against the lane.
 //
 // NPC appearance comes from a catalog of real character sets
 // verified offline against the user's Characters.big (24.12.2026,
@@ -12,34 +19,14 @@
 // bodies exist (AM_048 ships as SKIN_BOBY, original typo); heads
 // are a separate pool (same-number SKIN_HEAD where present, else
 // AM_H_*/AF_H_* pool heads). Only names + entry indices are stored
-// here, no assets. The renderer resolves body/head meshes from the
-// user's own archive by entry index / name prefix, exactly like
-// the existing 4-NPC path, and skins them with the real PED clips
-// named below (Animation.big, verified in the 1.9/2.0 milestones).
+// here, no assets. The renderer resolves body/head meshes from
+// the user's own archive by entry index / name prefix and skins
+// them with the real PED clips named below (Animation.big).
 //
-// World model: the caller registers walk segments (sidewalks,
-// road edges, market lanes) as ground-plane polylines reduced to
-// straight segments with a width. Pedestrians spawn on segments
-// inside an annulus around the player (never in view distance
-// pop-in range), walk along them keeping a right-hand lateral
-// offset, choose a continuation segment at junctions (preferring
-// to go straight), pause occasionally, sidestep each other and
-// the player, and flee from combat / fast vehicles / gunshots
-// before rejoining the nearest segment. Full-repair pass
-// (Teil B): all inputs sanitised against NaN, spawn position/
-// heading already include the lateral flow offset (no sideways
-// pop on the first step), walk speed derives from a per-ped
-// base speed (segment kind no longer compounds/averages it),
-// combat outer-ring panic is decided once per cooldown instead
-// of re-rolled every frame (which made everyone flee), vehicle
-// panic jumps perpendicular out of the car's path instead of
-// fleeing along it, fleeing peds keep their own ground height
-// instead of lerping to Wei's, density counts only the segment
-// length actually inside the spawn ring, and separation
-// steering is budgeted nearest-first. Segments far outside the
-// despawn radius lose their pedestrians; the population is topped
-// up to the density target every step, hard-capped for the iPad
-// frame budget (full steering near, cheap steering far).
+// Simulation: spawn/despawn ring around Wei, density target,
+// pause/sidestep, panic flee + rejoin. All inputs sanitised
+// against NaN; spawn position/heading include the lateral flow
+// offset; separation steering is budgeted nearest-first.
 
 #include <cstddef>
 #include <cstdint>
@@ -65,6 +52,12 @@ struct Segment {
     float z = 0.0F;          // ground height at the segment
     float width = 2.4F;      // walkable width in metres
     SegmentKind kind = SegmentKind::Sidewalk;
+    // Directed original lane piece (RoadNetwork pedestrian lane,
+    // a -> b is the lane direction): peds only ever walk a -> b,
+    // continue onto segments starting at b, and despawn at a
+    // dead end instead of turning around against the lane.
+    // Undirected segments keep the legacy two-way flow.
+    bool directed = false;
 };
 
 enum class PedState {
@@ -216,6 +209,10 @@ void sdie_crowd_configure(float densityPer100m,
 void sdie_crowd_begin_segments();
 int sdie_crowd_add_segment(float ax, float ay, float bx, float by,
                            float z, float width, int kind);
+// Directed original-lane segment (a -> b only, see Segment).
+int sdie_crowd_add_segment_directed(float ax, float ay, float bx,
+                                    float by, float z, float width,
+                                    int kind);
 // threats: threatCount x [kind, x, y, vx, vy, radius]
 // kind: 0 combat, 1 vehicle, 2 gunshot, 3 bump. Returns active peds.
 int sdie_crowd_step(float dt, float playerX, float playerY,

@@ -204,6 +204,18 @@ final class GameAudioPlayer: ObservableObject {
     // can exist embedded in several banks with different bodies
     // (Teil C root cause for wrong-variant sounds).
     private var bufferCache: [String: AVAudioPCMBuffer] = [:]
+    /// Approximate cached PCM bytes (stereo float). Long music
+    /// buffers are tens of MB each; the old count-only cap
+    /// (128) could pin gigabytes before evicting.
+    private var bufferCacheBytes = 0
+    private var pckURLCache: [String: URL] = [:]
+    /// Incremented on every dialogue start/stop/attach so a
+    /// slow background decode can never overwrite a newer
+    /// dialogue (or play after stop/folder change).
+    private var dialogueGeneration = 0
+    /// Long-form loops currently started (by kind raw value);
+    /// starting the same kind twice must not stack duplicates.
+    private var activeLongForm: Set<Int32> = []
     private var nodeEventName: [ObjectIdentifier: String] = [:]
     private var nodeCategory: [ObjectIdentifier: GameAudioCategory] = [:]
     private var nodeBaseVolume: [ObjectIdentifier: Float] = [:]
@@ -214,6 +226,11 @@ final class GameAudioPlayer: ObservableObject {
     // shot + tail, ...) play simultaneously instead of queueing.
     private let eventNodes = (0..<8).map { _ in AVAudioPlayerNode() }
     private var nextEventNode = 0
+    // Dedicated pool for long-form loops (ambient/score/wind):
+    // on the shared cue pool a footstep eventually stole the
+    // ambient loop's node and silenced it mid-game.
+    private let longFormNodes = (0..<4).map { _ in AVAudioPlayerNode() }
+    private var nextLongFormNode = 0
     // Vehicle engine blend loop (2.5.0): one layer of the verified
     // play_<class>_engine event, looped, pitch/volume follow speed.
     // Engine blend layers: the verified play_<class>_engine
@@ -231,8 +248,11 @@ final class GameAudioPlayer: ObservableObject {
     init() {
         let defaults = UserDefaults.standard
         func stored(_ key: String) -> Float {
-            defaults.object(forKey: key) == nil
-                ? 1 : defaults.float(forKey: key)
+            guard defaults.object(forKey: key) != nil else { return 1 }
+            let value = defaults.float(forKey: key)
+            // Corrupt/old defaults must not put sliders or
+            // gains outside 0...1 (or NaN).
+            return value.isFinite ? min(1, max(0, value)) : 1
         }
         masterVolume = stored("sd.audio.master")
         musicVolume = stored("sd.audio.music")
@@ -279,12 +299,15 @@ final class GameAudioPlayer: ObservableObject {
         case .sfx: categoryGain = sfxVolume
         case .radio: categoryGain = radioVolume
         }
-        return min(1, max(0, masterVolume)) *
-            min(1, max(0, categoryGain))
+        func clamped(_ value: Float) -> Float {
+            value.isFinite ? min(1, max(0, value)) : 0
+        }
+        return clamped(masterVolume) * clamped(categoryGain)
     }
 
     private func applyCategoryVolumes() {
-        for node in eventNodes + [musicNode, sfxNode, dialogueNode] {
+        for node in eventNodes + longFormNodes +
+            [musicNode, sfxNode, dialogueNode] {
             let key = ObjectIdentifier(node)
             guard let category = nodeCategory[key] else { continue }
             var volume = (nodeBaseVolume[key] ?? 1) *
@@ -293,11 +316,15 @@ final class GameAudioPlayer: ObservableObject {
             node.volume = volume
         }
         for layer in engineLayers {
+            // Same per-layer divisor as startEngineLoop: without
+            // it the first slider/speed update made the engine
+            // up to 4x louder than at start (clipping).
             layer.node.volume = engineBaseVolume *
-                gain(for: .sfx)
+                gain(for: .sfx) / engineLayerDivisor
         }
     }
     private var engineBaseVolume: Float = 0.35
+    private var engineLayerDivisor: Float = 1
 
     func attach(folderURL: URL?) {
         guard let folderURL, self.folderURL != folderURL else { return }
@@ -310,6 +337,9 @@ final class GameAudioPlayer: ObservableObject {
         hircLoadedForFolder = nil
         bankOffsets.removeAll()
         bufferCache.removeAll()
+        bufferCacheBytes = 0
+        pckURLCache.removeAll()
+        dialogueGeneration += 1
         status = "Audio: bereit (echte Wwise-Sounds)"
     }
 
@@ -324,7 +354,7 @@ final class GameAudioPlayer: ObservableObject {
         engine.attach(sfxNode)
         engine.connect(musicNode, to: engine.mainMixerNode, format: nil)
         engine.connect(sfxNode, to: engine.mainMixerNode, format: nil)
-        for node in eventNodes {
+        for node in eventNodes + longFormNodes {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: nil)
         }
@@ -355,11 +385,15 @@ final class GameAudioPlayer: ObservableObject {
     /// Finds a .pck by name under the game folder (case-insensitive).
     private func pckURL(named name: String) -> URL? {
         guard let folderURL else { return nil }
+        // Cached: enumerating the whole game folder on every
+        // cache-miss cue was pure main-thread waste.
+        if let cached = pckURLCache[name] { return cached }
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: folderURL, includingPropertiesForKeys: nil) else { return nil }
         for case let url as URL in enumerator
         where url.lastPathComponent.lowercased() == name {
+            pckURLCache[name] = url
             return url
         }
         return nil
@@ -605,8 +639,18 @@ final class GameAudioPlayer: ObservableObject {
             buffer = decode(pckName: "sfx.pck", streamId: mediaId)
         }
         if let buffer {
-            if bufferCache.count > 128 { bufferCache.removeAll() }
-            bufferCache[cacheKey] = buffer
+            // Byte-capped cache (~96 MB stereo float PCM);
+            // single buffers over ~32 MB (long music) are
+            // played but not pinned in memory.
+            let bytes = Int(buffer.frameLength) * 8
+            if bytes <= 32 * 1024 * 1024 {
+                if bufferCacheBytes + bytes > 96 * 1024 * 1024 {
+                    bufferCache.removeAll()
+                    bufferCacheBytes = 0
+                }
+                bufferCache[cacheKey] = buffer
+                bufferCacheBytes += bytes
+            }
         }
         return buffer
     }
@@ -622,18 +666,22 @@ final class GameAudioPlayer: ObservableObject {
                       dedicatedNode: nil)
     }
 
-    /// Stops every node currently playing an event whose name
-    /// ends with the given suffix (stop_mus_score stops
-    /// Play_mus_score_a..e, Stop_mus_fe_lic stops
-    /// PLAY_MUS_FE_LIC). Returns how many nodes stopped.
+    /// Stops every node currently playing an event matching
+    /// the given suffix (stop_mus_score stops
+    /// Play_mus_score_a..e -- the needle is a prefix of the
+    /// variant suffix there, so a plain hasSuffix never
+    /// matched and score loops kept playing; Stop_mus_fe_lic
+    /// stops PLAY_MUS_FE_LIC). Returns how many nodes stopped.
     @discardableResult
     func stopEvents(matchingSuffix suffix: String) -> Int {
         let needle = suffix.lowercased()
         var stopped = 0
-        for node in eventNodes + [musicNode, sfxNode] {
+        for node in eventNodes + longFormNodes + [musicNode, sfxNode] {
             let key = ObjectIdentifier(node)
-            guard let event = nodeEventName[key],
-                  event.lowercased().hasSuffix(needle) else { continue }
+            guard let event = nodeEventName[key] else { continue }
+            let lowered = event.lowercased()
+            guard lowered == needle || lowered.hasSuffix(needle) ||
+                    lowered.contains(needle + "_") else { continue }
             node.stop()
             nodeEventName.removeValue(forKey: key)
             stopped += 1
@@ -691,6 +739,12 @@ final class GameAudioPlayer: ObservableObject {
             let node: AVAudioPlayerNode
             if let dedicatedNode, i == 0 {
                 node = dedicatedNode
+            } else if loops {
+                // Loops live on their own pool so gameplay
+                // cues cannot steal (silence) them.
+                node = longFormNodes[
+                    nextLongFormNode % longFormNodes.count]
+                nextLongFormNode += 1
             } else {
                 node = eventNodes[nextEventNode % eventNodes.count]
                 nextEventNode += 1
@@ -768,8 +822,10 @@ final class GameAudioPlayer: ObservableObject {
             return
         }
         lastCueAt[cue.rawValue] = now
+        let category = GameAudioCategory(
+            rawValue: sdieAudioCueCategory(cue.rawValue)) ?? .sfx
         _ = playEvent(named: String(cString: event), maxSounds: 4,
-                      volume: out[0], category: .sfx, pan: out[1],
+                      volume: out[0], category: category, pan: out[1],
                       loops: false, dedicatedNode: nil)
     }
 
@@ -785,16 +841,33 @@ final class GameAudioPlayer: ObservableObject {
             status = "Audio: Radio-Event nicht verifiziert (offen)"
             return false
         }
+        // Already running: a second start (menu re-entry,
+        // enterGame) must not stack a duplicate loop.
+        if activeLongForm.contains(kind.rawValue) { return true }
         let category = GameAudioCategory(
             rawValue: sdieAudioLongformCategory(kind.rawValue)) ?? .sfx
+        if category == .music {
+            // All music kinds share musicNode: starting one
+            // replaces the others, so they are no longer
+            // active (else returning to the menu would
+            // no-op against a silent node).
+            activeLongForm = activeLongForm.filter {
+                GameAudioCategory(rawValue:
+                    sdieAudioLongformCategory($0)) != .music
+            }
+        }
         let dedicated = category == .music ? musicNode : nil
-        return playEvent(named: String(cString: event),
-                         maxSounds: 8, volume: 1, category: category,
-                         pan: 0, loops: true,
-                         dedicatedNode: dedicated)
+        let started = playEvent(named: String(cString: event),
+                                maxSounds: 8, volume: 1,
+                                category: category,
+                                pan: 0, loops: true,
+                                dedicatedNode: dedicated)
+        if started { activeLongForm.insert(kind.rawValue) }
+        return started
     }
 
     func stopLongForm(_ kind: GameLongFormAudio) {
+        activeLongForm.remove(kind.rawValue)
         if let stop = sdieAudioLongformStopEvent(kind.rawValue) {
             _ = playEvent(named: String(cString: stop),
                           maxSounds: 1, volume: 1, category: .music,
@@ -827,6 +900,8 @@ final class GameAudioPlayer: ObservableObject {
         onCue: ((Int, String) -> Void)? = nil) {
         guard ensureEngine(), let folderURL else { return }
         stopDialogue()
+        dialogueGeneration += 1
+        let generation = dialogueGeneration
         status = "Audio: Dialog wird geladen …"
         DispatchQueue.global(qos: .userInitiated).async {
             [weak self] in
@@ -835,6 +910,10 @@ final class GameAudioPlayer: ObservableObject {
                 folderURL: folderURL, pckName: "sfx.pck",
                 streamId: streamId)
             DispatchQueue.main.async {
+                // A newer dialogue/stop/attach superseded this
+                // decode while it ran in the background.
+                guard self.dialogueGeneration == generation,
+                      self.folderURL == folderURL else { return }
                 guard let decoded else {
                     self.status = "Audio: Dialog-Stream nicht gefunden"
                     return
@@ -884,6 +963,7 @@ final class GameAudioPlayer: ObservableObject {
     }
 
     func stopDialogue() {
+        dialogueGeneration += 1
         for work in dialogueCueWork { work.cancel() }
         dialogueCueWork.removeAll()
         dialogueNode.stop()
@@ -1053,8 +1133,10 @@ final class GameAudioPlayer: ObservableObject {
             guard schedule(buffer, on: layer.node, loops: true)
             else { continue }
             layer.pitch.rate = 0.8
+            engineLayerDivisor =
+                Float(max(1, min(Int(count), 4)))
             layer.node.volume = engineBaseVolume *
-                gain(for: .sfx) / Float(max(1, min(Int(count), 4)))
+                gain(for: .sfx) / engineLayerDivisor
             layer.node.play()
             startedLayers += 1
         }
@@ -1125,8 +1207,9 @@ final class GameAudioPlayer: ObservableObject {
         sfxNode.stop()
         stopDialogue()
         stopEngineLoop()
-        for node in eventNodes { node.stop() }
+        for node in eventNodes + longFormNodes { node.stop() }
         nodeEventName.removeAll()
+        activeLongForm.removeAll()
         status = "Audio: gestoppt"
     }
 }

@@ -315,7 +315,8 @@ bool Crowd::spawnOne(Vec2 playerPos) {
         const float len = segmentLength_[chosen];
         const float along = rand01() * len;
         const Vec2 dir = scale(sub(seg.b, seg.a), 1.0F / len);
-        const int direction = rand01() < 0.5F ? 1 : -1;
+        const int direction =
+            seg.directed ? 1 : (rand01() < 0.5F ? 1 : -1);
         // Left-hand flow (Hong Kong): lateral offset sign follows
         // direction so opposing flows pass on consistent sides.
         const float halfWidth = std::max(0.2F, seg.width * 0.5F - 0.35F);
@@ -390,6 +391,11 @@ int Crowd::nextSegment(int current, Vec2 at, Vec2 headingDir) {
         const bool atA = dist(seg.a, at) < 1.6F;
         const bool atB = dist(seg.b, at) < 1.6F;
         if (!atA && !atB) {
+            continue;
+        }
+        // A directed lane piece may only be entered at its start:
+        // entering at b would walk the original lane backwards.
+        if (seg.directed && !atA) {
             continue;
         }
         const Vec2 dir = normalized(atA ? sub(seg.b, seg.a)
@@ -647,7 +653,8 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                     segmentLength_[static_cast<std::size_t>(bestSeg)];
                 ped.segment = bestSeg;
                 ped.along = bestAlong;
-                ped.direction = rand01() < 0.5F ? 1 : -1;
+                ped.direction =
+                    seg.directed ? 1 : (rand01() < 0.5F ? 1 : -1);
                 // Restore flow lateral: rejoining at lateral 0
                 // collapsed the whole crowd onto segment
                 // centrelines after every segment-window swap.
@@ -723,6 +730,15 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                         ped.baseWalkSpeed *
                             kindSpeedFactor(nextSeg.kind),
                         0.7F, 2.2F);
+                } else if (seg.directed) {
+                    // Original lane ends with no successor segment
+                    // resident: leave the network instead of
+                    // walking the lane backwards. The population
+                    // top-up respawns inside the ring.
+                    ped.active = false;
+                    ped.segment = -1;
+                    ped.speed = 0.0F;
+                    break;
                 } else {
                     // Dead end: turn around like a real pedestrian.
                     ped.direction = -ped.direction;
@@ -846,6 +862,21 @@ int sdie_crowd_add_segment(float ax, float ay, float bx, float by,
     segment.kind = kind >= 0 && kind <= 3
                        ? static_cast<sdie::crowd::SegmentKind>(kind)
                        : sdie::crowd::SegmentKind::Sidewalk;
+    return bridgeCrowd().addSegment(segment);
+}
+
+int sdie_crowd_add_segment_directed(float ax, float ay, float bx,
+                                    float by, float z, float width,
+                                    int kind) {
+    sdie::crowd::Segment segment;
+    segment.a = {ax, ay};
+    segment.b = {bx, by};
+    segment.z = z;
+    segment.width = width;
+    segment.kind = kind >= 0 && kind <= 3
+                       ? static_cast<sdie::crowd::SegmentKind>(kind)
+                       : sdie::crowd::SegmentKind::Sidewalk;
+    segment.directed = true;
     return bridgeCrowd().addSegment(segment);
 }
 

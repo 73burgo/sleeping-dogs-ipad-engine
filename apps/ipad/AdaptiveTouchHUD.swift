@@ -517,6 +517,11 @@ struct AdaptiveTouchHUD: View {
         input.acceleratePressed = false
         input.brakePressed = false
         input.handbrakePressed = false
+        // A pending story pulse must not fire into the next
+        // mode/editor state after releaseAll.
+        storyWorkItem?.cancel()
+        storyWorkItem = nil
+        input.storyPressed = false
         // Sprint/turbo is a shared toggle: it must not carry
         // across modes (turbo left on = Wei sprints after
         // exiting; sprint left on = instant turbo on entering).

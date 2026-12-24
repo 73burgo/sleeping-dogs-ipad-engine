@@ -165,6 +165,17 @@ struct ContentView: View {
             (gameDataImporter.isScanning || gameDataImporter.result == nil)
     }
 
+    /// Full-screen overlays pause gameplay update: the world
+    /// (NPCs, traffic, story timers) must not run on behind
+    /// the map, HUD editor, dev menu or main menu. Rendering
+    /// continues so the frozen scene stays visible.
+    private func syncOverlayPause() {
+        input.isOverlayPaused = isLoading || showPressStart ||
+            showMainMenu || showMap || showDevMenu ||
+            showHUDEditor || isTextureGalleryVisible ||
+            isGameDataPanelVisible
+    }
+
     var body: some View {
         ZStack {
             PlayableGameView(textures: gameDataImporter.realTextures,
@@ -222,13 +233,26 @@ struct ContentView: View {
             }
         }
         .task {
+            syncOverlayPause()
             gameDataImporter.startAutomaticallyIfNeeded()
             loadCoreUITextures()
             loadStorySave()
             gameAudio.attach(
                 folderURL: gameDataImporter.resolveGameFolderURL())
         }
+        .onChange(of: showMainMenu) { _, _ in syncOverlayPause() }
+        .onChange(of: showPressStart) { _, _ in syncOverlayPause() }
+        .onChange(of: showMap) { _, _ in syncOverlayPause() }
+        .onChange(of: showDevMenu) { _, _ in syncOverlayPause() }
+        .onChange(of: showHUDEditor) { _, _ in syncOverlayPause() }
+        .onChange(of: isTextureGalleryVisible) { _, _ in
+            syncOverlayPause()
+        }
+        .onChange(of: isGameDataPanelVisible) { _, _ in
+            syncOverlayPause()
+        }
         .onChange(of: isLoading) { _, loading in
+            syncOverlayPause()
             if loading {
                 gameAudio.playLongForm(.loadingLoop)
             } else {
@@ -1875,8 +1899,14 @@ struct ContentView: View {
                  + " (noch nicht spielbar)")
                 .font(.caption)
             Text("Version \(engineVersion) · Build \(buildNumber)")
-            Text(String(format: "FPS %.0f · Scale %.0f%%",
-                        input.framesPerSecond, input.renderScale * 100))
+            Text(String(
+                format: "FPS %.0f · %.1f ms avg · %.1f ms worst"
+                    + " · 1%% low %.0f · Scale %.0f%%",
+                input.framesPerSecond,
+                input.frameTimeMilliseconds,
+                input.worstFrameTimeMilliseconds,
+                input.onePercentLowFramesPerSecond,
+                input.renderScale * 100))
             Text(String(format: "Position %.1f, %.1f",
                         input.playerPosition.x, input.playerPosition.z))
             Text("Real textures: \(gameDataImporter.realTextures.count) (validated \(gameDataImporter.realTextures.filter { $0.isValidated }.count)) · " +
@@ -1904,7 +1934,7 @@ struct ContentView: View {
                 smallMenuButton("Score") {
                     gameAudio.playLongForm(.scoreA)
                 }
-                smallMenuButton("Radio") { gameAudio.startRadio() }
+                smallMenuButton("Radio (offen)") { gameAudio.startRadio() }
                 smallMenuButton("Audio stoppen") { gameAudio.stopAll() }
             }
             HStack(spacing: 10) {

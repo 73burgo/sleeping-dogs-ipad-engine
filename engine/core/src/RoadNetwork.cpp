@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 
 namespace sdie::road {
@@ -87,15 +88,19 @@ bool parseRoadNetwork(const std::uint8_t* data, std::size_t size,
     const std::size_t intTable = segTable + 4 * static_cast<std::size_t>(segCount);
     // sec0 record offset -> lane id, for successor resolution.
     std::unordered_map<std::size_t, int> laneBySec0;
-    struct PendingLink { int lane; std::size_t w16Target; };
-    std::vector<PendingLink> links;
+    std::vector<std::size_t> sec0OfLane;
 
     auto parseObject = [&](std::size_t obj, bool intersection,
                            int objectIndex) {
         if (!r.ok(obj, 128)) return;
         const int numLanes = r.u8(obj + 32);
         if (numLanes <= 0 || numLanes > 32) return;
-        const float speed = intersection ? 8.33f : r.f32(obj + 112);
+        // Intersection objects have no speed field (their +112 is
+        // the lane pointer table); speed is derived from the
+        // successor segment after topology resolution below.
+        const float speed = intersection ? 0.0f : r.f32(obj + 112);
+        const int densityA = intersection ? -1 : r.i32(obj + 60);
+        const int densityB = intersection ? -1 : r.i32(obj + 64);
         const std::size_t lanePtrs = obj + (intersection ? 112 : 128);
         const std::size_t sec0 = r.relPtr(obj + 36);
         for (int i = 0; i < numLanes; ++i) {
@@ -109,6 +114,9 @@ bool parseRoadNetwork(const std::uint8_t* data, std::size_t size,
             lane.speed = speed;
             lane.objectIndex = objectIndex;
             lane.intersection = intersection;
+            lane.densityA = densityA;
+            lane.densityB = densityB;
+            lane.pedestrian = !intersection && speed <= 0.0f;
             const int points = 3 * knots - 2;
             lane.control.reserve(static_cast<std::size_t>(points));
             for (int p = 0; p < points; ++p) {
@@ -118,7 +126,20 @@ bool parseRoadNetwork(const std::uint8_t* data, std::size_t size,
                 lane.control.push_back(
                     {r.f32(at), r.f32(at + 4), r.f32(at + 8)});
             }
-            if (lane.control.size() < 4 || lane.length <= 0.0f) continue;
+            if (lane.control.size() < 4 || lane.length <= 0.0f ||
+                !std::isfinite(lane.length)) continue;
+            bool finite = true;
+            lane.bbox[0] = lane.bbox[2] = lane.control.front().x;
+            lane.bbox[1] = lane.bbox[3] = lane.control.front().y;
+            for (const Vec3f& p : lane.control) {
+                finite = finite && std::isfinite(p.x) &&
+                         std::isfinite(p.y) && std::isfinite(p.z);
+                lane.bbox[0] = std::min(lane.bbox[0], p.x);
+                lane.bbox[1] = std::min(lane.bbox[1], p.y);
+                lane.bbox[2] = std::max(lane.bbox[2], p.x);
+                lane.bbox[3] = std::max(lane.bbox[3], p.y);
+            }
+            if (!finite) continue;
             const int laneId = static_cast<int>(out.lanes.size());
             // sec0 record i: pointer table at sec0, w16 = successor
             // start record (sec2 of the next object).
@@ -126,9 +147,9 @@ bool parseRoadNetwork(const std::uint8_t* data, std::size_t size,
                 const std::size_t rec =
                     r.relPtr(sec0 + 4 * static_cast<std::size_t>(i));
                 laneBySec0[rec] = laneId;
-                if (r.ok(rec + 68, 4)) {
-                    links.push_back({laneId, r.relPtr(rec + 64)});
-                }
+                sec0OfLane.push_back(rec);
+            } else {
+                sec0OfLane.push_back(0);
             }
             out.lanes.push_back(std::move(lane));
         }
@@ -143,45 +164,76 @@ bool parseRoadNetwork(const std::uint8_t* data, std::size_t size,
                     true, i);
     }
     if (out.lanes.empty()) return false;
-    // Successor by geometry: nearest lane start to this lane's end
-    // (sec0 w16 topology exists but intersection record layout
-    // varies; end/start points coincide at junctions, verified
-    // offline). Spatial hash on lane starts, 8 m cells.
-    std::unordered_map<std::int64_t, std::vector<int>> starts;
-    auto cellKey = [](float x, float y) {
-        const auto gx = static_cast<std::int64_t>(std::floor(x / 8.0f)) + 4096;
-        const auto gy = static_cast<std::int64_t>(std::floor(y / 8.0f)) + 4096;
-        return gx * 16384 + gy;
-    };
-    for (int i = 0; i < static_cast<int>(out.lanes.size()); ++i) {
-        const Vec3f& start = out.lanes[static_cast<std::size_t>(i)].control.front();
-        starts[cellKey(start.x, start.y)].push_back(i);
-    }
-    for (int i = 0; i < static_cast<int>(out.lanes.size()); ++i) {
-        Lane& lane = out.lanes[static_cast<std::size_t>(i)];
-        const Vec3f& end = lane.control.back();
-        float best = 64.0f; // 8 m squared
-        int bestId = -1;
-        for (int gx = -1; gx <= 1; ++gx) {
-            for (int gy = -1; gy <= 1; ++gy) {
-                const auto it = starts.find(
-                    cellKey(end.x + gx * 8.0f, end.y + gy * 8.0f));
-                if (it == starts.end()) continue;
-                for (const int cand : it->second) {
-                    if (cand == i) continue;
-                    const Vec3f& start =
-                        out.lanes[static_cast<std::size_t>(cand)].control.front();
-                    const float dx = start.x - end.x;
-                    const float dy = start.y - end.y;
-                    const float d2 = dx * dx + dy * dy;
-                    if (d2 < best) { best = d2; bestId = cand; }
-                }
+    // Original directed topology: sec0 w16 -> successor sec2
+    // record; sec2 w0 = count, w7.. = sec0 records of the lanes
+    // starting there. No geometry fallback: an unresolved lane
+    // simply ends (verified 4,893/4,893 resolve on real data).
+    for (std::size_t i = 0; i < out.lanes.size(); ++i) {
+        const std::size_t rec = sec0OfLane[i];
+        if (rec == 0 || !r.ok(rec + 64, 4)) continue;
+        const std::size_t sec2 = r.relPtr(rec + 64);
+        if (!r.ok(sec2, 32)) continue;
+        const int count = r.i32(sec2);
+        if (count < 1 || count > 8 || !r.ok(sec2 + 28, 4 * static_cast<std::size_t>(count))) continue;
+        for (int k = 0; k < count; ++k) {
+            const std::size_t succSec0 =
+                r.relPtr(sec2 + 28 + 4 * static_cast<std::size_t>(k));
+            const auto it = laneBySec0.find(succSec0);
+            if (it == laneBySec0.end() ||
+                it->second == static_cast<int>(i)) continue;
+            auto& succ = out.lanes[i].successors;
+            if (std::find(succ.begin(), succ.end(), it->second) ==
+                succ.end()) {
+                succ.push_back(it->second);
             }
         }
-        lane.successor = bestId;
+        if (!out.lanes[i].successors.empty()) {
+            out.lanes[i].successor = out.lanes[i].successors.front();
+            ++out.topologyResolved;
+        }
     }
-    (void)links;
-    (void)laneBySec0;
+    // Pedestrian intersection lanes: connect pedestrian segments
+    // (successor or predecessor is a speed-0 segment lane).
+    std::vector<std::vector<int>> predecessors(out.lanes.size());
+    for (std::size_t i = 0; i < out.lanes.size(); ++i) {
+        for (int succ : out.lanes[i].successors) {
+            predecessors[static_cast<std::size_t>(succ)].push_back(
+                static_cast<int>(i));
+        }
+    }
+    for (std::size_t i = 0; i < out.lanes.size(); ++i) {
+        Lane& lane = out.lanes[i];
+        if (!lane.intersection) continue;
+        auto touchesPedestrian = [&](const std::vector<int>& ids) {
+            for (int id : ids) {
+                const Lane& other = out.lanes[static_cast<std::size_t>(id)];
+                if (!other.intersection && other.pedestrian) return true;
+            }
+            return false;
+        };
+        lane.pedestrian = touchesPedestrian(lane.successors) ||
+                          touchesPedestrian(predecessors[i]);
+    }
+    // Intersection speed from the first drivable successor
+    // segment (BFS over topology); pedestrian lanes stay 0.
+    for (Lane& lane : out.lanes) {
+        if (lane.pedestrian) ++out.pedestrianLanes;
+        if (!lane.intersection || lane.pedestrian) continue;
+        std::vector<int> queue = lane.successors;
+        std::vector<char> seen(out.lanes.size(), 0);
+        for (std::size_t head = 0; head < queue.size() && lane.speed <= 0.0f; ++head) {
+            const int id = queue[head];
+            if (id < 0 || seen[static_cast<std::size_t>(id)]) continue;
+            seen[static_cast<std::size_t>(id)] = 1;
+            const Lane& next = out.lanes[static_cast<std::size_t>(id)];
+            if (!next.intersection && next.speed > 0.0f) {
+                lane.speed = next.speed;
+            } else {
+                queue.insert(queue.end(), next.successors.begin(),
+                             next.successors.end());
+            }
+        }
+    }
     return true;
 }
 
@@ -227,27 +279,143 @@ bool sampleLane(const Network& net, int laneId, float distance,
     return true;
 }
 
-int nearestLane(const Network& net, float x, float y, float maxDist,
-                int seed) {
-    int best = -1;
-    float bestScore = maxDist;
-    for (int i = 0; i < static_cast<int>(net.lanes.size()); ++i) {
-        const Lane& lane = net.lanes[static_cast<std::size_t>(i)];
-        if (lane.speed <= 0.0f || lane.intersection) continue;
-        const Vec3f& mid = lane.control[lane.control.size() / 2];
-        const float dx = mid.x - x, dy = mid.y - y;
-        const float d = std::sqrt(dx * dx + dy * dy);
-        // Seed spreads cars over nearby lanes instead of one lane.
-        const float score = d + static_cast<float>((i + seed * 37) % 53);
-        if (d < maxDist && score < bestScore + 53.0f && best < 0) {
-            best = i;
-            bestScore = score;
-        } else if (d < maxDist && score < bestScore) {
-            best = i;
-            bestScore = score;
+namespace {
+
+// Closest point on the lane spline to (x, y): subdivides each
+// Bezier segment, measures point-to-chord distance and returns
+// the arc distance scaled to the chunk's own lane length.
+bool closestOnLane(const Lane& lane, float x, float y,
+                   float& lateral, float& along) {
+    const int segments =
+        static_cast<int>((lane.control.size() + 2) / 3) - 1;
+    if (segments < 1) return false;
+    float best = std::numeric_limits<float>::max();
+    float bestAlong = 0.0f;
+    float travelled = 0.0f;
+    for (int s = 0; s < segments; ++s) {
+        const Vec3f& a = lane.control[static_cast<std::size_t>(3 * s)];
+        const Vec3f& b = lane.control[static_cast<std::size_t>(3 * s + 1)];
+        const Vec3f& c = lane.control[static_cast<std::size_t>(3 * s + 2)];
+        const Vec3f& e = lane.control[static_cast<std::size_t>(3 * s + 3)];
+        Vec3f prev = a;
+        for (int step = 1; step <= 8; ++step) {
+            const Vec3f p = bezier(a, b, c, e,
+                                   static_cast<float>(step) / 8.0f);
+            const float abx = p.x - prev.x, aby = p.y - prev.y;
+            const float len2 = abx * abx + aby * aby;
+            const float chord = std::sqrt(len2);
+            float t = 0.0f;
+            if (len2 > 1e-8f) {
+                t = std::clamp(((x - prev.x) * abx + (y - prev.y) * aby) /
+                                   len2,
+                               0.0f, 1.0f);
+            }
+            const float dx = x - (prev.x + abx * t);
+            const float dy = y - (prev.y + aby * t);
+            const float d2 = dx * dx + dy * dy;
+            if (d2 < best) {
+                best = d2;
+                bestAlong = travelled + chord * t;
+            }
+            travelled += chord;
+            prev = p;
         }
     }
-    return best;
+    lateral = std::sqrt(best);
+    // Chord sum underestimates arc length slightly; rescale to
+    // the original length field so spawn distance matches the
+    // distance sampleLane() will travel.
+    along = travelled > 0.01f
+                ? std::clamp(bestAlong * lane.length / travelled, 0.0f,
+                             lane.length)
+                : 0.0f;
+    return true;
+}
+
+bool laneInClass(const Lane& lane, bool pedestrianOnly) {
+    if (pedestrianOnly) return lane.pedestrian;
+    return !lane.pedestrian && !lane.intersection && lane.speed > 0.0f;
+}
+
+std::vector<LanePick> candidatesNear(const Network& net, float x,
+                                     float y, float radius,
+                                     bool pedestrianOnly) {
+    std::vector<LanePick> out;
+    if (!std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(radius) || radius < 0.0f) {
+        return out;
+    }
+    for (int i = 0; i < static_cast<int>(net.lanes.size()); ++i) {
+        const Lane& lane = net.lanes[static_cast<std::size_t>(i)];
+        if (!laneInClass(lane, pedestrianOnly)) continue;
+        // Control-polygon bbox prefilter (Bezier stays inside).
+        if (x < lane.bbox[0] - radius || x > lane.bbox[2] + radius ||
+            y < lane.bbox[1] - radius || y > lane.bbox[3] + radius) {
+            continue;
+        }
+        float lateral = 0, along = 0;
+        if (!closestOnLane(lane, x, y, lateral, along)) continue;
+        if (lateral <= radius) out.push_back({i, along, lateral});
+    }
+    std::sort(out.begin(), out.end(), [](const LanePick& a,
+                                         const LanePick& b) {
+        if (a.lateralDistance != b.lateralDistance)
+            return a.lateralDistance < b.lateralDistance;
+        return a.lane < b.lane;
+    });
+    return out;
+}
+
+} // namespace
+
+LanePick nearestLaneAt(const Network& net, float x, float y,
+                       float maxDist, int seed, bool pedestrianOnly) {
+    const auto candidates = candidatesNear(net, x, y, maxDist,
+                                           pedestrianOnly);
+    if (candidates.empty()) return {};
+    if (seed == 0) return candidates.front();
+    // Deterministic spread over the nearest few so simultaneous
+    // spawns do not stack; never reaches past 6th nearest.
+    const std::size_t spread = std::min<std::size_t>(candidates.size(), 6);
+    std::uint32_t hash = static_cast<std::uint32_t>(seed) * 2654435761U;
+    hash ^= hash >> 13U;
+    return candidates[hash % spread];
+}
+
+int nearestLane(const Network& net, float x, float y, float maxDist,
+                int seed) {
+    return nearestLaneAt(net, x, y, maxDist, seed, false).lane;
+}
+
+std::vector<int> lanesNear(const Network& net, float x, float y,
+                           float radius, bool pedestrianOnly,
+                           std::size_t maxOut) {
+    std::vector<int> out;
+    for (const LanePick& pick :
+         candidatesNear(net, x, y, radius, pedestrianOnly)) {
+        if (out.size() >= maxOut) break;
+        out.push_back(pick.lane);
+    }
+    return out;
+}
+
+int pickSuccessor(const Network& net, int laneId, int seed,
+                  bool pedestrianOnly) {
+    if (laneId < 0 || laneId >= static_cast<int>(net.lanes.size())) {
+        return -1;
+    }
+    std::vector<int> options;
+    for (int succ : net.lanes[static_cast<std::size_t>(laneId)].successors) {
+        const Lane& lane = net.lanes[static_cast<std::size_t>(succ)];
+        if (pedestrianOnly ? lane.pedestrian : !lane.pedestrian) {
+            options.push_back(succ);
+        }
+    }
+    if (options.empty()) return -1;
+    std::uint32_t hash =
+        (static_cast<std::uint32_t>(seed) + 0x9E3779B9U) * 2654435761U;
+    hash ^= hash >> 13U;
+    return options[hash % options.size()];
 }
 
 } // namespace sdie::road
@@ -282,4 +450,50 @@ extern "C" int sdie_road_nearest(float x, float y, float maxDist,
                                  int seed) {
     if (!gLoaded) return -1;
     return sdie::road::nearestLane(gNetwork, x, y, maxDist, seed);
+}
+
+extern "C" int sdie_road_nearest_ex(float x, float y, float maxDist,
+                                    int seed, int pedestrianOnly,
+                                    float* out) {
+    if (!gLoaded || out == nullptr) return -1;
+    const auto pick = sdie::road::nearestLaneAt(
+        gNetwork, x, y, maxDist, seed, pedestrianOnly != 0);
+    out[0] = static_cast<float>(pick.lane);
+    out[1] = pick.distanceAlong;
+    out[2] = pick.lateralDistance;
+    return pick.lane;
+}
+
+extern "C" int sdie_road_pick_successor(int laneId, int seed,
+                                        int pedestrianOnly) {
+    if (!gLoaded) return -1;
+    return sdie::road::pickSuccessor(gNetwork, laneId, seed,
+                                     pedestrianOnly != 0);
+}
+
+extern "C" int sdie_road_lanes_near(float x, float y, float radius,
+                                    int pedestrianOnly, int* out,
+                                    int maxOut) {
+    if (!gLoaded || out == nullptr || maxOut <= 0) return 0;
+    const auto lanes = sdie::road::lanesNear(
+        gNetwork, x, y, radius, pedestrianOnly != 0,
+        static_cast<std::size_t>(maxOut));
+    for (std::size_t i = 0; i < lanes.size(); ++i) out[i] = lanes[i];
+    return static_cast<int>(lanes.size());
+}
+
+extern "C" int sdie_road_lane_info(int laneId, float* out) {
+    if (!gLoaded || out == nullptr || laneId < 0 ||
+        laneId >= static_cast<int>(gNetwork.lanes.size())) {
+        return 0;
+    }
+    const auto& lane = gNetwork.lanes[static_cast<std::size_t>(laneId)];
+    out[0] = lane.speed;
+    out[1] = lane.length;
+    out[2] = lane.pedestrian ? 1.0f : 0.0f;
+    out[3] = static_cast<float>(lane.successors.size());
+    out[4] = static_cast<float>(lane.densityA);
+    out[5] = static_cast<float>(lane.densityB);
+    out[6] = lane.intersection ? 1.0f : 0.0f;
+    return 1;
 }

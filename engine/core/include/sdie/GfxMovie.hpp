@@ -19,8 +19,16 @@
 //    DefineFont3 (font name, glyph outlines, code table,
 //    advances -- DINCondensedTT / Proxima Nova Lt Cyr /
 //    Magistral Medium), DefineEditText (bounds, font, size,
-//    initial HTML text), PlaceObject2 (depth, character,
-//    matrix) and DefineSprite frame counts.
+//    initial HTML text), PlaceObject2/3 (depth, character,
+//    matrix, instance name), RemoveObject2 and DefineSprite
+//    timelines recursively.
+//  - FINAL RESET probe (24.12.2026, all 88 UI.big movies):
+//    88/88 parse, stage 25600x14400 twips (1280x720 pt), 30 fps.
+//    Root placements are only 1,111 of 30,468 total: 28,033
+//    PlaceObject2 + 1,324 PlaceObject3 live inside the 3,014
+//    DefineSprites, plus 1,117 RemoveObject2. The previous
+//    parser dropped all of those, i.e. ~96% of the original
+//    layout; placements now carry their sprite id (0 = root).
 //  - NOT executed: ActionScript (DoAction/DoInitAction and the
 //    GFx custom tags 1000/1009). Dynamic behaviour scripted in
 //    the movies (list selection, tweens, Localizer) is therefore
@@ -87,7 +95,22 @@ struct Placement {
     float scaleX = 1.0F;
     float scaleY = 1.0F;
     std::string name; // instance name, "" when none
-    int frame = 0;    // frame the placement appears on
+    int frame = 0;    // frame within its timeline
+    // Timeline the placement belongs to: 0 = root, otherwise
+    // the DefineSprite character id. Layout reconstruction must
+    // compose root -> sprite -> ... matrices; a flat list of
+    // root placements alone is NOT the original layout.
+    std::uint16_t spriteId = 0;
+    bool placeObject3 = false; // tag 70 instead of 26
+};
+
+// RemoveObject2: character at `depth` leaves the timeline on
+// `frame` (spriteId 0 = root). Needed to evaluate a timeline
+// at a given frame instead of stacking every placement ever.
+struct Removal {
+    std::uint16_t depth = 0;
+    std::uint16_t spriteId = 0;
+    int frame = 0;
 };
 
 struct Movie {
@@ -100,9 +123,14 @@ struct Movie {
     std::vector<Export> exports;
     std::vector<Font> fonts;
     std::vector<EditText> editTexts;
-    std::vector<Placement> placements; // root timeline
+    // Root + every DefineSprite timeline (see Placement::spriteId).
+    std::vector<Placement> placements;
+    std::vector<Removal> removals;
     std::size_t spriteCount = 0;
+    std::size_t rootPlacementCount = 0;
     std::size_t actionScriptBytes = 0; // DoAction/DoInitAction payload
+    // GFx custom tags 1000/1009 payload bytes (not executed).
+    std::size_t gfxCustomTagBytes = 0;
     // Export name for a character id, "" when not exported.
     [[nodiscard]] std::string exportName(std::uint16_t id) const;
 };
