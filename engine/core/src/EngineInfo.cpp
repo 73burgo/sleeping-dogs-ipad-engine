@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "2.0.0";
+    return "2.1.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 19: Original camera, real collision, combat";
+    return "Milestone 20: Enemy combat, story NIS, German UI, traffic";
 }
 
 } // namespace sdie

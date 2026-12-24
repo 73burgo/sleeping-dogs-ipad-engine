@@ -1,5 +1,6 @@
 #include "sdie/ChunkTree.hpp"
 #include "sdie/Collision.hpp"
+#include "sdie/CombatAI.hpp"
 #include "sdie/CityCatalog.hpp"
 #include "sdie/DdsDecode.hpp"
 #include "sdie/DynamicResolution.hpp"
@@ -13,6 +14,7 @@
 #include "sdie/DdsDecode.hpp"
 #include "sdie/Qcmp.hpp"
 #include "sdie/ResourceSignature.hpp"
+#include "sdie/RoadNetwork.hpp"
 #include "sdie/WorldStreaming.hpp"
 
 #include <algorithm>
@@ -154,7 +156,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "2.0.0", "engine version is 2.0.0");
+    passed &= check(sdie::engineVersion() == "2.1.0", "engine version is 2.1.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1708,6 +1710,65 @@ int main() {
             nullptr, &height, nullptr);
         passed &= check(found == 1 && nearlyEqual(height, 0.0, 0.01),
                         "ground height from AABB top");
+    }
+
+    // Combat AI (2.1.0): approach -> circle -> telegraph (counter
+    // window) -> strike damages Wei -> recover; hits stun; KO ends.
+    {
+        using namespace sdie::combat;
+        Enemy e;
+        auto r = stepEnemy(e, 0.1F, 8.0F, false, true, 0.0F, false);
+        passed &= check(r.state == EnemyState::Approach && r.advance > 0,
+                        "combat enemy aggros and approaches");
+        r = stepEnemy(e, 0.1F, 1.8F, true, true, 0.0F, false);
+        passed &= check(r.state == EnemyState::Circle,
+                        "combat enemy circles at fight distance");
+        for (int i = 0; i < 20 && e.state != EnemyState::Telegraph; ++i) {
+            r = stepEnemy(e, 0.1F, 1.8F, true, true, 0.0F, false);
+        }
+        passed &= check(e.state == EnemyState::Telegraph &&
+                            r.counterWindow,
+                        "combat telegraph opens counter window");
+        float damage = 0.0F;
+        for (int i = 0; i < 20 && e.state != EnemyState::Recover; ++i) {
+            r = stepEnemy(e, 0.1F, 1.8F, true, true, 0.0F, false);
+            damage += r.damageToPlayer;
+        }
+        passed &= check(damage > 0.0F && e.state == EnemyState::Recover,
+                        "combat strike damages Wei then recovers");
+        const float hpBefore = e.health;
+        r = stepEnemy(e, 0.1F, 1.8F, true, true, comboDamage(0), false);
+        passed &= check(e.state == EnemyState::HitStun &&
+                            e.health < hpBefore,
+                        "combat Wei hit stuns enemy");
+        r = stepEnemy(e, 0.1F, 1.8F, true, true, 0.0F, true);
+        passed &= check(e.health <= hpBefore - comboDamage(0) -
+                            kCounterDamage + 0.01F,
+                        "combat counter deals heavy damage");
+        e.health = 5.0F;
+        r = stepEnemy(e, 0.1F, 1.8F, true, true, comboDamage(4), false);
+        passed &= check(e.state == EnemyState::KnockedOut &&
+                            r.justKnockedOut,
+                        "combat enemy KO at zero health");
+        // Only one attacker at a time: no slot, no telegraph.
+        Enemy waiter;
+        waiter.state = EnemyState::Circle;
+        for (int i = 0; i < 30; ++i) {
+            stepEnemy(waiter, 0.1F, 1.8F, true, false, 0.0F, false);
+        }
+        passed &= check(waiter.state == EnemyState::Circle,
+                        "combat attack slot limits attackers");
+        passed &= check(comboDamage(4) > comboDamage(0),
+                        "combat combo damage escalates");
+    }
+
+    {
+        sdie::road::Network net;
+        const std::uint8_t tiny[16] = {};
+        passed &= check(!sdie::road::parseRoadNetwork(tiny, sizeof(tiny), net),
+                        "road parser rejects truncated chunk");
+        passed &= check(sdie_road_load(tiny, sizeof(tiny)) == -1,
+                        "road bridge rejects truncated chunk");
     }
 
     std::cout << "All engine core tests passed.\n";

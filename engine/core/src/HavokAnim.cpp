@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <unordered_map>
 
 namespace sdie {
 namespace {
@@ -130,7 +132,8 @@ struct Reader {
     void align4() { pos = (pos + 3) & ~std::size_t(3); }
 };
 
-bool parseScalarSpline(Reader& r, int compCount, AnimSpline& out) {
+bool parseScalarSpline(Reader& r, int compCount, AnimSpline& out,
+                       int cpBytes = 2) {
     const int count = r.u16();
     const int degree = r.u8();
     if (!r.ok || count <= 0 || count > 4096 || degree < 1 || degree > 3)
@@ -150,7 +153,11 @@ bool parseScalarSpline(Reader& r, int compCount, AnimSpline& out) {
     out.controlPoints.reserve(static_cast<std::size_t>(count + 1) * compCount);
     for (int i = 0; i < count + 1; ++i) {
         for (int c = 0; c < compCount; ++c) {
-            const float q = static_cast<float>(r.u16()) / 65535.0F;
+            // Scale splines use u8 control points when the mask
+            // quantization byte is 0x05 (NIS clips), u16 at 0x45.
+            const float q = cpBytes == 1
+                                ? static_cast<float>(r.u8()) / 255.0F
+                                : static_cast<float>(r.u16()) / 65535.0F;
             out.controlPoints.push_back(ranges[c][0] +
                                         q * (ranges[c][1] - ranges[c][0]));
         }
@@ -408,7 +415,7 @@ bool parseAnimationChunk(const std::uint8_t* chunk, std::size_t chunkSize,
         if (u32(data + candidate) != 3) continue;
         const float duration = f32(data + candidate + 4);
         const std::uint32_t tracks = u32(data + candidate + 8);
-        if (duration > 0.05F && duration < 120.0F && tracks >= 1 &&
+        if (duration > 0.05F && duration < 600.0F && tracks >= 1 &&
             tracks <= 300) {
             off = candidate;
             found = true;
@@ -442,13 +449,31 @@ bool parseAnimationChunk(const std::uint8_t* chunk, std::size_t chunkSize,
     const std::size_t dataSize = arraySizes[4];
     if (!rangeOk(dataStart, dataSize, packSize))
         return fail("animation data blob outside chunk");
-    // Binding: transformTrackToBoneIndices i16 array at offset 448.
-    if (!rangeOk(448, static_cast<std::size_t>(trackCount) * 2, packSize))
+    // Binding: transformTrackToBoneIndices i16 array. Locomotion
+    // clips put it at 448; NIS clips (float tracks, testSkeleton
+    // string) at 464 with identity indices. Search for the identity
+    // sequence first, fall back to 448.
+    std::size_t bindingStart = 448;
+    for (std::size_t cand = 400; cand + 16 <= off; cand += 2) {
+        bool identity = true;
+        for (int i = 0; i < 8; ++i) {
+            const std::uint16_t raw = static_cast<std::uint16_t>(
+                data[cand + i * 2] | (data[cand + i * 2 + 1] << 8));
+            if (raw != static_cast<std::uint16_t>(i)) {
+                identity = false;
+                break;
+            }
+        }
+        if (identity) { bindingStart = cand; break; }
+    }
+    if (!rangeOk(bindingStart,
+                 static_cast<std::size_t>(trackCount) * 2, packSize))
         return fail("binding indices truncated");
     out.boneIndices.resize(static_cast<std::size_t>(trackCount));
     for (int i = 0; i < trackCount; ++i) {
         const std::uint16_t raw = static_cast<std::uint16_t>(
-            data[448 + i * 2] | (data[448 + i * 2 + 1] << 8));
+            data[bindingStart + i * 2] |
+            (data[bindingStart + i * 2 + 1] << 8));
         out.boneIndices[static_cast<std::size_t>(i)] =
             static_cast<std::int16_t>(raw);
     }
@@ -499,7 +524,10 @@ bool parseAnimationChunk(const std::uint8_t* chunk, std::size_t chunkSize,
                     AnimSpline& spline =
                         channel == 0 ? track.posSpline : track.scaleSpline;
                     if (dynCount > 0) {
-                        if (!parseScalarSpline(reader, dynCount, spline))
+                        const int cpBytes =
+                            (channel == 2 && mask[0] == 0x05) ? 1 : 2;
+                        if (!parseScalarSpline(reader, dynCount, spline,
+                                               cpBytes))
                             return fail("scalar spline truncated");
                         auto& dyn = channel == 0 ? track.posDyn
                                                  : track.scaleDyn;
@@ -614,6 +642,53 @@ int sdie_skeleton_bone_names(const std::uint8_t* chunk, std::size_t chunkSize,
     return static_cast<int>(skeleton.boneCount());
 }
 
+namespace {
+// Parsed skeleton/clip cache (2.1.0 perf): the bridge used to
+// re-parse the skeleton and clip chunks on every call - several
+// characters per frame made that the dominant CPU cost (23 fps).
+// Keyed by size + FNV-1a over head/tail, so identical chunks hit.
+std::uint64_t chunkKey(const std::uint8_t* data, std::size_t size) {
+    std::uint64_t hash = 1469598103934665603ULL ^ size;
+    const std::size_t head = std::min<std::size_t>(size, 4096);
+    for (std::size_t i = 0; i < head; ++i) {
+        hash = (hash ^ data[i]) * 1099511628211ULL;
+    }
+    if (size > 4096) {
+        for (std::size_t i = size - 4096; i < size; ++i) {
+            hash = (hash ^ data[i]) * 1099511628211ULL;
+        }
+    }
+    return hash;
+}
+std::unordered_map<std::uint64_t, std::shared_ptr<sdie::Skeleton>>
+    gSkeletons;
+std::unordered_map<std::uint64_t, std::shared_ptr<sdie::AnimClip>> gClips;
+std::shared_ptr<sdie::Skeleton> cachedSkeleton(const std::uint8_t* chunk,
+                                               std::size_t size) {
+    if (!chunk || size == 0) return nullptr;
+    const auto key = chunkKey(chunk, size);
+    const auto it = gSkeletons.find(key);
+    if (it != gSkeletons.end()) return it->second;
+    auto skeleton = std::make_shared<sdie::Skeleton>();
+    if (!sdie::parseSkeletonChunk(chunk, size, *skeleton)) return nullptr;
+    if (gSkeletons.size() > 8) gSkeletons.clear();
+    gSkeletons[key] = skeleton;
+    return skeleton;
+}
+std::shared_ptr<sdie::AnimClip> cachedClip(const std::uint8_t* chunk,
+                                           std::size_t size) {
+    if (!chunk || size == 0) return nullptr;
+    const auto key = chunkKey(chunk, size);
+    const auto it = gClips.find(key);
+    if (it != gClips.end()) return it->second;
+    auto clip = std::make_shared<sdie::AnimClip>();
+    if (!sdie::parseAnimationChunk(chunk, size, *clip)) return nullptr;
+    if (gClips.size() > 64) gClips.clear();
+    gClips[key] = clip;
+    return clip;
+}
+} // namespace
+
 int sdie_sample_skin_matrices(const std::uint8_t* skeletonChunk,
                               std::size_t skeletonChunkSize,
                               const std::uint8_t* clipA, std::size_t clipASize,
@@ -622,20 +697,16 @@ int sdie_sample_skin_matrices(const std::uint8_t* skeletonChunk,
                               float timeB, int loopB, float weightB,
                               float* outMatrices, int maxBones,
                               float* outRootDuration) {
-    sdie::Skeleton skeleton;
-    if (!sdie::parseSkeletonChunk(skeletonChunk, skeletonChunkSize, skeleton))
-        return -1;
-    sdie::AnimClip parsedA, parsedB;
-    const sdie::AnimClip* a = nullptr;
-    const sdie::AnimClip* b = nullptr;
-    if (clipA && clipASize > 0) {
-        if (!sdie::parseAnimationChunk(clipA, clipASize, parsedA)) return -1;
-        a = &parsedA;
-    }
-    if (clipB && clipBSize > 0 && weightB > 0.001F) {
-        if (!sdie::parseAnimationChunk(clipB, clipBSize, parsedB)) return -1;
-        b = &parsedB;
-    }
+    const auto skeletonPtr = cachedSkeleton(skeletonChunk, skeletonChunkSize);
+    if (!skeletonPtr) return -1;
+    const sdie::Skeleton& skeleton = *skeletonPtr;
+    const auto clipPtrA = cachedClip(clipA, clipASize);
+    const auto clipPtrB = weightB > 0.001F
+                              ? cachedClip(clipB, clipBSize)
+                              : nullptr;
+    const sdie::AnimClip* a = clipPtrA.get();
+    const sdie::AnimClip* b = clipPtrB.get();
+    if (clipA && clipASize > 0 && !a) return -1;
     sdie::AnimPose pose;
     if (!sdie::samplePoseBlend(skeleton, a, timeA, loopA != 0, b, timeB,
                                loopB != 0, weightB, pose))

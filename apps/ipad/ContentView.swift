@@ -40,6 +40,8 @@ struct ContentView: View {
                              scenes: gameDataImporter.extractionStats.scenes,
                              skeletonChunk: gameDataImporter.extractionStats.skeletonChunk,
                              animationChunks: gameDataImporter.extractionStats.animationChunks,
+                             roadChunk: gameDataImporter.extractionStats.roadChunk,
+                             localizedChunks: gameDataImporter.extractionStats.localizedChunks,
                              catalog: gameDataImporter.extractionStats.cityCatalog,
                              cityStreamer: gameDataImporter.makeCityStreamer(),
                              input: input)
@@ -80,6 +82,15 @@ struct ContentView: View {
                     joystick
                     Spacer()
                     VStack(alignment: .trailing, spacing: 10) {
+                        if !input.subtitleText.isEmpty {
+                            Text(input.subtitleText)
+                                .font(.headline)
+                                .multilineTextAlignment(.center)
+                                .padding(10)
+                                .background(.black.opacity(0.7),
+                                            in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.white)
+                        }
                         Text(input.infoText)
                             .font(.caption)
                             .multilineTextAlignment(.trailing)
@@ -89,6 +100,13 @@ struct ContentView: View {
                                         in: RoundedRectangle(cornerRadius: 12))
                             .foregroundStyle(.white)
                         HStack(spacing: 12) {
+                            controlButton("Story", systemImage: "film.fill",
+                                          isActive: false) {
+                                input.storyPressed = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    input.storyPressed = false
+                                }
+                            }
                             controlButton("Schlag", systemImage: "hand.raised.fill",
                                           isActive: input.hitFlash) {
                                 input.punchPressed = true
@@ -274,7 +292,7 @@ struct ContentView: View {
                 bytesPerRow: width * 4,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGBitmapInfo(rawValue:
-                    CGImageAlphaInfo.premultipliedLast.rawValue),
+                    CGImageAlphaInfo.last.rawValue // straight alpha: ring was white),
                 provider: provider, decode: nil,
                 shouldInterpolate: false, intent: .defaultIntent)
         else { return nil }
@@ -301,6 +319,8 @@ struct ContentView: View {
                  "Diffuse mapped: \(gameDataImporter.extractionStats.diffuseMapped)")
             Text("QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses) · " +
                  "\(gameDataImporter.extractionStats.realVertices) verts")
+            Text("Wei HP \(Int(input.playerHealth))\(input.enemyHealthText.isEmpty ? "" : " · \(input.enemyHealthText)")\(input.counterPrompt ? " · JETZT BLOCK = KONTER!" : "")")
+                .foregroundStyle(input.counterPrompt ? .red : .white)
             Text("Mission: \(input.missionText) · Ziel \(Int(simdLength(input.playerPosition, input.targetPosition))) m · HK$ \(input.money)")
             Text(characterLine)
             if !input.sceneMeshNames.isEmpty {

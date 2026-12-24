@@ -20,6 +20,35 @@ private func sdieSampleSkinMatrices(
     _ outMatrices: UnsafeMutablePointer<Float>?, _ maxBones: Int,
     _ outRootDuration: UnsafeMutablePointer<Float>?) -> Int32
 
+// Combat AI bridge (engine/core/src/CombatAI.cpp, 2.1.0).
+@_silgen_name("sdie_combat_step")
+private func sdieCombatStep(
+    _ stateIn: UnsafePointer<Float>?, _ dt: Float, _ distance: Float,
+    _ aggro: Int32, _ attackSlotFree: Int32, _ playerHitDamage: Float,
+    _ countered: Int32, _ stateOut: UnsafeMutablePointer<Float>?)
+@_silgen_name("sdie_combo_damage")
+private func sdieComboDamage(_ comboIndex: Int32) -> Float
+
+// Localization bridge (engine/core/src/Localization.cpp, 2.1.0).
+@_silgen_name("sdie_loc_load")
+private func sdieLocLoad(_ chunk: UnsafePointer<UInt8>?,
+                         _ size: Int) -> Int32
+@_silgen_name("sdie_loc_lookup")
+private func sdieLocLookup(_ key: UInt32,
+                           _ buffer: UnsafeMutablePointer<CChar>?,
+                           _ capacity: Int32) -> Int32
+
+// RoadNetwork bridge (engine/core/src/RoadNetwork.cpp, 2.1.0).
+@_silgen_name("sdie_road_load")
+private func sdieRoadLoad(_ chunk: UnsafePointer<UInt8>?,
+                          _ size: Int) -> Int32
+@_silgen_name("sdie_road_sample")
+private func sdieRoadSample(_ laneId: Int32, _ distance: Float,
+                            _ out: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_road_nearest")
+private func sdieRoadNearest(_ x: Float, _ y: Float,
+                             _ maxDist: Float, _ seed: Int32) -> Int32
+
 // City streaming planner bridge (engine/core/src/WorldStreaming.cpp, 1.8.0).
 @_silgen_name("sdie_plan_scene_streaming")
 private func sdiePlanSceneStreaming(
@@ -78,6 +107,11 @@ final class PlayableInputModel: ObservableObject {
     @Published var nearbyText = ""
     @Published var missionText = "Erreiche den Marktstand"
     @Published var money = 0
+    @Published var playerHealth: Float = 100
+    @Published var enemyHealthText = ""
+    @Published var counterPrompt = false
+    @Published var storyPressed = false
+    @Published var subtitleText = ""
     @Published var isDriving = false
     @Published var sceneMeshNames = ""
     /// Incremented by the Stadt button; coordinator teleports to the
@@ -98,6 +132,8 @@ struct PlayableGameView: UIViewRepresentable {
     var scenes: [SceneData] = []
     var skeletonChunk: Data? = nil
     var animationChunks: [String: Data] = [:]
+    var roadChunk: Data? = nil
+    var localizedChunks: [String: Data] = [:]
     var catalog = CityCatalogData()
     var cityStreamer: ((Int, Set<UInt32>) -> StreamedCityEntry?)?
     let input: PlayableInputModel
@@ -112,7 +148,7 @@ struct PlayableGameView: UIViewRepresentable {
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = MTLClearColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1)
         view.preferredFramesPerSecond = 60
-        view.sampleCount = 4 // MSAA anti-aliasing
+        view.sampleCount = 2 // MSAA (2.1.0 perf: 4x cost 23 fps)
         view.isPaused = false
         view.enableSetNeedsDisplay = false
         context.coordinator.setTextures(textures)
@@ -121,6 +157,8 @@ struct PlayableGameView: UIViewRepresentable {
         context.coordinator.setAnimation(skeleton: skeletonChunk,
                                          clips: animationChunks)
         context.coordinator.setCatalog(catalog, streamer: cityStreamer)
+        context.coordinator.setRoadNetwork(roadChunk)
+        context.coordinator.setLocalization(localizedChunks)
         return view
     }
 
@@ -131,6 +169,8 @@ struct PlayableGameView: UIViewRepresentable {
         context.coordinator.setAnimation(skeleton: skeletonChunk,
                                          clips: animationChunks)
         context.coordinator.setCatalog(catalog, streamer: cityStreamer)
+        context.coordinator.setRoadNetwork(roadChunk)
+        context.coordinator.setLocalization(localizedChunks)
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -224,7 +264,35 @@ struct PlayableGameView: UIViewRepresentable {
         private var dodgeDirection = SIMD2<Float>(0, 1)
         private var wasDodgePressed = false
         private var lockTargetIndex: Int?
+        // Enemy combat (2.1.0): three thugs with the C++ state
+        // machine (approach/circle/telegraph/strike/recover/
+        // hit-stun/KO) and real THG_*/STR_Reac_*/GRD_KO_* clips.
+        private struct Enemy {
+            var pos = SIMD3<Float>(0, 0, 0)
+            var facing: Float = 0
+            var state: [Float] = [100, 0, 0, 0, 1, 0, 0]
+            var clip = "STR_Idle_Ready"
+            var clipTime: Float = 0
+            var pendingHit: Float = 0
+            var pendingCounter = false
+            var counterWindow = false
+        }
+        private var enemies: [Enemy] = []
+        private var playerHealth: Float = 100
+        private var playerHitUntil: Float = -10
+        private var fightRewarded = false
+        // Story NIS (2.1.0): Vendor Extortion intro playback.
+        private var storyStart: Float = -1000
+        private var storyActive = false
+        private var wasStoryPressed = false
+        private var localizationLoaded = false
+        private var localizationKey = 0
         private var trafficCars: [(pos: SIMD3<Float>, yaw: Float, speed: Float)] = []
+        // Lane traffic (2.1.0): cars follow original RoadNetwork
+        // lanes (left-hand traffic, segment speed limits).
+        private var roadLoaded = false
+        private var roadChunkKey = 0
+        private var laneCars: [(lane: Int, dist: Float, speed: Float)] = []
         private var sceneActivated = false
         /// Game-space origin (x, y ground, z up) at the market spawn;
         /// render space is relative to it: (x, z-up, -y). Verified
@@ -430,7 +498,7 @@ struct PlayableGameView: UIViewRepresentable {
             descriptor.vertexDescriptor = vertexDescriptor
             descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
             descriptor.depthAttachmentPixelFormat = .depth32Float
-            descriptor.rasterSampleCount = 4
+            descriptor.rasterSampleCount = 2
             pipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
             let shadowDescriptor = MTLRenderPipelineDescriptor()
             shadowDescriptor.vertexFunction = vertex
@@ -445,7 +513,7 @@ struct PlayableGameView: UIViewRepresentable {
             shadowDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
             shadowDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
             shadowDescriptor.depthAttachmentPixelFormat = .depth32Float
-            shadowDescriptor.rasterSampleCount = 4
+            shadowDescriptor.rasterSampleCount = 2
             shadowPipeline = try? device.makeRenderPipelineState(
                 descriptor: shadowDescriptor)
             let shadowDepth = MTLDepthStencilDescriptor()
@@ -1270,6 +1338,42 @@ struct PlayableGameView: UIViewRepresentable {
             }
         }
 
+        func setLocalization(_ chunks: [String: Data]) {
+            let key = chunks.values.reduce(0) { $0 + $1.count }
+            guard key != localizationKey, !chunks.isEmpty else { return }
+            localizationKey = key
+            var total: Int32 = 0
+            for chunk in chunks.values {
+                total = chunk.withUnsafeBytes { bytes in
+                    sdieLocLoad(
+                        bytes.baseAddress?
+                            .assumingMemoryBound(to: UInt8.self),
+                        bytes.count)
+                }
+            }
+            localizationLoaded = total > 0
+        }
+
+        /// Original German string by key hash, or fallback.
+        private func loc(_ key: UInt32, _ fallback: String) -> String {
+            guard localizationLoaded else { return fallback }
+            var buffer = [CChar](repeating: 0, count: 512)
+            let length = sdieLocLookup(key, &buffer, 512)
+            return length > 0 ? String(cString: buffer) : fallback
+        }
+
+        func setRoadNetwork(_ chunk: Data?) {
+            guard let chunk, chunk.count != roadChunkKey else { return }
+            roadChunkKey = chunk.count
+            let lanes = chunk.withUnsafeBytes { bytes in
+                sdieRoadLoad(
+                    bytes.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                    bytes.count)
+            }
+            roadLoaded = lanes > 0
+            laneCars = []
+        }
+
         /// Nominal ground speed of each locomotion cycle; playback
         /// rate scales so feet roughly match the player's speed.
         private func clipRate(_ clip: String) -> Float {
@@ -1285,7 +1389,13 @@ struct PlayableGameView: UIViewRepresentable {
             guard skeletonChunk != nil else { return }
             let punchAge = elapsed - punchTime
             let desired: String
-            if elapsed < dodgeUntil &&
+            if storyActive &&
+                animationChunks["NIS_VENDOR_EXTORTION_INTRO_WEI"] != nil {
+                desired = "NIS_VENDOR_EXTORTION_INTRO_WEI"
+            } else if elapsed < playerHitUntil &&
+                animationChunks["BCK_Reac_Light"] != nil {
+                desired = "BCK_Reac_Light"
+            } else if elapsed < dodgeUntil &&
                 animationChunks["DEF_Evade_Dodge"] != nil {
                 desired = "DEF_Evade_Dodge"
             } else if elapsed < blockUntil &&
@@ -1313,7 +1423,11 @@ struct PlayableGameView: UIViewRepresentable {
                 animClip = desired
                 // Jab starts at its first frame; locomotion keeps
                 // phase continuity through the crossfade.
-                animTime = desired.hasPrefix("STR_") || desired.hasPrefix("DEF_") ? 0 : animTime
+                animTime = desired.hasPrefix("NIS_")
+                    ? elapsed - storyStart
+                    : desired.hasPrefix("STR_") ||
+                      desired.hasPrefix("DEF_") ||
+                      desired.hasPrefix("BCK_") ? 0 : animTime
                 animBlend = 0
             }
             animTime += dt * clipRate(animClip)
@@ -1334,7 +1448,7 @@ struct PlayableGameView: UIViewRepresentable {
             let prevData = prevClip.flatMap { animationChunks[$0] }
             var matrices = [Float](repeating: 0, count: 256 * 12)
             var rootDuration = [Float](repeating: 0, count: 4)
-            let jab = animClip.hasPrefix("STR_") || animClip.hasPrefix("DEF_")
+            let jab = animClip.hasPrefix("STR_") || animClip.hasPrefix("DEF_") || animClip.hasPrefix("BCK_")
             let count = skeletonChunk.withUnsafeBytes { skeletonBytes in
                 clip.withUnsafeBytes { clipBytes in
                     (prevData ?? Data()).withUnsafeBytes { prevBytes in
@@ -1362,7 +1476,7 @@ struct PlayableGameView: UIViewRepresentable {
         /// Skin matrices for one named clip at a time (NPC PED
         /// walk/idle, 1.9.0), no crossfade.
         private func clipSkinMatrices(
-            _ clipName: String, time: Float) -> [Float]?
+            _ clipName: String, time: Float, loop: Bool = true) -> [Float]?
         {
             guard let skeletonChunk,
                   let clip = animationChunks[clipName] else { return nil }
@@ -1605,6 +1719,10 @@ struct PlayableGameView: UIViewRepresentable {
                 player = SIMD3(0, 0, 0)
                 driveCar = SIMD3(5, 0, 12)
                 trafficCars = []
+                laneCars = []
+                enemies = []
+                playerHealth = 100
+                fightRewarded = false
                 collisionBoxes = []; groundBoxes = []
                 collisionTriangles = []
                 rebuildCollisionGrids()
@@ -1624,10 +1742,75 @@ struct PlayableGameView: UIViewRepresentable {
             }
             carZ += dt * 11
             if carZ > 52 { carZ = -52 }
-            // Ambient traffic (2.0.0): real vehicle meshes driving
-            // past on the street axis, ground-snapped, respawning
-            // ahead. Not in the pedestrian Night Market.
-            if sceneActive && input.districtName != "Night Market" {
+            // Lane traffic (2.1.0): cars drive the original
+            // RoadNetwork lanes around Wei (left-hand traffic,
+            // segment speed limits, successor lanes at junctions).
+            // Speed-0 pedestrian segments (Night Market) excluded
+            // by the parser's drivable-lane pick.
+            if sceneActive && roadLoaded {
+                let gamePos = playerGamePosition()
+                if laneCars.isEmpty {
+                    for i in 0..<6 {
+                        let lane = sdieRoadNearest(
+                            gamePos.x, gamePos.y, 260, Int32(i * 7 + 1))
+                        if lane >= 0 {
+                            laneCars.append((lane: Int(lane),
+                                             dist: Float(i) * 17,
+                                             speed: 8))
+                        }
+                    }
+                }
+                trafficCars = []
+                for i in laneCars.indices {
+                    var car = laneCars[i]
+                    var out = [Float](repeating: 0, count: 7)
+                    let ok = out.withUnsafeMutableBufferPointer {
+                        sdieRoadSample(Int32(car.lane), car.dist,
+                                       $0.baseAddress)
+                    }
+                    if ok == 0 {
+                        car.lane = Int(sdieRoadNearest(
+                            gamePos.x, gamePos.y, 260, Int32(i * 13 + 3)))
+                        car.dist = 0
+                        laneCars[i] = car
+                        continue
+                    }
+                    let limit = max(out[5], 4)
+                    car.speed += (limit - car.speed) * min(1, dt)
+                    car.dist += car.speed * dt
+                    if car.dist >= out[4] {
+                        let successor = Int(out[6])
+                        if successor >= 0 {
+                            car.lane = successor
+                            car.dist = 0
+                        } else {
+                            car.lane = Int(sdieRoadNearest(
+                                gamePos.x, gamePos.y, 260,
+                                Int32(i * 29 + 5)))
+                            car.dist = 0
+                        }
+                    }
+                    // Game (x, y, z-up) -> render relative to origin.
+                    let render = SIMD3<Float>(
+                        out[0] - sceneOrigin.x,
+                        out[2] - sceneOrigin.z,
+                        -(out[1] - sceneOrigin.y))
+                    if simd_length(SIMD2(render.x - player.x,
+                                         render.z - player.z)) > 190 {
+                        car.lane = Int(sdieRoadNearest(
+                            gamePos.x, gamePos.y, 220,
+                            Int32(i * 41 + Int(elapsed) % 97)))
+                        car.dist = 0
+                    } else {
+                        trafficCars.append((
+                            pos: render, yaw: Float.pi - out[3],
+                            speed: car.speed))
+                    }
+                    laneCars[i] = car
+                }
+            } else if sceneActive &&
+                        input.districtName != "Night Market" {
+                // Fallback until RoadNetwork chunk is extracted.
                 if trafficCars.isEmpty {
                     for i in 0..<3 {
                         trafficCars.append((
@@ -1661,6 +1844,42 @@ struct PlayableGameView: UIViewRepresentable {
                 player.x = player.x < -2.5 ? -4.4 : -0.6
                 input.infoText = "Pass auf den Verkehr auf!"
             }
+            // Story NIS (2.1.0): first mission intro, real Wei
+            // clip (110 s, multi-block) + German subtitles.
+            if input.storyPressed && !wasStoryPressed {
+                if storyActive {
+                    storyActive = false
+                    input.subtitleText = ""
+                    input.infoText = loc(0x1A8D792A,
+                                         "Gehen Sie zum ersten Händler.")
+                } else if animationChunks[
+                    "NIS_VENDOR_EXTORTION_INTRO_WEI"] != nil {
+                    storyActive = true
+                    storyStart = elapsed
+                    input.infoText =
+                        "Story: Vendor Extortion — Story-Button = überspringen"
+                } else {
+                    input.infoText =
+                        "Story-Daten noch nicht extrahiert (Scan abwarten)."
+                }
+            }
+            wasStoryPressed = input.storyPressed
+            if storyActive {
+                let t = elapsed - storyStart
+                if t > 110 {
+                    storyActive = false
+                    input.subtitleText = ""
+                    input.missionText = loc(
+                        0x1A8D792A, "Gehen Sie zum ersten Händler.")
+                } else {
+                    // Original German NIS subtitle lines.
+                    input.subtitleText = t < 35
+                        ? loc(0x05552945, "")
+                        : t < 70 ? loc(0x05D037BC, "")
+                        : loc(0x412394D2,
+                              "Schutzgeld des Metzgers eintreiben.")
+                }
+            }
             // Original combat rules (2.0.0): Wei never punches
             // while sprinting or driving. Punch roots him in a
             // fighting stance, locks onto the nearest NPC and
@@ -1671,6 +1890,22 @@ struct PlayableGameView: UIViewRepresentable {
             if input.blockPressed && !wasBlockPressed && !driving {
                 blockUntil = elapsed + 0.7
                 input.infoText = "Block!"
+                // Original counter: block during the enemy
+                // telegraph flash counters with a real clip.
+                for index in enemies.indices
+                where enemies[index].counterWindow {
+                    let ep = enemies[index].pos
+                    if simd_length(SIMD2(player.x - ep.x,
+                                         player.z - ep.z)) < 3.2 {
+                        enemies[index].pendingCounter = true
+                        combatClip = "DEF_Counter_High_Right_GIV"
+                        combatUntil = elapsed + 0.9
+                        facing = atan2(ep.x - player.x,
+                                       ep.z - player.z)
+                        input.infoText = "Konter!"
+                        break
+                    }
+                }
             }
             wasBlockPressed = input.blockPressed
             if input.dodgePressed && !wasDodgePressed && !driving &&
@@ -1716,7 +1951,26 @@ struct PlayableGameView: UIViewRepresentable {
                     comboIndex += 1
                     combatUntil = elapsed + 0.75
                     var hit = false
-                    if let target = nearest, target.1 < 2.0 {
+                    // Enemies first (2.1.0): real combo damage into
+                    // the C++ combat state machine.
+                    var nearestEnemy: (Int, Float)?
+                    for index in enemies.indices
+                    where enemies[index].state[1] != 7 {
+                        let ep = enemies[index].pos
+                        let dist = simd_length(SIMD2(
+                            player.x - ep.x, player.z - ep.z))
+                        if dist < 2.2 && (nearestEnemy == nil ||
+                            dist < nearestEnemy!.1) {
+                            nearestEnemy = (index, dist)
+                            facing = atan2(ep.x - player.x,
+                                           ep.z - player.z)
+                        }
+                    }
+                    if let target = nearestEnemy {
+                        enemies[target.0].pendingHit =
+                            sdieComboDamage(Int32(comboIndex - 1))
+                        hit = true
+                    } else if let target = nearest, target.1 < 2.0 {
                         let index = target.0
                         let npc = npcPosition(index)
                         npcKnockback[index] += npc.x >= player.x ? 1.6 : -1.6
@@ -1727,8 +1981,8 @@ struct PlayableGameView: UIViewRepresentable {
                         hit = true
                     }
                     input.hitFlash = true
-                    input.infoText = hit ? "Treffer! NPC flieht."
-                                         : "Schlag! Geh näher an einen NPC."
+                    input.infoText = hit ? "Treffer!"
+                                         : "Schlag! Geh näher an einen Gegner."
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [input] in
                         input.hitFlash = false
                     }
@@ -1754,10 +2008,130 @@ struct PlayableGameView: UIViewRepresentable {
                     npcFleeOffset[index] *= max(0, 1 - dt * 0.7)
                 }
             }
+
+            // Enemy combat update (2.1.0).
+            if enemies.isEmpty && sceneActive {
+                let offsets: [SIMD3<Float>] = [
+                    SIMD3(2.5, 0, -7), SIMD3(-2.5, 0, -11),
+                    SIMD3(4.5, 0, -15)]
+                enemies = offsets.map { offset in
+                    var enemy = Enemy()
+                    enemy.pos = player + offset
+                    enemy.pos.y = groundHeightAt(
+                        x: enemy.pos.x, z: enemy.pos.z,
+                        referenceY: player.y) ?? player.y
+                    enemy.state[4] = offset.x >= 0 ? 1 : -1
+                    return enemy
+                }
+            }
+            var anyTelegraph = false
+            var attackerActive = enemies.contains {
+                $0.state[1] == 3 || $0.state[1] == 4
+            }
+            for index in enemies.indices {
+                var enemy = enemies[index]
+                let toPlayer = SIMD2(player.x - enemy.pos.x,
+                                     player.z - enemy.pos.z)
+                let dist = simd_length(toPlayer)
+                let slotFree = !attackerActive ||
+                    enemy.state[1] == 3 || enemy.state[1] == 4
+                var out = [Float](repeating: 0, count: 13)
+                enemy.state.withUnsafeBufferPointer { inPtr in
+                    out.withUnsafeMutableBufferPointer { outPtr in
+                        sdieCombatStep(
+                            inPtr.baseAddress, dt, dist,
+                            dist < 11 ? 1 : 0, slotFree ? 1 : 0,
+                            enemy.pendingHit,
+                            enemy.pendingCounter ? 1 : 0,
+                            outPtr.baseAddress)
+                    }
+                }
+                enemy.pendingHit = 0
+                enemy.pendingCounter = false
+                let prevState = enemy.state[1]
+                enemy.state = Array(out.prefix(7))
+                enemy.counterWindow = out[10] > 0.5
+                if enemy.counterWindow { anyTelegraph = true }
+                if enemy.state[1] == 3 || enemy.state[1] == 4 {
+                    attackerActive = true
+                }
+                if out[11] > 0 && !driving {
+                    if elapsed < dodgeUntil {
+                        input.infoText = "Ausgewichen!"
+                    } else if elapsed < blockUntil {
+                        playerHealth = max(0, playerHealth - out[11] * 0.25)
+                        input.infoText = "Geblockt!"
+                    } else {
+                        playerHealth = max(0, playerHealth - out[11])
+                        playerHitUntil = elapsed + 0.55
+                        input.infoText = playerHealth <= 0
+                            ? "Wei ist K.O. — Gesundheit lädt neu."
+                            : "Treffer kassiert! Block = Konter beim Aufblinken."
+                        if playerHealth <= 0 { playerHealth = 100 }
+                    }
+                }
+                if out[12] > 0.5 {
+                    input.infoText = "Gegner K.O.!"
+                    input.money += 250
+                }
+                // Movement from the state machine, collision-checked.
+                let forward = dist > 0.01 ? toPlayer / dist
+                                          : SIMD2<Float>(0, 1)
+                let tangent = SIMD2(-forward.y, forward.x)
+                let delta = (forward * out[7] + tangent * out[8]) *
+                    out[9] * dt
+                if simd_length(delta) > 0.0001 && enemy.state[1] != 7 {
+                    enemy.pos = moveWithCollision(
+                        from: enemy.pos, delta: delta, radius: 0.38)
+                }
+                enemy.pos.y = sceneActive
+                    ? (groundHeightAt(x: enemy.pos.x, z: enemy.pos.z,
+                                      referenceY: enemy.pos.y)
+                        ?? enemy.pos.y)
+                    : 0
+                enemy.facing = atan2(toPlayer.x, toPlayer.y)
+                // Clip by state: real thug/reactions/KO clips.
+                let attackClips = [
+                    "THG_STR_Punch_LFT_Hi_Light_Jab",
+                    "THG_BRW_STR_LungePunch",
+                    "THG_STR_Kick_LFT_MID_Heavy_Round"]
+                let clip: String
+                switch Int(enemy.state[1]) {
+                case 0: clip = "THG_BRW_Taunt_HandPunch"
+                case 1: clip = "LOC_Jog_CYC"
+                case 2, 5: clip = "STR_Idle_Ready"
+                case 3: clip = "THG_BRW_Taunt_HandPunch"
+                case 4: clip = attackClips[
+                    Int(enemy.state[5]) % attackClips.count]
+                case 6: clip = "BCK_Reac_Light"
+                case 7: clip = "GRD_KO_LieBack_PosX"
+                default: clip = "STR_Idle_Ready"
+                }
+                if clip != enemy.clip || prevState != enemy.state[1] {
+                    enemy.clip = clip
+                    enemy.clipTime = 0
+                } else {
+                    enemy.clipTime += dt
+                }
+                enemies[index] = enemy
+            }
+            input.counterPrompt = anyTelegraph
+            input.playerHealth = playerHealth
+            let alive = enemies.filter { $0.state[1] != 7 }
+            input.enemyHealthText = enemies.isEmpty ? ""
+                : alive.isEmpty ? "Alle Gegner K.O.!"
+                : "Gegner: " + alive.map {
+                    "\(Int($0.state[0]))"
+                  }.joined(separator: " · ") + " HP"
+            if !enemies.isEmpty && alive.isEmpty && !fightRewarded {
+                fightRewarded = true
+                input.money += 1000
+                input.infoText = "Kampf gewonnen! +HK$ 1000"
+            }
             // Mission chain with marker + reward.
             let missionTargets: [(SIMD3<Float>, String, Int)] = sceneActive ? [
-                (SIMD3(-6, 0, 8), "Erreiche den Marktstand", 500),
-                (SIMD3(-4, 0, -8), "Geh zu den Storefronts", 300),
+                (SIMD3(-6, 0, 8), loc(0x1A8D792A, "Gehen Sie zum ersten Händler."), 500),
+                (SIMD3(-4, 0, -8), loc(0x412394D2, "Schutzgeld des Metzgers eintreiben."), 300),
                 (SIMD3(-8, 0, 18), "Hol die Lockbox", 800),
                 (SIMD3(-6, 0, 8), "Zurück zum Marktstand", 1000),
             ] : [
@@ -1772,7 +2146,7 @@ struct PlayableGameView: UIViewRepresentable {
                 if simd_length(SIMD2(player.x - input.targetPosition.x,
                                      player.z - input.targetPosition.z)) < 2.4 {
                     input.money += missionTargets[missionStage].2
-                    input.infoText = "Mission geschafft! +HK$ \(missionTargets[missionStage].2)"
+                    input.infoText = loc(0x08333E74, "MISSION ABGESCHLOSSEN") + " +HK$ \(missionTargets[missionStage].2)"
                     missionStage += 1
                     if missionStage >= missionTargets.count {
                         input.missionText = "Freies Hong Kong — erkunde die Straße"
@@ -2033,7 +2407,18 @@ struct PlayableGameView: UIViewRepresentable {
         /// Real character submeshes grouped by archive entry (body+head
         /// of one character). Wei Shen / player names rank first, then
         /// AF/AS skin bodies from Characters.big.
+        private var cachedCharacterGroups: [[RealMesh]] = []
+        private var cachedCharacterGroupsKey = ""
         private func characterMeshGroups() -> [[RealMesh]] {
+            // Cached (2.1.0 perf): grouping/sorting every frame
+            // over thousands of meshes was pure CPU waste.
+            if cachedCharacterGroupsKey == meshKey &&
+                !cachedCharacterGroups.isEmpty {
+                return cachedCharacterGroups
+            }
+            defer {
+                cachedCharacterGroupsKey = meshKey
+            }
             let chars = realMeshes.filter {
                 let name = $0.name.uppercased()
                 return $0.archivePath.lowercased().contains("characters") ||
@@ -2058,7 +2443,9 @@ struct PlayableGameView: UIViewRepresentable {
                 }
                 return score
             }
-            return byEntry.values.sorted { rank($0) > rank($1) }
+            cachedCharacterGroups =
+                byEntry.values.sorted { rank($0) > rank($1) }
+            return cachedCharacterGroups
         }
 
         /// Soft elliptical contact shadow (2.0.0) replacing the
@@ -2374,8 +2761,9 @@ struct PlayableGameView: UIViewRepresentable {
                 if !npcBodies.isEmpty {
                     let bodyGroup = npcBodies[index % npcBodies.count]
                     let bodyMeshes = bodyGroup.filter {
-                        $0.name.uppercased().contains("SKIN_BODY") &&
-                        !$0.skinData.isEmpty
+                        let n = $0.name.uppercased()
+                        return n.contains("SKIN_BODY_A_MT00") &&
+                            !$0.skinData.isEmpty
                     }
                     let prefix = bodyMeshes.first.map {
                         String($0.name.uppercased()
@@ -2386,7 +2774,7 @@ struct PlayableGameView: UIViewRepresentable {
                     let headMeshes = groups.flatMap { $0 }.filter {
                         let name = $0.name.uppercased()
                         return name.hasPrefix(prefix) &&
-                            name.contains("SKIN_HEAD") &&
+                            name.contains("SKIN_HEAD_A_MT00") &&
                             !$0.skinData.isEmpty
                     }
                     // Original PED variety (2.0.0): walkers use
@@ -2429,6 +2817,79 @@ struct PlayableGameView: UIViewRepresentable {
                                 amount: fleeing ? 1 : 0.55,
                                 punch: -10, shirt: npcShirts[index],
                                 into: &batches)
+            }
+
+            // Winston beside Wei during the story NIS (2.1.0),
+            // real NIS clip on a real AM body.
+            if storyActive, !npcBodies.isEmpty,
+               let matrices = clipSkinMatrices(
+                   "NIS_VENDOR_EXTORTION_INTRO_WINSTON",
+                   time: elapsed - storyStart, loop: false) {
+                let bodyGroup = npcBodies[0]
+                let bodyMeshes = bodyGroup.filter {
+                    let n = $0.name.uppercased()
+                    return n.contains("SKIN_BODY_A_MT00") &&
+                        !$0.skinData.isEmpty
+                }
+                let prefix = bodyMeshes.first.map {
+                    String($0.name.uppercased()
+                        .prefix(while: { $0 != "_" })) +
+                    "_" + String($0.name.uppercased()
+                        .split(separator: "_").dropFirst().first ?? "")
+                } ?? ""
+                let headMeshes = groups.flatMap { $0 }.filter {
+                    let name = $0.name.uppercased()
+                    return name.hasPrefix(prefix) &&
+                        name.contains("SKIN_HEAD_A_MT00") &&
+                        !$0.skinData.isEmpty
+                }
+                let origin = player + SIMD3(1.6, 0, -1.2)
+                appendSoftShadow(origin: origin, radius: 0.5,
+                                 into: &batches)
+                for mesh in bodyMeshes + headMeshes {
+                    appendSkinnedMesh(
+                        mesh, matrices: matrices, origin: origin,
+                        facing: facing + Float.pi,
+                        tint: SIMD4(1.1, 1.1, 1.1, 1), into: &batches)
+                }
+            }
+            // Enemies (2.1.0): real AM bodies, real thug clips;
+            // telegraph flashes red like the original counter cue.
+            for (index, enemy) in enemies.enumerated()
+            where !npcBodies.isEmpty {
+                let bodyGroup = npcBodies[(index + 1) % npcBodies.count]
+                let bodyMeshes = bodyGroup.filter {
+                    let n = $0.name.uppercased()
+                    return n.contains("SKIN_BODY_A_MT00") &&
+                        !$0.skinData.isEmpty
+                }
+                let prefix = bodyMeshes.first.map {
+                    String($0.name.uppercased()
+                        .prefix(while: { $0 != "_" })) +
+                    "_" + String($0.name.uppercased()
+                        .split(separator: "_").dropFirst().first ?? "")
+                } ?? ""
+                let headMeshes = groups.flatMap { $0 }.filter {
+                    let name = $0.name.uppercased()
+                    return name.hasPrefix(prefix) &&
+                        name.contains("SKIN_HEAD_A_MT00") &&
+                        !$0.skinData.isEmpty
+                }
+                let looping = enemy.state[1] == 1 || enemy.state[1] == 2
+                guard let matrices = clipSkinMatrices(
+                    enemy.clip, time: enemy.clipTime, loop: looping),
+                    !bodyMeshes.isEmpty else { continue }
+                appendSoftShadow(origin: enemy.pos, radius: 0.5,
+                                 into: &batches)
+                let tint: SIMD4<Float> = enemy.counterWindow
+                    ? SIMD4(1.9, 0.55, 0.5, 1)
+                    : SIMD4(1.05, 1.0, 0.95, 1)
+                for mesh in bodyMeshes + headMeshes {
+                    appendSkinnedMesh(
+                        mesh, matrices: matrices, origin: enemy.pos,
+                        facing: enemy.facing, tint: tint,
+                        into: &batches)
+                }
             }
             // Drivable car everywhere (real vehicle mesh), plus
             // ambient traffic outside the pedestrian market.
@@ -2689,8 +3150,15 @@ struct PlayableGameView: UIViewRepresentable {
                         simd_length(SIMD2(extent.x, extent.y)) / 2
                     let isGeo = instance.w2 == 15
                     let diag = simd_length(extent)
+                    // Floating grass/foliage plates (Ferry test):
+                    // huge flat foliage geo hovering above ground.
+                    if (name.contains("FOL_") || name.contains("GRASS") ||
+                        name.contains("LEAVES")) &&
+                        (diag > 14 || extent.z < 0.35 && diag > 7) {
+                        continue
+                    }
                     // Per-instance culling + LOD size filter.
-                    if reach > 320 { continue }
+                    if reach > 250 { continue }
                     if lod == 1 && !isGeo && diag < 2 { continue }
                     if lod == 2 && !isGeo && diag < 6 { continue }
                     if reach > 200 && !isGeo && diag < 6 { continue }
@@ -2748,7 +3216,7 @@ struct PlayableGameView: UIViewRepresentable {
             // M4 budget: Night Market measured 250k tris at 60 fps;
             // 900k indices across active cells keeps headroom for
             // dynamic batches, shadows and MSAA.
-            var vertexBudget = 900_000
+            var vertexBudget = 620_000
             var renderedInstances = 0
             var resolvedRefs = Set<UInt32>()
             for item in placed {
@@ -2955,8 +3423,15 @@ struct PlayableGameView: UIViewRepresentable {
             if let cached = paletteBoneCache[cacheKey] {
                 paletteBones = cached
             } else {
+                // Face/prop palette bones are not in BasicMale;
+                // falling back to the head/pelvis bone keeps NPC
+                // heads attached instead of collapsing (headless).
+                let fallback = mesh.name.uppercased()
+                    .contains("SKIN_HEAD")
+                    ? (boneIndexByName["Bip01 Head"] ?? 10)
+                    : (boneIndexByName["Bip01 Pelvis"] ?? 1)
                 paletteBones = mesh.paletteBoneNames.map {
-                    boneIndexByName[$0] ?? -1
+                    boneIndexByName[$0] ?? fallback
                 }
                 paletteBoneCache[cacheKey] = paletteBones
             }
@@ -3211,8 +3686,8 @@ struct PlayableGameView: UIViewRepresentable {
                 let fps = Double(frameCount) / max(fpsAccumulator, 0.001)
                 frameCount = 0
                 fpsAccumulator = 0
-                if fps < 45 && currentScale > 0.6 {
-                    currentScale = max(0.6, currentScale - 0.1)
+                if fps < 45 && currentScale > 0.75 {
+                    currentScale = max(0.75, currentScale - 0.05)
                     view.contentScaleFactor = UIScreen.main.scale * currentScale
                 } else if fps > 58 && currentScale < 1 {
                     currentScale = min(1, currentScale + 0.05)
