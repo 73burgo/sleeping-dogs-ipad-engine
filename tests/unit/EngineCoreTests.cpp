@@ -1,4 +1,5 @@
 #include "sdie/ChunkTree.hpp"
+#include "sdie/CityCatalog.hpp"
 #include "sdie/DdsDecode.hpp"
 #include "sdie/DynamicResolution.hpp"
 #include "sdie/EngineInfo.hpp"
@@ -152,7 +153,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.8.0", "engine version is 1.8.0");
+    passed &= check(sdie::engineVersion() == "1.9.0", "engine version is 1.9.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -297,6 +298,159 @@ int main() {
             sentinel, {false}, 1039, -240);
         passed &= check(sentinelPlan.activeScenes == 0,
                         "sentinel bbox scene never streams in");
+    }
+
+    // Full city catalog + on-demand entry streaming (1.9.0):
+    // catalog parse of a synthetic perm (scene + MeshInfo + texture
+    // chunks), blob serialization, and the entry planner walking
+    // Night Market -> Central -> Kennedy Town without gaps.
+    {
+        auto put32 = [](std::vector<std::uint8_t>& buf, std::size_t off,
+                        std::uint32_t value) {
+            for (int i = 0; i < 4; ++i)
+                buf[off + std::size_t(i)] =
+                    static_cast<std::uint8_t>(value >> (i * 8));
+        };
+        auto putF = [&](std::vector<std::uint8_t>& buf, std::size_t off,
+                        float value) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &value, 4);
+            put32(buf, off, bits);
+        };
+        auto chunkHeader = [&](std::vector<std::uint8_t>& buf,
+                               std::size_t off, std::uint32_t type,
+                               std::uint32_t total, std::uint32_t id,
+                               const char* name) {
+            put32(buf, off, type);
+            put32(buf, off + 4, total - 16);
+            put32(buf, off + 8, total - 16);
+            put32(buf, off + 12, 0);
+            put32(buf, off + 16 + 12, id); // resourceId vc[3]
+            std::memcpy(buf.data() + off + 16 + 28, name,
+                        std::strlen(name));
+        };
+        // Scene chunk: 2 refs, 3 instances, refs at 192.
+        const std::uint32_t sceneTotal = 192 + 112 * 2 - 16 + 80 * 3 +
+                                         48 * 3;
+        std::vector<std::uint8_t> perm(sceneTotal + 96 + 96, 0);
+        chunkHeader(perm, 0, 0x7480E00Bu, sceneTotal, 777,
+                    "CELL_85");
+        put32(perm, 80, 2 | (3u << 16));       // R=2, I=3
+        put32(perm, 84, 0 | (1u << 16));       // C2=0, C3=1
+        put32(perm, 88, 192 - 104);            // refs offset
+        put32(perm, 92, 192 + 112 * 2 - 16 - 92);
+        put32(perm, 96, 192 + 112 * 2 - 16 + 80 * 3 - 96);
+        const float bbox[6] = {-137, 363, 0, 289, 813, 150};
+        for (int i = 0; i < 6; ++i)
+            putF(perm, 112 + std::size_t(i) * 4, bbox[i]);
+        put32(perm, 192 + 12, 1001);           // ref model ids
+        put32(perm, 192 + 112 + 12, 1002);
+        chunkHeader(perm, sceneTotal, 0x6DF963B3u, 96, 1001, "MESH_A");
+        chunkHeader(perm, sceneTotal + 96, 0xCDBFA090u, 96, 2001,
+                    "TEX_A_D");
+        const auto catalogEntry =
+            sdie::parseCatalogEntry(perm.data(), perm.size(), 519);
+        passed &= check(catalogEntry.scenes.size() == 1 &&
+                        catalogEntry.scenes[0].name == "CELL_85" &&
+                        catalogEntry.scenes[0].entryIndex == 519 &&
+                        catalogEntry.scenes[0].instanceCount == 3 &&
+                        catalogEntry.scenes[0].refModelIds.size() == 2 &&
+                        catalogEntry.scenes[0].refModelIds[1] == 1002 &&
+                        catalogEntry.meshIds.size() == 1 &&
+                        catalogEntry.meshIds[0] == 1001 &&
+                        catalogEntry.textureIds.size() == 1 &&
+                        catalogEntry.textureIds[0] == 2001 &&
+                        catalogEntry.textureNames.size() == 1 &&
+                        catalogEntry.textureNames[0].second == "TEX_A_D",
+                        "catalog entry parses scene/mesh/texture ids");
+        const auto blob = sdie::serializeCatalogEntry(catalogEntry);
+        passed &= check(blob.size() > 16 && blob[0] == 'S' &&
+                        blob[1] == 'D' && blob[2] == 'C' &&
+                        blob[3] == 'T',
+                        "catalog blob magic");
+        std::size_t blobSize = 0;
+        passed &= check(sdie_parse_catalog_entry(
+                            perm.data(), perm.size(), 519, nullptr, 0,
+                            &blobSize) == 1 &&
+                        blobSize == blob.size(),
+                        "catalog bridge size query");
+        passed &= check(sdie::parseCatalogEntry(perm.data(), 40, 1)
+                            .scenes.empty(),
+                        "catalog parse rejects truncated perm");
+
+        // Entry planner over a three-district catalog.
+        auto catalogScene = [](const char* name, int entry, float x0,
+                               float y0, float x1, float y1,
+                               std::uint32_t instances,
+                               std::vector<std::uint32_t> refs) {
+            sdie::CatalogScene scene;
+            scene.name = name;
+            scene.entryIndex = entry;
+            scene.worldBBox = {x0, y0, 0, x1, y1, 150};
+            scene.instanceCount = instances;
+            scene.refModelIds = std::move(refs);
+            return scene;
+        };
+        const std::vector<sdie::CatalogScene> catalog = {
+            catalogScene("NP_NIGHTMARKET_04", 1496, 959, -342, 1170,
+                         -127, 2508, {11, 12}),
+            catalogScene("CELL_85", 519, -137, 363, 289, 813, 2898,
+                         {21, 22}),
+            catalogScene("CELL_25", 4317, -810, 467, -522, 816, 3183,
+                         {31}),
+            catalogScene("CELL_211", 5176, -496, -339, -208, -41,
+                         2946, {41}),
+        };
+        const std::unordered_map<std::uint32_t, int> meshEntry = {
+            {11, 1388}, {12, 1164}, {21, 1471}, {22, 1515},
+            {31, 3667}, {41, 1388}};
+        const std::vector<bool> none(catalog.size(), false);
+        const auto atMarket = sdie::planEntryStreaming(
+            catalog, meshEntry, none, {}, 1039, -240);
+        passed &= check(atMarket.activeScenes >= 1 &&
+                        atMarket.lod[0] == sdie::LevelOfDetail::Near,
+                        "entry plan activates Night Market");
+        passed &= check(std::find(atMarket.loadEntries.begin(),
+                                  atMarket.loadEntries.end(),
+                                  1496) != atMarket.loadEntries.end() &&
+                        std::find(atMarket.loadEntries.begin(),
+                                  atMarket.loadEntries.end(),
+                                  1388) != atMarket.loadEntries.end(),
+                        "entry plan loads scene + ref-target entries");
+        passed &= check(std::find(atMarket.loadEntries.begin(),
+                                  atMarket.loadEntries.end(),
+                                  519) == atMarket.loadEntries.end(),
+                        "entry plan does not load far Central");
+        // Resident Night Market entries evict once in Kennedy Town;
+        // Central/Kennedy entries load instead (seamless walk).
+        const auto atKennedy = sdie::planEntryStreaming(
+            catalog, meshEntry, {true, false, false, false},
+            {1496, 1388, 1164}, -666, 641);
+        passed &= check(atKennedy.lod[2] == sdie::LevelOfDetail::Near &&
+                        std::find(atKennedy.unloadEntries.begin(),
+                                  atKennedy.unloadEntries.end(),
+                                  1496) != atKennedy.unloadEntries.end() &&
+                        std::find(atKennedy.loadEntries.begin(),
+                                  atKennedy.loadEntries.end(),
+                                  4317) != atKennedy.loadEntries.end(),
+                        "entry plan swaps districts across the city");
+        // Prefetch: 300 m outside Central loads its entries before
+        // the cell itself activates (load radius 220 m).
+        const auto approaching = sdie::planEntryStreaming(
+            catalog, meshEntry, none, {}, 76, 63);
+        passed &= check(approaching.lod[1] ==
+                            sdie::LevelOfDetail::Culled &&
+                        std::find(approaching.loadEntries.begin(),
+                                  approaching.loadEntries.end(),
+                                  519) != approaching.loadEntries.end(),
+                        "entry plan prefetches ahead of arrival");
+        // Load cap bounds the decode queue per replan.
+        sdie::EntryStreamingBudget cappedBudget;
+        cappedBudget.maxLoadsPerPlan = 2;
+        const auto cappedPlan = sdie::planEntryStreaming(
+            catalog, meshEntry, none, {}, 1039, -240, cappedBudget);
+        passed &= check(cappedPlan.loadEntries.size() == 2,
+                        "entry plan caps loads per plan");
     }
 
     passed &= check(sdie::classifyGameDataPath("sdhdship.exe") == sdie::GameDataCategory::ExecutableOrLibrary,

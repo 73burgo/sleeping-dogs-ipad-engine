@@ -28,6 +28,28 @@ private func sdiePlanSceneStreaming(
     _ playerX: Float, _ playerY: Float,
     _ outLod: UnsafeMutablePointer<UInt8>?) -> Int32
 
+// Entry streaming planner bridge (engine/core/src/CityCatalog.cpp, 1.9.0).
+@_silgen_name("sdie_plan_entry_streaming")
+private func sdiePlanEntryStreaming(
+    _ sceneEntries: UnsafePointer<Int32>?,
+    _ sceneBBoxes: UnsafePointer<Float>?,
+    _ sceneInstanceCounts: UnsafePointer<Int32>?,
+    _ refOffsets: UnsafePointer<Int32>?,
+    _ refModelIds: UnsafePointer<UInt32>?,
+    _ sceneCount: Int32,
+    _ meshIds: UnsafePointer<UInt32>?,
+    _ meshEntries: UnsafePointer<Int32>?,
+    _ meshIdCount: Int32,
+    _ wasActive: UnsafePointer<UInt8>?,
+    _ residentEntries: UnsafePointer<Int32>?,
+    _ residentCount: Int32,
+    _ playerX: Float, _ playerY: Float,
+    _ lodOut: UnsafeMutablePointer<UInt8>?,
+    _ loadOut: UnsafeMutablePointer<Int32>?,
+    _ loadCount: UnsafeMutablePointer<Int32>?,
+    _ unloadOut: UnsafeMutablePointer<Int32>?,
+    _ unloadCount: UnsafeMutablePointer<Int32>?) -> Int32
+
 /// Shared touch/controller input and HUD state for the playable test zone.
 final class PlayableInputModel: ObservableObject {
     @Published var joystick = CGVector.zero
@@ -56,6 +78,8 @@ final class PlayableInputModel: ObservableObject {
     /// next district spawn and restreams the city around it (1.8.0).
     @Published var districtRequest = 0
     @Published var districtName = "Night Market"
+    /// Player position in original game coordinates (x, y ground).
+    @Published var playerGamePosition = SIMD2<Float>(1039, -240)
 }
 
 /// Playable third-person test zone rendered with native Metal. Buildings,
@@ -68,6 +92,8 @@ struct PlayableGameView: UIViewRepresentable {
     var scenes: [SceneData] = []
     var skeletonChunk: Data? = nil
     var animationChunks: [String: Data] = [:]
+    var catalog = CityCatalogData()
+    var cityStreamer: ((Int, Set<UInt32>) -> StreamedCityEntry?)?
     let input: PlayableInputModel
 
     func makeCoordinator() -> Coordinator { Coordinator(input: input) }
@@ -88,6 +114,7 @@ struct PlayableGameView: UIViewRepresentable {
         context.coordinator.setScenes(scenes)
         context.coordinator.setAnimation(skeleton: skeletonChunk,
                                          clips: animationChunks)
+        context.coordinator.setCatalog(catalog, streamer: cityStreamer)
         return view
     }
 
@@ -97,6 +124,7 @@ struct PlayableGameView: UIViewRepresentable {
         context.coordinator.setScenes(scenes)
         context.coordinator.setAnimation(skeleton: skeletonChunk,
                                          clips: animationChunks)
+        context.coordinator.setCatalog(catalog, streamer: cityStreamer)
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -121,6 +149,27 @@ struct PlayableGameView: UIViewRepresentable {
         // and the player game position at the last plan.
         private var allScenes: [SceneData] = []
         private var sceneLod: [UInt8] = []
+        // Seamless city streaming (1.9.0): full catalog, resident
+        // Game.big entries decoded on demand, evicted when far.
+        private var catalog = CityCatalogData()
+        private var catalogKey = ""
+        private var cityStreamer: ((Int, Set<UInt32>) -> StreamedCityEntry?)?
+        private var catalogLod: [UInt8] = []
+        private var catalogSceneEntries: [Int32] = []
+        private var catalogBBoxes: [Float] = []
+        private var catalogCounts: [Int32] = []
+        private var catalogRefOffsets: [Int32] = []
+        private var catalogRefIds: [UInt32] = []
+        private var catalogMeshIds: [UInt32] = []
+        private var catalogMeshEntries: [Int32] = []
+        private var residentEntries = Set<Int>()
+        private var pendingEntries = Set<Int>()
+        private let streamQueue = DispatchQueue(
+            label: "sdie.city-streaming", qos: .utility)
+        private var textureSlotByResourceId: [UInt32: Int] = [:]
+        private var streamedTextureSlots: [Int: (resourceId: UInt32, entryIndex: Int)] = [:]
+        private var freeTextureSlots: [Int] = []
+        private var groundY: Float = 0
         private var lastPlanGamePos = SIMD2<Float>(1e9, 1e9)
         private var lastDistrictRequest = 0
         private var districtIndex = 0
@@ -366,7 +415,7 @@ struct PlayableGameView: UIViewRepresentable {
             var uploaded: [MTLTexture] = []
             var uploadedNames: [String] = []
             var uploadedScores: [Int] = []
-            for preview in previews.prefix(448) {
+            for preview in previews.prefix(576) {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: preview.bc7Data != nil ? .bc7_rgbaUnorm : .rgba8Unorm,
                     width: preview.width, height: preview.height,
@@ -460,6 +509,15 @@ struct PlayableGameView: UIViewRepresentable {
             metalTextures = uploaded
             textureNames = uploadedNames
             textureScores = uploadedScores
+            textureSlotByResourceId = [:]
+            for (index, preview) in previews.prefix(576).enumerated()
+            where preview.resourceId != 0 && index < uploaded.count {
+                if textureSlotByResourceId[preview.resourceId] == nil {
+                    textureSlotByResourceId[preview.resourceId] = index
+                }
+            }
+            streamedTextureSlots = [:]
+            freeTextureSlots = []
             generateMipmaps(for: uploaded)
         }
 
@@ -638,6 +696,11 @@ struct PlayableGameView: UIViewRepresentable {
             geoScene = scenes.first { $0.entryIndex == 2033 }
             allScenes = scenes.filter { $0.worldBBox.count == 6 }
             sceneLod = [UInt8](repeating: 3, count: allScenes.count)
+            residentEntries = Set(allScenes.map { $0.entryIndex })
+            for mesh in realMeshes
+            where mesh.archivePath.lowercased().contains("game") {
+                residentEntries.insert(mesh.entryIndex)
+            }
             lastPlanGamePos = SIMD2(1e9, 1e9)
             replanStreaming(force: true)
             staticDirty = true
@@ -658,6 +721,340 @@ struct PlayableGameView: UIViewRepresentable {
                     "North Point Night Market — echtes Sleeping Dogs, Original-Platzierung."
                 input.missionText = "Erkunde den Night Market"
             }
+        }
+
+        /// Full city catalog + on-demand decoder (1.9.0). Flattened
+        /// planner arrays are built once; replans marshal pointers.
+        func setCatalog(
+            _ newCatalog: CityCatalogData,
+            streamer: ((Int, Set<UInt32>) -> StreamedCityEntry?)?)
+        {
+            let key = "\(newCatalog.scenes.count)#\(newCatalog.meshEntryById.count)#\(newCatalog.gameBigRelativePath)#\(streamer != nil)"
+            guard key != catalogKey else { return }
+            catalogKey = key
+            catalog = newCatalog
+            cityStreamer = streamer
+            catalogLod = [UInt8](repeating: 3,
+                                  count: catalog.scenes.count)
+            catalogSceneEntries = catalog.scenes.map {
+                Int32(clamping: $0.entryIndex)
+            }
+            catalogBBoxes = catalog.scenes.flatMap { scene in
+                scene.worldBBox.count == 6
+                    ? scene.worldBBox
+                    : [Float](repeating: 0, count: 6)
+            }
+            catalogCounts = catalog.scenes.map {
+                Int32(clamping: $0.instanceCount)
+            }
+            catalogRefOffsets = [0]
+            catalogRefIds = []
+            for scene in catalog.scenes {
+                catalogRefIds.append(contentsOf: scene.refModelIds)
+                catalogRefOffsets.append(
+                    Int32(clamping: catalogRefIds.count))
+            }
+            let meshPairs = catalog.meshEntryById.compactMap {
+                key, entry -> (UInt32, Int32)? in
+                guard let id = UInt32(key) else { return nil }
+                return (id, Int32(clamping: entry))
+            }.sorted { $0.0 < $1.0 }
+            catalogMeshIds = meshPairs.map { $0.0 }
+            catalogMeshEntries = meshPairs.map { $0.1 }
+            lastPlanGamePos = SIMD2(1e9, 1e9)
+            if sceneActive { replanStreaming(force: true) }
+        }
+
+        private var catalogStreamingActive: Bool {
+            catalog.isComplete && cityStreamer != nil
+        }
+
+        /// Entry-level replan over the full catalog: active cells,
+        /// prefetch loads (nearest first, capped in C++) and
+        /// evictions beyond the hysteresis radius.
+        private func replanCatalogStreaming(gamePos: SIMD2<Float>) {
+            let sceneCount = catalog.scenes.count
+            guard sceneCount > 0 else { return }
+            let was: [UInt8] = catalogLod.map { $0 < 3 ? 1 : 0 }
+            var lod = [UInt8](repeating: 3, count: sceneCount)
+            var loadBuffer = [Int32](repeating: 0, count: 64)
+            var unloadBuffer = [Int32](
+                repeating: 0, count: max(residentEntries.count, 1))
+            var loadCount: Int32 = 0
+            var unloadCount: Int32 = 0
+            let resident = residentEntries.sorted().map {
+                Int32(clamping: $0)
+            }
+            let active = catalogSceneEntries.withUnsafeBufferPointer { entriesPtr in
+                catalogBBoxes.withUnsafeBufferPointer { bboxPtr in
+                    catalogCounts.withUnsafeBufferPointer { countsPtr in
+                        catalogRefOffsets.withUnsafeBufferPointer { offsetsPtr in
+                            catalogRefIds.withUnsafeBufferPointer { refsPtr in
+                                catalogMeshIds.withUnsafeBufferPointer { meshIdsPtr in
+                                    catalogMeshEntries.withUnsafeBufferPointer { meshEntriesPtr in
+                                        was.withUnsafeBufferPointer { wasPtr in
+                                            resident.withUnsafeBufferPointer { residentPtr in
+                                                lod.withUnsafeMutableBufferPointer { lodPtr in
+                                                    loadBuffer.withUnsafeMutableBufferPointer { loadPtr in
+                                                        unloadBuffer.withUnsafeMutableBufferPointer { unloadPtr in
+                                                            sdiePlanEntryStreaming(
+                                                                entriesPtr.baseAddress,
+                                                                bboxPtr.baseAddress,
+                                                                countsPtr.baseAddress,
+                                                                offsetsPtr.baseAddress,
+                                                                refsPtr.baseAddress,
+                                                                Int32(sceneCount),
+                                                                meshIdsPtr.baseAddress,
+                                                                meshEntriesPtr.baseAddress,
+                                                                Int32(catalogMeshIds.count),
+                                                                wasPtr.baseAddress,
+                                                                residentPtr.baseAddress,
+                                                                Int32(resident.count),
+                                                                gamePos.x, gamePos.y,
+                                                                lodPtr.baseAddress,
+                                                                loadPtr.baseAddress,
+                                                                &loadCount,
+                                                                unloadPtr.baseAddress,
+                                                                &unloadCount)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            guard active >= 0 else { return }
+            if lod != catalogLod {
+                catalogLod = lod
+                staticDirty = true
+            }
+            syncSceneLodFromCatalog()
+            // District label follows the nearest active catalog cell.
+            if let nearest = catalog.scenes.indices
+                .filter({ catalogLod[$0] < 3 })
+                .min(by: {
+                    catalogDistance(catalog.scenes[$0], gamePos) <
+                    catalogDistance(catalog.scenes[$1], gamePos)
+                }) {
+                let name = catalog.scenes[nearest].name
+                if !name.isEmpty && name != input.districtName {
+                    input.districtName = name
+                }
+            }
+            for index in 0..<Int(unloadCount) {
+                evictEntry(Int(unloadBuffer[index]))
+            }
+            guard let streamer = cityStreamer else { return }
+            for index in 0..<Int(loadCount) {
+                let entryIndex = Int(loadBuffer[index])
+                guard !residentEntries.contains(entryIndex),
+                      !pendingEntries.contains(entryIndex) else { continue }
+                pendingEntries.insert(entryIndex)
+                let wanted = wantedMeshIds(
+                    forEntry: entryIndex, gamePos: gamePos)
+                streamQueue.async { [weak self] in
+                    let streamed = streamer(entryIndex, wanted)
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.pendingEntries.remove(entryIndex)
+                        if let streamed {
+                            self.mergeStreamedEntry(streamed)
+                        }
+                    }
+                }
+            }
+        }
+
+        private func catalogDistance(
+            _ scene: CatalogSceneData, _ gamePos: SIMD2<Float>) -> Float
+        {
+            guard scene.worldBBox.count == 6 else { return 1e9 }
+            let dx = max(scene.worldBBox[0] - gamePos.x, 0,
+                         gamePos.x - scene.worldBBox[3])
+            let dy = max(scene.worldBBox[1] - gamePos.y, 0,
+                         gamePos.y - scene.worldBBox[4])
+            return sqrt(dx * dx + dy * dy)
+        }
+
+        /// Mesh ids the prefetch/active cells need from one entry.
+        private func wantedMeshIds(
+            forEntry entryIndex: Int, gamePos: SIMD2<Float>) -> Set<UInt32>
+        {
+            var wanted = Set<UInt32>()
+            for (index, scene) in catalog.scenes.enumerated() {
+                guard catalogLod[index] < 3 ||
+                        catalogDistance(scene, gamePos) <= 340
+                else { continue }
+                for refId in scene.refModelIds
+                where catalog.meshEntryById[String(refId)] == entryIndex {
+                    wanted.insert(refId)
+                }
+            }
+            return wanted
+        }
+
+        private func syncSceneLodFromCatalog() {
+            var lodBySceneKey: [String: UInt8] = [:]
+            for (index, scene) in catalog.scenes.enumerated() {
+                lodBySceneKey["\(scene.entryIndex)#\(scene.name)"] =
+                    catalogLod[index]
+            }
+            let synced = allScenes.map {
+                lodBySceneKey["\($0.entryIndex)#\($0.name)"] ?? 0
+            }
+            if synced != sceneLod {
+                sceneLod = synced
+                staticDirty = true
+            }
+        }
+
+        /// Merges one decoded entry: textures into the slot pool,
+        /// meshes/scenes into residency. Main thread only.
+        private func mergeStreamedEntry(_ streamed: StreamedCityEntry) {
+            residentEntries.insert(streamed.entryIndex)
+            for texture in streamed.textures
+            where texture.resourceId != 0 &&
+                textureSlotByResourceId[texture.resourceId] == nil {
+                if let slot = uploadStreamedTexture(texture) {
+                    textureSlotByResourceId[texture.resourceId] = slot
+                    streamedTextureSlots[slot] = (
+                        texture.resourceId, streamed.entryIndex)
+                }
+            }
+            var knownMeshes = Set(realMeshes.map {
+                "\($0.archivePath)#\($0.entryIndex)#\($0.name)#\($0.resourceId)"
+            })
+            for var mesh in streamed.meshes {
+                let key = "\(mesh.archivePath)#\(mesh.entryIndex)#\(mesh.name)#\(mesh.resourceId)"
+                guard knownMeshes.insert(key).inserted else { continue }
+                mesh.paletteBoneNames = []
+                mesh.skinData = Data()
+                mesh.textureIndex =
+                    textureSlotByResourceId[mesh.diffuseTextureId] ?? -1
+                realMeshes.append(mesh)
+            }
+            // Meshes whose diffuse texture just arrived.
+            for index in realMeshes.indices
+            where realMeshes[index].textureIndex < 0 {
+                if let slot = textureSlotByResourceId[
+                    realMeshes[index].diffuseTextureId] {
+                    realMeshes[index].textureIndex = slot
+                }
+            }
+            for scene in streamed.scenes
+            where !allScenes.contains(where: {
+                $0.entryIndex == scene.entryIndex && $0.name == scene.name
+            }) {
+                allScenes.append(scene)
+            }
+            syncSceneLodFromCatalog()
+            staticDirty = true
+        }
+
+        /// Evicts one far-away entry: its scenes, game meshes and
+        /// streamed texture slots (reused by later loads).
+        private func evictEntry(_ entryIndex: Int) {
+            guard residentEntries.contains(entryIndex),
+                  !pendingEntries.contains(entryIndex) else { return }
+            residentEntries.remove(entryIndex)
+            allScenes.removeAll { $0.entryIndex == entryIndex }
+            realMeshes.removeAll {
+                $0.entryIndex == entryIndex &&
+                $0.archivePath.lowercased().contains("game")
+            }
+            let evictedSlots = streamedTextureSlots.filter {
+                $0.value.entryIndex == entryIndex
+            }
+            for (slot, info) in evictedSlots {
+                if let placeholder = makeSolidTexture(
+                    red: 128, green: 128, blue: 128),
+                   slot < metalTextures.count {
+                    metalTextures[slot] = placeholder
+                    textureNames[slot] = ""
+                    textureScores[slot] = 0
+                }
+                textureSlotByResourceId.removeValue(forKey: info.resourceId)
+                streamedTextureSlots.removeValue(forKey: slot)
+                freeTextureSlots.append(slot)
+            }
+            syncSceneLodFromCatalog()
+            staticDirty = true
+        }
+
+        private func uploadStreamedTexture(
+            _ preview: RealTexturePreview) -> Int?
+        {
+            guard let device, preview.width >= 4, preview.height >= 4,
+                  preview.width <= 2048, preview.height <= 2048
+            else { return nil }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: preview.bc7Data != nil
+                    ? .bc7_rgbaUnorm : .rgba8Unorm,
+                width: preview.width, height: preview.height,
+                mipmapped: true)
+            descriptor.usage = [.shaderRead, .renderTarget]
+            descriptor.storageMode = .shared
+            guard let texture = device.makeTexture(descriptor: descriptor)
+            else { return nil }
+            if let bc7 = preview.bc7Data {
+                let bytesPerRow = ((preview.width + 3) / 4) * 16
+                bc7.withUnsafeBytes { buffer in
+                    guard let base = buffer.baseAddress else { return }
+                    texture.replace(
+                        region: MTLRegionMake2D(
+                            0, 0, preview.width, preview.height),
+                        mipmapLevel: 0, withBytes: base,
+                        bytesPerRow: bytesPerRow)
+                }
+            } else if var rgba = preview.rgbaData {
+                let upperName = preview.name.uppercased()
+                let alphaTest = ["FOL_", "LEAV", "IVY", "CHAINLINK",
+                                 "FENCE", "EYELASH", "HAIR", "GRASS",
+                                 "PALM", "ROOTS", "BARBWIRE"]
+                    .contains { upperName.contains($0) }
+                if !alphaTest {
+                    rgba.withUnsafeMutableBytes { buffer in
+                        guard let base = buffer.baseAddress else { return }
+                        let pixels = base.assumingMemoryBound(
+                            to: UInt8.self)
+                        var offset = 3
+                        while offset < buffer.count {
+                            pixels[offset] = 255
+                            offset += 4
+                        }
+                    }
+                }
+                rgba.withUnsafeBytes { buffer in
+                    guard let base = buffer.baseAddress else { return }
+                    texture.replace(
+                        region: MTLRegionMake2D(
+                            0, 0, preview.width, preview.height),
+                        mipmapLevel: 0, withBytes: base,
+                        bytesPerRow: preview.width * 4)
+                }
+            } else {
+                return nil
+            }
+            generateMipmaps(for: [texture])
+            if let slot = freeTextureSlots.popLast(),
+               slot < metalTextures.count {
+                metalTextures[slot] = texture
+                textureNames[slot] = preview.name.uppercased()
+                textureScores[slot] = preview.validationScore
+                return slot
+            }
+            // Slot pool cap: streamed textures beyond this reuse the
+            // diffuse fallback instead of growing GPU memory forever.
+            guard metalTextures.count < 900 else { return nil }
+            metalTextures.append(texture)
+            textureNames.append(preview.name.uppercased())
+            textureScores.append(preview.validationScore)
+            return metalTextures.count - 1
         }
 
         private func makeSolidTexture(red: UInt8, green: UInt8, blue: UInt8) -> MTLTexture? {
@@ -684,7 +1081,7 @@ struct PlayableGameView: UIViewRepresentable {
                      "MARKETROAD001_D", "ASPHALTROUGH002_D"],
                     procedural: "asphalt")
                 let floorCenter = SIMD3(
-                    (player.x / 20).rounded() * 20, -0.3,
+                    (player.x / 20).rounded() * 20, groundY - 0.3,
                     (player.z / 20).rounded() * 20)
                 return [Box(center: floorCenter,
                             size: SIMD3(320, 0.5, 320), texture: roadTex,
@@ -885,6 +1282,32 @@ struct PlayableGameView: UIViewRepresentable {
             return Array(matrices.prefix(Int(count) * 12))
         }
 
+        /// Skin matrices for one named clip at a time (NPC PED
+        /// walk/idle, 1.9.0), no crossfade.
+        private func clipSkinMatrices(
+            _ clipName: String, time: Float) -> [Float]?
+        {
+            guard let skeletonChunk,
+                  let clip = animationChunks[clipName] else { return nil }
+            var matrices = [Float](repeating: 0, count: 256 * 12)
+            var rootDuration = [Float](repeating: 0, count: 4)
+            let count = skeletonChunk.withUnsafeBytes { skeletonBytes in
+                clip.withUnsafeBytes { clipBytes in
+                    sdieSampleSkinMatrices(
+                        skeletonBytes.baseAddress?
+                            .assumingMemoryBound(to: UInt8.self),
+                        skeletonBytes.count,
+                        clipBytes.baseAddress?
+                            .assumingMemoryBound(to: UInt8.self),
+                        clipBytes.count,
+                        time, 1, nil, 0, 0, 1, 0,
+                        &matrices, 256, &rootDuration)
+                }
+            }
+            guard count > 0 else { return nil }
+            return Array(matrices.prefix(Int(count) * 12))
+        }
+
         private func npcPosition(_ index: Int) -> SIMD3<Float> {
             // Deterministic sidewalk loops.
             let speed: Float = 1.1 + Float(index) * 0.23
@@ -898,7 +1321,8 @@ struct PlayableGameView: UIViewRepresentable {
             let x: Float = sceneActive
                 ? (index % 2 == 0 ? -1.8 : 1.8)
                 : (index % 2 == 0 ? -6.8 : 6.8)
-            return SIMD3(x + npcKnockback[index] + npcFleeOffset[index].x, 0,
+            return SIMD3(x + npcKnockback[index] + npcFleeOffset[index].x,
+                         sceneActive ? groundY : 0,
                          z + npcFleeOffset[index].y)
         }
 
@@ -909,6 +1333,7 @@ struct PlayableGameView: UIViewRepresentable {
                 districtIndex = (districtIndex + 1) % districtSpawns.count
                 let spawn = districtSpawns[districtIndex]
                 sceneOrigin = spawn.pos
+                groundY = 0
                 player = SIMD3(0, 0, 0)
                 velocityY = 0
                 driving = false
@@ -1025,8 +1450,14 @@ struct PlayableGameView: UIViewRepresentable {
                 let speed = throttle * (running ? 22 : 13)
                 driveCar.x += sin(driveYaw) * speed * dt
                 driveCar.z += cos(driveYaw) * speed * dt
-                driveCar.x = min(40, max(-40, driveCar.x))
-                driveCar.z = min(47, max(-47, driveCar.z))
+                if sceneActive {
+                    driveCar.x = min(3600, max(-3600, driveCar.x))
+                    driveCar.z = min(3600, max(-3600, driveCar.z))
+                    driveCar.y = groundY
+                } else {
+                    driveCar.x = min(40, max(-40, driveCar.x))
+                    driveCar.z = min(47, max(-47, driveCar.z))
+                }
                 player = driveCar
                 facing = driveYaw
                 moveSpeed = abs(speed)
@@ -1051,15 +1482,18 @@ struct PlayableGameView: UIViewRepresentable {
             wasJumpPressed = jump
             velocityY -= 16 * dt
             player.y += velocityY * dt
-            if player.y <= 0 {
-                player.y = 0
+            let floorY: Float = sceneActive ? groundY : 0
+            if player.y <= floorY {
+                player.y = floorY
                 velocityY = 0
                 grounded = true
             }
             // Collision: circle vs solid AABBs, world bounds.
             if sceneActive {
-                player.x = min(600, max(-600, player.x))
-                player.z = min(600, max(-600, player.z))
+                // Whole city extent (~4.4 x 4.7 km) around the
+                // spawn origin; streaming follows continuously.
+                player.x = min(3600, max(-3600, player.x))
+                player.z = min(3600, max(-3600, player.z))
                 for box in collisionBoxes {
                     let closestX = min(max(player.x, box.min.x), box.max.x)
                     let closestZ = min(max(player.z, box.min.y), box.max.y)
@@ -1129,6 +1563,9 @@ struct PlayableGameView: UIViewRepresentable {
             doorAngle += ((doorOpen ? Float.pi / 2 : 0) - doorAngle) * min(1, dt * 6)
             advanceAnimation(dt: dt)
             input.playerPosition = player
+            if sceneActive {
+                input.playerGamePosition = playerGamePosition()
+            }
         }
 
         // Packed 48-byte vertex matching the Metal vertex descriptor.
@@ -1287,25 +1724,51 @@ struct PlayableGameView: UIViewRepresentable {
                         ?? bodyGroup(matching: "STREETWORKER")
                     // Havok-animated Wei (1.7.0): body + head skinned
                     // in one skeleton space, no T-pose, no procedural
-                    // swing/punch deformation.
-                    if animated, let bodyGroup,
-                       let matrices = currentSkinMatrices() {
-                        let bodyMeshes = singleVariant(bodyGroup).filter {
-                            $0.name.uppercased().contains("SKIN_BODY") &&
-                            !$0.skinData.isEmpty
+                    // swing/punch deformation. 1.9.0: real Wei outfit
+                    // (T_TSHIRT + P_JEANSBOOT + S_WHITETOPS, modular
+                    // clothing in the same authoring space, offline-
+                    // verified) instead of the 18K brawler body.
+                    if animated, let matrices = currentSkinMatrices() {
+                        func outfitPart(_ token: String) -> [RealMesh] {
+                            let parts = groups.flatMap { $0 }.filter {
+                                $0.name.uppercased().contains(token) &&
+                                !$0.skinData.isEmpty
+                            }
+                            return singleVariant(parts)
                         }
+                        let torso = outfitPart("T_TSHIRT")
+                        let jeans = outfitPart("P_JEANSBOOT")
+                        let shoes = outfitPart("S_WHITETOPS")
                         let headMeshes = group.filter { !$0.skinData.isEmpty }
-                        if !bodyMeshes.isEmpty && !headMeshes.isEmpty {
-                            for mesh in bodyMeshes + headMeshes {
+                        let outfit = torso + jeans + shoes
+                        if !torso.isEmpty && !jeans.isEmpty &&
+                            !headMeshes.isEmpty {
+                            for mesh in outfit + headMeshes {
                                 appendSkinnedMesh(
                                     mesh, matrices: matrices,
                                     origin: origin, facing: facing,
-                                    tint: mesh.textureIndex >= 0
-                                        ? SIMD4(1.15, 1.15, 1.15, 1)
-                                        : shirt * 1.2,
+                                    tint: SIMD4(1.15, 1.15, 1.15, 1),
                                     into: &batches)
                             }
                             return
+                        }
+                        if let bodyGroup {
+                            let bodyMeshes = singleVariant(bodyGroup).filter {
+                                $0.name.uppercased().contains("SKIN_BODY") &&
+                                !$0.skinData.isEmpty
+                            }
+                            if !bodyMeshes.isEmpty && !headMeshes.isEmpty {
+                                for mesh in bodyMeshes + headMeshes {
+                                    appendSkinnedMesh(
+                                        mesh, matrices: matrices,
+                                        origin: origin, facing: facing,
+                                        tint: mesh.textureIndex >= 0
+                                            ? SIMD4(1.15, 1.15, 1.15, 1)
+                                            : shirt * 1.2,
+                                        into: &batches)
+                                }
+                                return
+                            }
                         }
                     }
                     if let bodyGroup {
@@ -1465,8 +1928,63 @@ struct PlayableGameView: UIViewRepresentable {
             let npcShirts: [SIMD4<Float>] = [
                 SIMD4(0.35, 0.45, 0.6, 1), SIMD4(0.6, 0.55, 0.4, 1),
                 SIMD4(0.4, 0.55, 0.45, 1), SIMD4(0.55, 0.5, 0.45, 1)]
+            // NPCs with real bodies + PED Havok clips (1.9.0):
+            // AM_* SKIN_BODY + matching SKIN_HEAD, skinned with
+            // PED_Walk_CYC_2 / PED_Idle_HandsInPockets.
+            let npcBodies = groups.filter { group in
+                group.contains {
+                    let name = $0.name.uppercased()
+                    return name.contains("SKIN_BODY") &&
+                        name.hasPrefix("AM") && !$0.skinData.isEmpty
+                }
+            }
             for index in 0..<4 {
                 let fleeing = npcFlee[index] > 0
+                if !npcBodies.isEmpty {
+                    let bodyGroup = npcBodies[index % npcBodies.count]
+                    let bodyMeshes = bodyGroup.filter {
+                        $0.name.uppercased().contains("SKIN_BODY") &&
+                        !$0.skinData.isEmpty
+                    }
+                    let prefix = bodyMeshes.first.map {
+                        String($0.name.uppercased()
+                            .prefix(while: { $0 != "_" })) +
+                        "_" + String($0.name.uppercased()
+                            .split(separator: "_").dropFirst().first ?? "")
+                    } ?? ""
+                    let headMeshes = groups.flatMap { $0 }.filter {
+                        let name = $0.name.uppercased()
+                        return name.hasPrefix(prefix) &&
+                            name.contains("SKIN_HEAD") &&
+                            !$0.skinData.isEmpty
+                    }
+                    let clipName = fleeing
+                        ? "LOC_Run_CYC" : "PED_Walk_CYC_2"
+                    if let matrices = clipSkinMatrices(
+                        clipName,
+                        time: elapsed * (fleeing ? 1.4 : 1) +
+                            Float(index) * 0.73),
+                       !bodyMeshes.isEmpty {
+                        let origin = npcPosition(index)
+                        appendBox(Box(
+                            center: origin + SIMD3(0, 0.03, 0),
+                            size: SIMD3(0.85, 0.03, 0.85), texture: 0,
+                            color: SIMD4(0.07, 0.07, 0.09, 1),
+                            solid: false), into: &batches)
+                        for mesh in bodyMeshes + headMeshes {
+                            appendSkinnedMesh(
+                                mesh, matrices: matrices,
+                                origin: origin,
+                                facing: fleeing
+                                    ? atan2(npcFleeDir[index].x,
+                                            npcFleeDir[index].y)
+                                    : (index % 2 == 0 ? 0 : Float.pi),
+                                tint: SIMD4(1.1, 1.1, 1.1, 1),
+                                into: &batches)
+                        }
+                        continue
+                    }
+                }
                 appendCharacter(groups: groups, groupIndex: index + 1,
                                 origin: npcPosition(index),
                                 facing: fleeing
@@ -1612,12 +2130,19 @@ struct PlayableGameView: UIViewRepresentable {
         /// an LOD tier changes. Hysteresis lives in the planner
         /// (load < 220 m bbox distance, unload > 300 m).
         private func replanStreaming(force: Bool) {
-            guard !allScenes.isEmpty else { return }
+            guard !allScenes.isEmpty || catalogStreamingActive
+            else { return }
             let gamePos = playerGamePosition()
             if !force && simd_length(gamePos - lastPlanGamePos) <= 25 {
                 return
             }
             lastPlanGamePos = gamePos
+            // Seamless whole-city streaming (1.9.0) replaces the
+            // extracted-cells-only plan when the catalog is ready.
+            if catalogStreamingActive {
+                replanCatalogStreaming(gamePos: gamePos)
+                return
+            }
             var bboxes: [Float] = []
             bboxes.reserveCapacity(allScenes.count * 6)
             var counts: [Int32] = []
@@ -1678,6 +2203,10 @@ struct PlayableGameView: UIViewRepresentable {
             }
             var placed: [Placed] = []
             var activeScenes = 0
+            // Ground height estimate: histogram of instance
+            // translation z within 60 m (offline-verified at all
+            // district spawns; the mode is the street level).
+            var groundBins: [Int: Float] = [:]
             for (cellIndex, cell) in allScenes.enumerated() {
                 let lod: UInt8 = cellIndex < sceneLod.count
                     ? sceneLod[cellIndex] : 3
@@ -1724,6 +2253,11 @@ struct PlayableGameView: UIViewRepresentable {
                         instance: instance, meshes: meshes,
                         distance: max(reach, 0), isGeo: isGeo,
                         refId: ref.modelId))
+                    if distance < 60, instance.matrix.count == 16 {
+                        let bin = Int(instance.matrix[14].rounded())
+                        groundBins[bin, default: 0] +=
+                            1 / (1 + distance * 0.05)
+                    }
                     // Collision follows the player: ground-level
                     // AABBs within 70 m, rebuilt on every replan.
                     if !isGeo, extent.x < 14, extent.y < 14,
@@ -1742,6 +2276,14 @@ struct PlayableGameView: UIViewRepresentable {
             placed.sort {
                 if $0.isGeo != $1.isGeo { return $0.isGeo }
                 return $0.distance < $1.distance
+            }
+            if let best = groundBins.max(by: { $0.value < $1.value }) {
+                let target = Float(best.key) - sceneOrigin.z
+                // Continuity: ignore roof/bridge modes far from the
+                // current ground; smooth street-level changes.
+                if abs(target - groundY) < 14 {
+                    groundY += (target - groundY) * 0.5
+                }
             }
             // M4 budget: Night Market measured 250k tris at 60 fps;
             // 900k indices across active cells keeps headroom for
@@ -1762,8 +2304,11 @@ struct PlayableGameView: UIViewRepresentable {
                 if vertexBudget <= 0 { break }
             }
             let triangles = staticBatches.values.reduce(0) { $0 + $1.count } / 3
+            let catalogCells = catalogStreamingActive
+                ? catalog.scenes.count : allScenes.count
             let label = "\(input.districtName) · Stadt-Streaming: " +
-                "\(activeScenes)/\(allScenes.count) Zellen · " +
+                "\(activeScenes)/\(catalogCells) Zellen · " +
+                "\(residentEntries.count) Einträge · " +
                 "\(renderedInstances) Instanzen · \(triangles) Tris"
             if label != input.sceneMeshNames {
                 DispatchQueue.main.async { [input] in
@@ -1904,10 +2449,21 @@ struct PlayableGameView: UIViewRepresentable {
                 paletteBoneCache[cacheKey] = paletteBones
             }
             let boneCount = matrices.count / 12
+            let upperMeshName = mesh.name.uppercased()
+            let outfitTexture: [String] =
+                upperMeshName.contains("T_TSHIRT")
+                    ? ["T_TSHIRT_A_D", "WEI_ARMS_D"]
+                : upperMeshName.contains("P_JEANSBOOT")
+                    ? ["P_JEANSBOOT_A_D"]
+                : upperMeshName.contains("S_WHITETOPS")
+                    ? ["S_WHITETOPS_A_D"]
+                : upperMeshName.contains("WEI_HEAD") ||
+                  upperMeshName.contains("SKIN_HEAD")
+                    ? ["WEI_HEAD_D"]
+                : ["WEI_ARMS_D", "T_TSHIRT_UFG_D", "WEI_HEAD_D"]
             let textureIndex = mappedTextureValid(mesh.textureIndex)
                 ? mesh.textureIndex
-                : namedTexture(["WEI_ARMS_D", "T_TSHIRT_UFG_D", "WEI_HEAD_D"],
-                               procedural: "plaster")
+                : namedTexture(outfitTexture, procedural: "plaster")
             var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
             _ = floats.withUnsafeMutableBytes { destination in
                 mesh.vertexData.copyBytes(to: destination)

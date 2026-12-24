@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "1.8.0";
+    return "1.9.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 17: City streaming, Havok animation";
+    return "Milestone 18: Seamless city, Wei outfit, NPC animation";
 }
 
 } // namespace sdie

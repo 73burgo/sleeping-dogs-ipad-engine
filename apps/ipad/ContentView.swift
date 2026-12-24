@@ -17,6 +17,10 @@ struct ContentView: View {
     @State private var joystickOffset = CGSize.zero
     @State private var lastCameraDrag: CGSize?
     @State private var lastPinchScale: CGFloat = 1
+    @State private var minimapTile: RealTexturePreview?
+    @State private var minimapTileName = ""
+    @State private var hudRing: RealTexturePreview?
+    @State private var hudNorth: RealTexturePreview?
 
     private var engineVersion: String {
         String(cString: sdieEngineVersion())
@@ -37,6 +41,8 @@ struct ContentView: View {
                              scenes: gameDataImporter.extractionStats.scenes,
                              skeletonChunk: gameDataImporter.extractionStats.skeletonChunk,
                              animationChunks: gameDataImporter.extractionStats.animationChunks,
+                             catalog: gameDataImporter.extractionStats.cityCatalog,
+                             cityStreamer: gameDataImporter.makeCityStreamer(),
                              input: input)
                 .ignoresSafeArea()
                 .gesture(cameraDragGesture)
@@ -268,7 +274,11 @@ struct ContentView: View {
 
     private var hud: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(gameDataImporter.extractionStats.scenes.isEmpty ? "Sleeping Dogs — Hong Kong Night Street" : "Sleeping Dogs — North Point Night Market")
+            Text(gameDataImporter.extractionStats.cityCatalog.isComplete
+                 ? "Sleeping Dogs — Hong Kong (ganze Stadt)"
+                 : gameDataImporter.extractionStats.scenes.isEmpty
+                 ? "Sleeping Dogs — Hong Kong Night Street"
+                 : "Sleeping Dogs — North Point Night Market")
                 .font(.headline)
             Text(milestoneName)
                 .font(.caption)
@@ -335,56 +345,93 @@ struct ContentView: View {
         return sqrt(dx * dx + dz * dz)
     }
 
-    private var minimapTexture: RealTexturePreview? {
-        gameDataImporter.realTextures.first {
-            let name = $0.name.uppercased()
-            return name.contains("MINIMAP_CELL") ||
-                name.contains("HUD_MINIMAP") ||
-                name.contains("ICON_MINIMAP_TEXTURESHEET") ||
-                name.contains("MMAP_CHIP") || name.contains("WORLDMAP")
-        } ?? gameDataImporter.realTextures.first {
-            $0.name.uppercased().contains("MINIMAP")
-        }
+    /// Real minimap (1.9.0): MMAP_CHIP tiles from UI.big, decoded
+    /// on demand for the tile under the player. Mapping verified
+    /// offline against the assembled world map: px = x + 1664,
+    /// py = 1280 - y, 1 px = 1 m, tiles are 256 m squares.
+    private var minimapChipName: String {
+        let px = input.playerGamePosition.x + 1664
+        let py = 1280 - input.playerGamePosition.y
+        let chipX = Int(max(0, min(3072, (px / 256).rounded(.down) * 256)))
+        let chipY = Int(max(0, min(2304, (py / 256).rounded(.down) * 256)))
+        return "MMAP_CHIP_\(chipX)_\(chipY)_WORLDMAP"
+    }
+
+    private func uiTextureImage(
+        _ texture: RealTexturePreview?) -> UIImage?
+    {
+        guard let texture else { return nil }
+        return uiImage(rgba: texture.rgbaData, width: texture.width,
+                       height: texture.height)
     }
 
     private var minimap: some View {
-        ZStack {
+        // Player position inside the current 256 m tile, scaled to
+        // the 150 pt minimap.
+        let px = input.playerGamePosition.x + 1664
+        let py = 1280 - input.playerGamePosition.y
+        let localX = px - (px / 256).rounded(.down) * 256
+        let localY = py - (py / 256).rounded(.down) * 256
+        let scale: CGFloat = 150 / 256
+        return ZStack {
             RoundedRectangle(cornerRadius: 12)
                 .fill(.black.opacity(0.55))
                 .frame(width: 150, height: 150)
-            if let texture = minimapTexture,
-               let variant = texture.variants.first,
-               let image = uiImage(rgba: variant.rgbaData,
-                                   width: variant.width,
-                                   height: variant.height) {
+            if let tile = minimapTile,
+               let image = uiImage(rgba: tile.rgbaData,
+                                   width: tile.width,
+                                   height: tile.height) {
                 Image(uiImage: image)
                     .resizable()
                     .interpolation(.none)
                     .frame(width: 150, height: 150)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .opacity(0.95)
+            }
+            if let ring = uiTextureImage(hudRing) {
+                Image(uiImage: ring)
+                    .resizable()
+                    .frame(width: 150, height: 150)
                     .opacity(0.9)
             }
-            // Roads
-            Rectangle().fill(.white.opacity(0.35)).frame(width: 14, height: 140)
-            Rectangle().fill(.white.opacity(0.35)).frame(width: 140, height: 12)
-                .offset(y: 27)
-            ForEach(Array(input.npcPositions.enumerated()), id: \.offset) { _, npc in
-                Circle().fill(.cyan).frame(width: 7, height: 7)
-                    .offset(x: CGFloat(npc.x) * 1.5, y: CGFloat(npc.z) * 1.5)
+            if let north = uiTextureImage(hudNorth) {
+                Image(uiImage: north)
+                    .resizable()
+                    .frame(width: 18, height: 18)
+                    .offset(y: -62)
             }
-            Circle().fill(.red).frame(width: 9, height: 9)
-                .offset(x: CGFloat(input.carPosition.x) * 1.5,
-                        y: CGFloat(input.carPosition.z) * 1.5)
-            Image(systemName: "star.fill").foregroundStyle(.yellow)
-                .offset(x: CGFloat(input.targetPosition.x) * 1.5,
-                        y: CGFloat(input.targetPosition.z) * 1.5)
             Circle().fill(.green).frame(width: 11, height: 11)
                 .overlay(Circle().stroke(.white, lineWidth: 2))
-                .offset(x: CGFloat(input.playerPosition.x) * 1.5,
-                        y: CGFloat(input.playerPosition.z) * 1.5)
+                .offset(x: (CGFloat(localX) - 128) * scale,
+                        y: (CGFloat(localY) - 128) * scale)
         }
         .frame(width: 150, height: 150)
         .clipped()
+        .onChange(of: minimapChipName) { _, chipName in
+            loadMinimapTile(chipName)
+        }
+        .onAppear { loadMinimapTile(minimapChipName) }
+    }
+
+    private func loadMinimapTile(_ chipName: String) {
+        guard chipName != minimapTileName else { return }
+        minimapTileName = chipName
+        guard let decoder = gameDataImporter.makeUITextureDecoder()
+        else { return }
+        let needRing = hudRing == nil
+        let needNorth = hudNorth == nil
+        DispatchQueue.global(qos: .utility).async {
+            let tile = decoder(chipName)
+            let ring = needRing ? decoder("HUD_MINIMAP_OUTER_RING") : nil
+            let north = needNorth ? decoder("ICON_NORTH") : nil
+            DispatchQueue.main.async {
+                if minimapTileName == chipName, let tile {
+                    minimapTile = tile
+                }
+                if let ring { hudRing = ring }
+                if let north { hudNorth = north }
+            }
+        }
     }
 
     private var joystick: some View {
