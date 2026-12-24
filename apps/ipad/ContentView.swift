@@ -292,7 +292,7 @@ struct ContentView: View {
                 bytesPerRow: width * 4,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGBitmapInfo(rawValue:
-                    CGImageAlphaInfo.last.rawValue // straight alpha: ring was white),
+                    CGImageAlphaInfo.last.rawValue), // straight alpha: ring was white
                 provider: provider, decode: nil,
                 shouldInterpolate: false, intent: .defaultIntent)
         else { return nil }
