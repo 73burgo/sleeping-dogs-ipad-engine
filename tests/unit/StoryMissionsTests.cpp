@@ -211,8 +211,8 @@ int main() {
                         notPing->objectives[0].locKey == 0x91D4310DU &&
                         notPing->objectives[4].locKey == 0x7F6BEAC4U,
                     "not ping objectives are real M_PB objectives");
-    passed &= check(kRewardsArePlaceholders,
-                    "rewards marked as engine placeholders");
+    passed &= check(!kRewardsDecodedFromOriginalData,
+                    "rewards OPEN until entry 421 decoded");
     // Availability follows the dependency graph: a fresh save
     // starts in the intro chain (M_STARTER -> M_WTHK -> M_GU);
     // Vendor Extortion unlocks only after it (Teil C). Amanda
@@ -238,7 +238,7 @@ int main() {
                         " and hotshot");
     }
     // Scripting: bride steps exist and a fresh save cannot start it
-    // (dependency graph gates it), wedding reward is set.
+    // (dependency graph gates it); rewards are OPEN/all-zero.
     std::size_t brideSteps = 0;
     passed &= check(scriptSteps("bride-to-be", brideSteps) != nullptr &&
                         brideSteps == 9,
@@ -247,9 +247,30 @@ int main() {
     fresh.introCompletedMask = kIntroAllDone;
     passed &= check(!isAvailable(fresh, 9) && isAvailable(fresh, 0),
                     "bride locked on a fresh save");
-    passed &= check(rewardFor("the-wedding").cashHkd > 0 &&
-                        rewardFor("not-ping-lead").copXp > 0,
-                    "new mission rewards");
+    // No invented rewards: every mission pays exactly zero
+    // until amounts are decoded from Global.big entry 421.
+    {
+        std::size_t rewardMissionCount = 0;
+        const Mission* rewardMissions =
+            missions(rewardMissionCount);
+        bool allZero = rewardMissionCount > 0;
+        for (std::size_t i = 0; i < rewardMissionCount; ++i) {
+            const Reward reward = rewardFor(rewardMissions[i].id);
+            allZero &= reward.cashHkd == 0 && reward.triadXp == 0 &&
+                       reward.copXp == 0 && reward.faceXp == 0;
+            int bridgeOut[4] = {-1, -1, -1, -1};
+            allZero &=
+                sdie_story_reward(static_cast<int>(i), bridgeOut) ==
+                    1 &&
+                bridgeOut[0] == 0 && bridgeOut[1] == 0 &&
+                bridgeOut[2] == 0 && bridgeOut[3] == 0;
+        }
+        const Reward unknown = rewardFor("no-such-mission");
+        allZero &= unknown.cashHkd == 0 && unknown.triadXp == 0 &&
+                   unknown.copXp == 0 && unknown.faceXp == 0;
+        passed &= check(allZero,
+                        "no invented mission rewards (OPEN/zero)");
+    }
     passed &= check(sdie_story_scene_count(10) == 8 &&
                         sdie_story_objective_count(11) == 6 &&
                         sdie_story_script_step_count(9) == 9,

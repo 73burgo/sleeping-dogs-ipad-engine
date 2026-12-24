@@ -1,13 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SleepingDogsIPadEngine
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Native iPadOS C++ and Metal engine research project"
     LANGUAGES C CXX
 )
 
 option(SDIE_BUILD_TESTS "Build platform-independent unit tests" ON)
 option(SDIE_BUILD_IPAD_APP "Build the native iPadOS app" OFF)
+option(SDIE_BUILD_GROUND_TRUTH "Build offline ground-truth host tool" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,6 +35,7 @@ add_library(sdie_core STATIC
     engine/core/src/FrameStats.cpp
     engine/core/src/GameDataInventory.cpp
     engine/core/src/GfxMovie.cpp
+    engine/core/src/GroundClassify.cpp
     engine/core/src/HavokAnim.cpp
     engine/core/src/Localization.cpp
     engine/core/src/Math.cpp
@@ -131,6 +133,11 @@ if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_link_libraries(sdie_wwise_tests PRIVATE sdie_core)
     sdie_enable_warnings(sdie_wwise_tests)
     add_test(NAME sdie_wwise_tests COMMAND sdie_wwise_tests)
+
+    add_executable(sdie_ground_tests tests/unit/GroundClassifyTests.cpp)
+    target_link_libraries(sdie_ground_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_ground_tests)
+    add_test(NAME sdie_ground_tests COMMAND sdie_ground_tests)
 endif()
 
 if(SDIE_BUILD_IPAD_APP)
@@ -143,7 +150,7 @@ if(SDIE_BUILD_IPAD_APP)
 
     set(SDIE_BUNDLE_IDENTIFIER "com.burhan.sleepingdogsengine" CACHE STRING "iPad app bundle identifier")
     set(SDIE_DEVELOPMENT_TEAM "" CACHE STRING "Apple Developer Team ID")
-    set(SDIE_BUILD_NUMBER "37" CACHE STRING "CFBundleVersion")
+    set(SDIE_BUILD_NUMBER "38" CACHE STRING "CFBundleVersion")
 
     add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
         apps/ipad/SleepingDogsIPadApp.swift
@@ -151,7 +158,6 @@ if(SDIE_BUILD_IPAD_APP)
         apps/ipad/ContentView.swift
         apps/ipad/GameAudio.swift
         apps/ipad/GameDataImport.swift
-        apps/ipad/MetalTestView.swift
         apps/ipad/PlayableGameView.swift
         apps/ipad/RealTexturePreviewView.swift
         shaders/TestScene.metal
@@ -195,4 +201,12 @@ if(SDIE_BUILD_IPAD_APP)
         "-framework GameController"
         "-framework AVFoundation"
     )
+endif()
+
+# Offline ground-truth analysis against the user's own local game
+# files (path passed at runtime; no proprietary data in the repo).
+if(SDIE_BUILD_GROUND_TRUTH AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    add_executable(sdie_ground_truth tools/ground_truth.cpp)
+    target_link_libraries(sdie_ground_truth PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_ground_truth)
 endif()

@@ -159,7 +159,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.0.0", "engine version is 1.0.0");
+    passed &= check(sdie::engineVersion() == "1.1.0", "engine version is 1.1.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -2247,7 +2247,8 @@ int main() {
     }
 
     // Mission scripting (2.5.0): extended chain, objective chain
-    // with markers, rewards, unlock rules, save-state roundtrip.
+    // with markers, OPEN/zero rewards, unlock rules, save-state
+    // roundtrip.
     {
         using namespace sdie::story;
         std::size_t missionCount = 0;
@@ -2308,11 +2309,15 @@ int main() {
                     steps[s].sceneIndex <
                         static_cast<int>(all[i].sceneCount);
             }
+            // Rewards OPEN (entry 421 undecoded): exactly zero,
+            // never an invented amount (Phase A).
             const Reward reward = rewardFor(all[i].id);
-            scriptsSane &= reward.cashHkd > 0 &&
-                           (reward.triadXp > 0 || reward.copXp > 0);
+            scriptsSane &= reward.cashHkd == 0 &&
+                           reward.triadXp == 0 &&
+                           reward.copXp == 0 && reward.faceXp == 0;
         }
-        passed &= check(scriptsSane, "mission scripts and rewards sane");
+        passed &= check(scriptsSane,
+                        "mission scripts sane, rewards OPEN/zero");
 
         // Unlock rules: triad chain gates, police cases parallel.
         // Teil C: Vendor Extortion also needs the real intro
@@ -2370,12 +2375,14 @@ int main() {
         }
         passed &= check(result == AdvanceResult::MissionComplete &&
                             progress.state == MissionState::Completed &&
-                            save.cashHkd == cashBefore + 6000 &&
-                            save.triadXp == 250 &&
+                            save.cashHkd == cashBefore &&
+                            save.triadXp == 0 && save.copXp == 0 &&
+                            save.faceXp == 0 &&
                             missionState(save, 5) ==
                                 MissionState::Completed &&
                             isAvailable(save, 11),
-                        "mission completion pays reward and unlocks not ping");
+                        "mission completion pays no invented reward"
+                        " and unlocks not ping");
 
         // Defeat counter: partial progress does not advance.
         MissionProgress bossProgress;
@@ -2445,11 +2452,11 @@ int main() {
         passed &= check(sdie_story_script_step(5, 4, stepOut) == 1 &&
                             stepOut[4] == 2.0F && stepOut[5] == 3.0F,
                         "story bridge defeat step");
-        int rewardOut[4] = {};
+        int rewardOut[4] = {-1, -1, -1, -1};
         passed &= check(sdie_story_reward(7, rewardOut) == 1 &&
-                            rewardOut[0] == 10000 &&
-                            rewardOut[1] == 350,
-                        "story bridge uncle po reward");
+                            rewardOut[0] == 0 && rewardOut[1] == 0 &&
+                            rewardOut[2] == 0 && rewardOut[3] == 0,
+                        "story bridge reward OPEN/zero, not invented");
     }
 
     if (!passed) {

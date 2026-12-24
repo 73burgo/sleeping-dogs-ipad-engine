@@ -176,6 +176,21 @@ private func sdiePhysicsRaycast(
     _ origin: UnsafePointer<Float>?,
     _ direction: UnsafePointer<Float>?, _ maxDistance: Float) -> Float
 
+// Ground classification bridge (engine/core/src/GroundClassify.cpp,
+// Phase A ground-truth): ONE rule for Swift runtime + host tests.
+// Flags: 1 foliage, 2 nonSolid, 4 collisionProxy, 8 geo,
+// 16 groundSurface, 32 mergedRenderCull, 64 groundBox,
+// 128 groundTriangles. Ground is decoupled from render culling:
+// merged geo cells culled from rendering near Wei still carry
+// their original ground triangles/boxes (offline proof: the old
+// coupling left 0/354 lane samples with ground at Night Market).
+@_silgen_name("sdie_ground_classify")
+private func sdieGroundClassify(
+    _ name: UnsafePointer<CChar>?, _ w2: UInt32,
+    _ extentX: Float, _ extentY: Float, _ extentZ: Float,
+    _ loZ: Float, _ hiZ: Float, _ groundZ: Float,
+    _ reach: Float, _ distance: Float, _ diag: Float) -> UInt32
+
 // Crowd bridge (engine/core/src/Crowd.cpp, 2.4.0 logic, 2.5.0
 // Swift rendering): TrueCrowd-style ambient pedestrians over
 // walk segments derived below from the road lanes / market
@@ -286,7 +301,7 @@ final class PlayableInputModel: ObservableObject {
     @Published var playerPosition = SIMD3<Float>(0, 0, 12)
     @Published var infoText = "Hong Kong bei Nacht. Erkunde die Stadt, Wei."
     @Published var nearbyText = ""
-    @Published var missionText = "Erreiche den Marktstand"
+    @Published var missionText = ""
     @Published var money = 0
     @Published var playerHealth: Float = 100
     @Published var enemyHealthText = ""
@@ -314,7 +329,7 @@ final class PlayableInputModel: ObservableObject {
     @Published var isPaused = false
     /// Face meter 0...1 (right minimap arc, original HUD):
     /// fills on KOs and completed missions.
-    @Published var faceProgress: Float = 0.25
+    @Published var faceProgress: Float = 0
 }
 
 /// Playable third-person test zone rendered with native Metal. Buildings,
@@ -477,6 +492,8 @@ struct PlayableGameView: UIViewRepresentable {
         // spawn sits inside a market-stall AABB, Ferry Terminal
         // inside bench/palm/bush AABBs (offline instance audit).
         private var spawnValidationPending = true
+        private var collisionReady = false
+        private var spawnGroundProven = false
         private var spawnAnchor = SIMD3<Float>(0, 0, 0)
         private var lastPlanGamePos = SIMD2<Float>(1e9, 1e9)
         private var lastStreamRetryAt: Float = -10
@@ -619,7 +636,7 @@ struct PlayableGameView: UIViewRepresentable {
         private var cameraYawSmooth: Float = 0.12
         private var cameraPitchSmooth: Float = 0.17
         private var cameraDistanceSmooth: Float = 4.3
-        private var cameraTargetSmooth = SIMD3<Float>(0, 1.6, 8)
+        private var cameraTargetSmooth = SIMD3<Float>(0, 1.55, 0)
         private var lastLookYaw: Float = 0
         private var lastLookPitch: Float = 0
         private var lastLookChangeAt: Float = -100
@@ -788,9 +805,6 @@ struct PlayableGameView: UIViewRepresentable {
         private var driving = false
         private var driveCar = SIMD3<Float>(4.2, 0, 18)
         private var driveYaw: Float = Float.pi
-        private var missionStage = 0
-        private var doorOpen = false
-        private var doorAngle: Float = 0
         private var wasInteractPressed = false
         private var wasJumpPressed = false
 
@@ -2382,6 +2396,9 @@ struct PlayableGameView: UIViewRepresentable {
             if sceneActive && !sceneActivated {
                 sceneActivated = true
                 player = SIMD3(0, 0, 0)
+                collisionReady = false
+                spawnGroundProven = false
+                cameraTargetSmooth = SIMD3(0, 1.55, 0)
                 spawnValidationPending = true
                 spawnAnchor = player
                 // Spawn looks south-west down the market street
@@ -2398,7 +2415,7 @@ struct PlayableGameView: UIViewRepresentable {
                 driveCar = SIMD3(6, 0, 10)
                 input.infoText =
                     "North Point Night Market — echtes Sleeping Dogs, Original-Platzierung."
-                input.missionText = "Erkunde den Night Market"
+                input.missionText = ""
             }
         }
 
@@ -2963,109 +2980,6 @@ struct PlayableGameView: UIViewRepresentable {
             return texture
         }
 
-        private func sceneBoxes() -> [Box] {
-            if sceneActive {
-                // FINAL RESET: no safety floor. The old 220 m
-                // asphalt plate under Wei plugged streaming
-                // holes with invented geometry - exactly the
-                // empty slab Burhan rejected. Ground is the
-                // original geo placement only; a hole now reads
-                // as a streaming bug to fix, not as street.
-                return []
-            }
-            let proceduralCycle = ["brick", "plaster", "concrete", "tile",
-                                   "shutter", "wood", "facade"]
-            func tex(_ index: Int) -> Int {
-                proceduralIndex(proceduralCycle[abs(index) % proceduralCycle.count])
-            }
-            let roadTex = namedTexture(["ASPHALT","ROAD","STREET"], procedural: "asphalt")
-            let pavementTex = namedTexture(["PARKPAVERS","PAVER","SIDEWALK","CONCRETE"], procedural: "concrete")
-            let signTex = namedTexture(["SGN_","SHOPFRONT"], procedural: "wood")
-            let lanternTex = namedTexture(["LANTERN"], procedural: "plaster")
-            var boxes: [Box] = []
-            // Ground, road and sidewalks.
-            boxes.append(Box(center: SIMD3(0, -0.25, 0), size: SIMD3(110, 0.5, 110),
-                             texture: pavementTex, color: SIMD4(0.8, 0.82, 0.85, 1),
-                             solid: false, uvScale: 22))
-            boxes.append(Box(center: SIMD3(0, 0.02, 0), size: SIMD3(10, 0.08, 110),
-                             texture: roadTex, color: SIMD4(0.32, 0.33, 0.38, 1),
-                             solid: false, uvScale: 18))
-            boxes.append(Box(center: SIMD3(-7, 0.06, 0), size: SIMD3(4, 0.12, 110),
-                             texture: pavementTex, color: SIMD4(1.15, 1.1, 1.0, 1),
-                             solid: false, uvScale: 18))
-            boxes.append(Box(center: SIMD3(7, 0.06, 0), size: SIMD3(4, 0.12, 110),
-                             texture: pavementTex, color: SIMD4(1.15, 1.1, 1.0, 1),
-                             solid: false, uvScale: 18))
-            // Wet-looking center line and crosswalk stripes.
-            for stripe in 0..<18 {
-                boxes.append(Box(center: SIMD3(0, 0.09, Float(stripe) * 6 - 51),
-                                 size: SIMD3(0.28, 0.03, 2.6), texture: pavementTex,
-                                 color: SIMD4(1.5, 1.35, 0.55, 1), solid: false))
-            }
-            // Cross street (stage floor only; buildings are real meshes).
-            boxes.append(Box(center: SIMD3(0, 0.03, -18), size: SIMD3(90, 0.08, 9),
-                             texture: roadTex, color: SIMD4(0.36, 0.37, 0.42, 1),
-                             solid: false, uvScale: 18))
-            // Neon signs on poles (stage lighting, not fake buildings).
-            for index in 0..<8 {
-                let side: Float = index % 2 == 0 ? -9.4 : 9.4
-                let z = Float(index) * 9 - 30
-                boxes.append(Box(center: SIMD3(side, 2.6, z),
-                                 size: SIMD3(0.16, 5.2, 0.16),
-                                 texture: proceduralIndex("paintDark"),
-                                 color: SIMD4(0.3, 0.3, 0.34, 1), solid: false))
-                boxes.append(Box(center: SIMD3(side, 4.6, z),
-                                 size: SIMD3(0.28, 3.4, 1.15),
-                                 texture: signTex,
-                                 color: SIMD4(1.25, 1.25, 1.25, 1),
-                                 solid: false))
-                boxes.append(Box(center: SIMD3(side * 0.55, 0.09, z),
-                                 size: SIMD3(2.8, 0.03, 1.1),
-                                 texture: signTex,
-                                 color: SIMD4(0.35, 0.35, 0.38, 1),
-                                 solid: false))
-            }
-            // Target marker pillar.
-            boxes.append(Box(center: SIMD3(8, 3, -18), size: SIMD3(0.5, 6, 0.5),
-                             texture: tex(3), color: SIMD4(1.6, 1.2, 0.2, 1),
-                             solid: false))
-            // Street lamps.
-            for index in 0..<8 {
-                let x: Float = index % 2 == 0 ? -5.8 : 5.8
-                let z = Float(index) * 8 - 28
-                boxes.append(Box(center: SIMD3(x, 2.2, z),
-                                 size: SIMD3(0.18, 4.4, 0.18),
-                                 texture: tex(0), color: SIMD4(0.25, 0.25, 0.28, 1)))
-                boxes.append(Box(center: SIMD3(x, 4.35, z),
-                                 size: SIMD3(0.72, 0.9, 0.72),
-                                 texture: lanternTex,
-                                 color: SIMD4(2.3, 0.75, 0.55, 1), solid: false))
-            }
-            // String lights across the street (catenary of emissive bulbs).
-            for row in 0..<5 {
-                let z = Float(row) * 14 - 26
-                for bulb in 0..<13 {
-                    let x = Float(bulb) * 1.55 - 9.3
-                    let sag = 5.6 - (1 - pow(abs(x) / 9.6, 2)) * 0.9
-                    boxes.append(Box(center: SIMD3(x, sag, z),
-                                     size: SIMD3(0.22, 0.3, 0.22),
-                                     texture: lanternTex,
-                                     color: bulb % 2 == 0
-                                        ? SIMD4(2.4, 1.5, 0.7, 1)
-                                        : SIMD4(2.4, 0.8, 0.6, 1),
-                                     solid: false))
-                }
-            }
-            // Interactable door on the right sidewalk.
-            let doorX: Float = 9.7 - sin(doorAngle) * 0.9
-            let doorZ: Float = 4 + (1 - cos(doorAngle)) * 0.9
-            boxes.append(Box(center: SIMD3(doorX, 1.5, doorZ),
-                             size: SIMD3(0.22, 3, 1.8),
-                             texture: tex(3), color: SIMD4(0.45, 0.2, 0.12, 1),
-                             solid: !doorOpen))
-            return boxes
-        }
-
         func setAnimation(skeleton: Data?, femaleSkeleton: Data?,
                           clips: [String: Data]) {
             let animKey = (skeleton?.count ?? 0) * 100000 +
@@ -3312,6 +3226,8 @@ struct PlayableGameView: UIViewRepresentable {
         /// instead of per-actor Swift scans with different
         /// constants.
         private func uploadPhysicsWorld() {
+            collisionReady = !groundBoxes.isEmpty ||
+                collisionTriangles.contains { $0.ground }
             var boxes: [Float] = []
             var boxFlags: [Float] = []
             boxes.reserveCapacity(
@@ -3401,10 +3317,17 @@ struct PlayableGameView: UIViewRepresentable {
             guard sceneActive, spawnValidationPending,
                   !collisionBoxes.isEmpty ||
                     !collisionTriangles.isEmpty else { return }
-            if capsuleClear(player) {
-                spawnAnchor = player
-                spawnValidationPending = false
-                return
+            if let y = physicsGroundHeight(
+                x: player.x, z: player.z, referenceY: player.y,
+                up: 2.0, down: 6.0), abs(y - player.y) <= 2.0 {
+                player.y = y; groundY = y; velocityY = 0
+                if capsuleClear(player) {
+                    spawnAnchor = player
+                    spawnGroundProven = true
+                    spawnValidationPending = false
+                    cameraTargetSmooth = player + SIMD3(0, 1.55, 0)
+                    return
+                }
             }
             var ring: Float = 0.5
             while ring <= 12 {
@@ -3424,14 +3347,18 @@ struct PlayableGameView: UIViewRepresentable {
                         cameraTargetSmooth =
                             SIMD3(x, y + 1.55, z)
                         spawnAnchor = candidate
+                        spawnGroundProven = true
                         spawnValidationPending = false
                         return
                     }
                 }
                 ring += 0.5
             }
-            spawnAnchor = player
-            spawnValidationPending = false
+            // No original ground proven yet: stay pending and
+            // retry after the next streaming rebuild instead of
+            // releasing Wei into a hole (screenshot: world above,
+            // black below). No invented floor is substituted.
+            spawnGroundProven = false
         }
 
         // MARK: - Crowd (2.5.0 TrueCrowd rendering integration)
@@ -3676,6 +3603,9 @@ struct PlayableGameView: UIViewRepresentable {
                 sceneOrigin = spawn.pos
                 groundY = 0
                 player = SIMD3(0, 0, 0)
+                collisionReady = false
+                spawnGroundProven = false
+                cameraTargetSmooth = SIMD3(0, 1.55, 0)
                 spawnValidationPending = true
                 spawnAnchor = player
                 driveCar = SIMD3(5, 0, 12)
@@ -4087,8 +4017,6 @@ struct PlayableGameView: UIViewRepresentable {
                 if out[12] > 0.5 {
                     input.infoText = "Gegner K.O.!"
                     GameAudioPlayer.cue(.boneBreak)
-                    input.money += 250
-                    input.faceProgress = min(1, input.faceProgress + 0.15)
                 }
                 // Movement from the state machine, collision-checked.
                 let forward = dist > 0.01 ? toPlayer / dist
@@ -4169,38 +4097,11 @@ struct PlayableGameView: UIViewRepresentable {
                   }.joined(separator: " · ") + " HP"
             if !enemies.isEmpty && alive.isEmpty && !fightRewarded {
                 fightRewarded = true
-                input.money += 1000
-                input.faceProgress = min(1, input.faceProgress + 0.25)
-                input.infoText = "Kampf gewonnen! +HK$ 1000"
+                input.infoText = "Kampf gewonnen!"
             }
-            // Mission chain with marker + reward.
-            let missionTargets: [(SIMD3<Float>, String, Int)] = sceneActive ? [
-                (SIMD3(-6, 0, 8), loc(0x1A8D792A, "Gehen Sie zum ersten Händler."), 500),
-                (SIMD3(-4, 0, -8), loc(0x412394D2, "Schutzgeld des Metzgers eintreiben."), 300),
-                (SIMD3(-8, 0, 18), "Hol die Lockbox", 800),
-                (SIMD3(-6, 0, 8), "Zurück zum Marktstand", 1000),
-            ] : [
-                (SIMD3(8, 0, -18), "Erreiche den Marktstand", 500),
-                (SIMD3(6.4, 0, 10), "Geh zum Schrein", 300),
-                (SIMD3(-6.2, 0, 12), "Hol die Lockbox", 800),
-                (SIMD3(8, 0, -18), "Zurück zum Marktstand", 1000),
-            ]
-            if missionStage < missionTargets.count {
-                input.targetPosition = missionTargets[missionStage].0
-                input.missionText = missionTargets[missionStage].1
-                if simd_length(SIMD2(player.x - input.targetPosition.x,
-                                     player.z - input.targetPosition.z)) < 2.4 {
-                    input.money += missionTargets[missionStage].2
-                    input.faceProgress = min(1, input.faceProgress + 0.2)
-                    input.infoText = loc(0x08333E74, "MISSION ABGESCHLOSSEN") + " +HK$ \(missionTargets[missionStage].2)"
-                    GameAudioPlayer.cue(
-                        .missionComplete)
-                    missionStage += 1
-                    if missionStage >= missionTargets.count {
-                        input.missionText = "Freies Hong Kong — erkunde die Straße"
-                    }
-                }
-            }
+            // No invented mission chain: objectives/rewards only
+            // from original mission data (OPEN, not faked here).
+            input.targetPosition = player
             input.npcPositions = crowdPeds.prefix(4).map { $0.pos }
             input.carPosition = driveCar
             var move = SIMD2<Float>(Float(input.joystick.dx), Float(input.joystick.dy))
@@ -4422,22 +4323,20 @@ struct PlayableGameView: UIViewRepresentable {
                     driveCar.z = min(3600, max(-3600, driveCar.z))
                     // driveCar.y already set by four-wheel
                     // ground sampling in the vehicle move.
-                } else {
-                    driveCar.x = min(40, max(-40, driveCar.x))
-                    driveCar.z = min(47, max(-47, driveCar.z))
                 }
+                // Pre-data: no stage bounds (Phase A, no
+                // substitute level to drive on).
                 player = driveCar
                 facing = driveYaw
                 moveSpeed = abs(speed)
             } else if elapsed < dodgeUntil {
                 // Dodge: quick step back through the same
-                // character body as walking (stage fallback
-                // keeps the old 2D resolver).
+                // character body as walking. Without original
+                // scene data there is no stage to move on
+                // (Phase A: no substitute level), so no
+                // positional integration happens pre-data.
                 if sceneActive {
                     physicsWish = dodgeDirection * 6.5
-                } else {
-                    player.x += dodgeDirection.x * 6.5 * dt
-                    player.z += dodgeDirection.y * 6.5 * dt
                 }
                 moveVelocity = dodgeDirection * 6.5
                 moveSpeed = 6.5
@@ -4472,10 +4371,8 @@ struct PlayableGameView: UIViewRepresentable {
                     min(1, dt * easing)
                 if sceneActive {
                     physicsWish = moveVelocity
-                } else if simd_length(moveVelocity) > 0.02 {
-                    player.x += moveVelocity.x * dt
-                    player.z += moveVelocity.y * dt
                 }
+                // Pre-data: no stage movement (see dodge above).
                 if magnitude > 0.08 &&
                     elapsed >= combatUntil && elapsed >= blockUntil &&
                     simd_length(moveVelocity) > 0.4 {
@@ -4515,6 +4412,20 @@ struct PlayableGameView: UIViewRepresentable {
                 velocityY = 0
                 grounded = true
                 player = driveCar
+            } else if sceneActive && !spawnGroundProven {
+                // Translator rule: no gravity until original
+                // ground under the spawn is proven resident.
+                // Streaming continues; Wei waits at the anchor
+                // instead of falling through a not-yet-loaded
+                // street. No fake floor.
+                player = spawnAnchor
+                velocityY = 0
+                grounded = true
+                if staticDirty { rebuildStaticBatches() }
+                if elapsed - lastStreamRetryAt > 1 {
+                    lastStreamRetryAt = elapsed
+                    replanStreaming(force: true)
+                }
             } else if sceneActive {
                 var state: [Float] = [player.x, player.y, player.z,
                                       velocityY,
@@ -4538,46 +4449,35 @@ struct PlayableGameView: UIViewRepresentable {
                 if grounded { lastGroundY = player.y }
                 player.x = min(3600, max(-3600, player.x))
                 player.z = min(3600, max(-3600, player.z))
-                // No histogram fallback floor and no invented
-                // stage boxes in the real city: where no
-                // original ground shape is resident Wei falls
-                // and the streaming gap stays visible/OPEN.
-            } else {
-                // Pre-data stage only (OPEN placeholder domain,
-                // not original content): flat floor + stage
-                // boxes, never mixed into the real city.
-                if jumpEdge && grounded {
-                    velocityY = 6.2
-                    grounded = false
-                }
-                velocityY -= 16 * dt
-                player.y += velocityY * dt
-                if player.y <= 0 {
-                    player.y = 0
+                // Streaming-hole recovery: if Wei drops well
+                // below the last proven original ground, the
+                // resident set lost his street. Return to the
+                // last proven anchor and force restream/rebuild
+                // rather than falling forever under the city.
+                if player.y < lastGroundY - 4 {
+                    player = spawnAnchor
                     velocityY = 0
                     grounded = true
+                    spawnGroundProven = false
+                    spawnValidationPending = true
+                    staticDirty = true
+                    rebuildStaticBatches()
+                    replanStreaming(force: true)
                 }
-                if grounded { lastGroundY = player.y }
-                player.x = min(42, max(-42, player.x))
-                player.z = min(48, max(-48, player.z))
-                for box in sceneBoxes()
-                where box.solid && box.size.y > 0.4 {
-                    let half = box.size / 2
-                    let closestX = min(max(player.x, box.center.x - half.x), box.center.x + half.x)
-                    let closestZ = min(max(player.z, box.center.z - half.z), box.center.z + half.z)
-                    let dx = player.x - closestX
-                    let dz = player.z - closestZ
-                    let distanceSquared = dx * dx + dz * dz
-                    let radius: Float = 0.45
-                    if distanceSquared < radius * radius {
-                        if distanceSquared > 0.0001 {
-                            let distance = sqrt(distanceSquared)
-                            player.x = closestX + dx / distance * radius
-                            player.z = closestZ + dz / distance * radius
-                        } else {
-                            player.x = box.center.x + (player.x >= box.center.x ? half.x + radius : -half.x - radius)
-                        }
-                    }
+            } else {
+                // Phase A: NO pre-data stage. Without original
+                // scene data there is no floor, no gravity and
+                // no substitute city; gameplay stays inert and
+                // the loading/import overlay (ContentView) is
+                // the honest state until real data is resident.
+                velocityY = 0
+                moveVelocity = SIMD2(0, 0)
+                moveSpeed = 0
+                grounded = true
+                let waitingText =
+                    "Keine Originaldaten geladen - Spieldateien importieren."
+                if input.infoText != waitingText {
+                    input.infoText = waitingText
                 }
             }
             if interact && !wasInteractPressed && !driving,
@@ -4628,17 +4528,11 @@ struct PlayableGameView: UIViewRepresentable {
                     vehicleImpactShake = 0
                     player = driveCar
                     input.infoText = "Du fährst! Stick = Gas/Bremse/Lenkung, Laufen = Turbo, Springen = Handbremse (Drift), Aussteigen = raus."
-                } else if simd_length(SIMD2(player.x - 9.7, player.z - 4)) < 3 {
-                    let doorDistance = simd_length(SIMD2(player.x - 9.7, player.z - 4))
-                    _ = doorDistance
-                    doorOpen.toggle()
-                    input.infoText = doorOpen ? "Tür geöffnet." : "Tür geschlossen."
                 }
                 // No debug position/texture text in the HUD;
                 // diagnostics live only in the dev menu.
             }
             wasInteractPressed = interact
-            doorAngle += ((doorOpen ? Float.pi / 2 : 0) - doorAngle) * min(1, dt * 6)
             // Free camera (2.3.0, Burhan feedback): dragging
             // orbits a full 360 degrees and pitches at ANY time -
             // standing, running, sprinting, driving. While the
@@ -4712,8 +4606,13 @@ struct PlayableGameView: UIViewRepresentable {
             input.cameraPitch = cameraPitchSmooth
             input.cameraDistance = cameraDistanceSmooth
             let cameraTarget = player + SIMD3(0, 1.55, 0)
-            cameraTargetSmooth += (cameraTarget - cameraTargetSmooth) *
-                min(1, dt * 10)
+            if simd_length(cameraTarget - cameraTargetSmooth) > 6 {
+                cameraTargetSmooth = cameraTarget
+            } else {
+                cameraTargetSmooth +=
+                    (cameraTarget - cameraTargetSmooth) *
+                    min(1, dt * 10)
+            }
             // Crowd step last (2.5.0): final player position,
             // driving speed and this frame's combat threats.
             updateCrowd(dt: dt)
@@ -5552,10 +5451,12 @@ struct PlayableGameView: UIViewRepresentable {
         }
 
         private func buildBatches() -> [Int: [Vertex]] {
+            // Phase A: without original scene data render
+            // nothing - no procedural stage, no arranged
+            // substitute street, no fallback figures. The
+            // loading/import overlay owns this state.
+            guard sceneActive else { return [:] }
             var batches: [Int: [Vertex]] = [:]
-            for box in sceneBoxes() {
-                appendBox(box, into: &batches)
-            }
             // Player: real Sleeping Dogs character mesh (body+head group
             // from Characters.big) with procedural walk/run animation;
             // detailed Wei Shen figure until the scan delivers the mesh.
@@ -5748,100 +5649,9 @@ struct PlayableGameView: UIViewRepresentable {
                          (pendingEntries.isEmpty ? 0.15 : 0.35)) {
                     rebuildStaticBatches()
                 }
-            } else {
-                appendRealMeshes(into: &batches)
             }
             return batches
         }
-
-        /// The street itself is built from REAL Sleeping Dogs meshes:
-        /// building fronts (LTC_BLDALLEY / LBC_STRFRNTS / LBA_...) line
-        /// both sides, original props stand on the sidewalks. Procedural
-        /// geometry is only the stage (ground, road, lamps, neon).
-        private func appendRealMeshes(into batches: inout [Int: [Vertex]]) {
-            guard !realMeshes.isEmpty else { return }
-            func isCharacter(_ mesh: RealMesh) -> Bool {
-                let name = mesh.name.uppercased()
-                return mesh.archivePath.lowercased().contains("characters") ||
-                    name.contains("SKIN_") || name.contains("WEI") ||
-                    name.contains("SHEN") || name.contains("ULTRALOWPED")
-            }
-            func isVehicle(_ mesh: RealMesh) -> Bool {
-                mesh.archivePath.lowercased().contains("vehicles") ||
-                    mesh.name.uppercased().contains("CUNGSAU") ||
-                    mesh.name.uppercased().contains("LIMO01") ||
-                    mesh.name.uppercased().contains("WHEELSTYLE")
-            }
-            func isBuilding(_ mesh: RealMesh) -> Bool {
-                let name = mesh.name.uppercased()
-                return name.contains("BLD") || name.contains("STRFRNTS") ||
-                    name.contains("ALLEY") || name.hasPrefix("LBA_") ||
-                    name.hasPrefix("LBC_") || name.hasPrefix("LTC_") ||
-                    name.contains("BUILDING") || name.contains("FACADE")
-            }
-            let buildings = realMeshes.filter { isBuilding($0) && !isCharacter($0) }
-                .sorted {
-                    let left = ($0.textureIndex >= 0 ? 1_000_000 : 0) + $0.indices.count
-                    let right = ($1.textureIndex >= 0 ? 1_000_000 : 0) + $1.indices.count
-                    return left > right
-                }
-            let props = realMeshes.filter {
-                !isBuilding($0) && !isCharacter($0) && !isVehicle($0)
-            }.sorted {
-                let left = ($0.textureIndex >= 0 ? 1_000_000 : 0) + $0.indices.count
-                let right = ($1.textureIndex >= 0 ? 1_000_000 : 0) + $1.indices.count
-                return left > right
-            }
-            var namesInImage: [String] = []
-            // Building fronts along both sides, repeated to fill the street.
-            if !buildings.isEmpty {
-                var slot = 0
-                for sideIndex in 0..<2 {
-                    let side: Float = sideIndex == 0 ? -13.5 : 13.5
-                    for bay in 0..<7 {
-                        let mesh = buildings[slot % buildings.count]
-                        slot += 1
-                        let z = Float(bay) * 11 - 33
-                        appendRealMesh(mesh, origin: SIMD3(side, 0, z),
-                                       targetHeight: 14 + Float((bay + sideIndex) % 3) * 3,
-                                       maxFootprint: 18,
-                                       rotationY: sideIndex == 0 ? Float.pi / 2 : -Float.pi / 2,
-                                       into: &batches)
-                        if !mesh.name.isEmpty && !namesInImage.contains(mesh.name) {
-                            namesInImage.append(mesh.name)
-                        }
-                    }
-                }
-            }
-            // Original props on the sidewalks.
-            for (index, mesh) in props.prefix(14).enumerated() {
-                let side: Float = index % 2 == 0 ? -6.6 : 6.6
-                let z = Float(index) * 5.2 - 30
-                appendRealMesh(mesh, origin: SIMD3(side, 0, z),
-                               targetHeight: 2.4, maxFootprint: 5,
-                               rotationY: Float(index) * 0.7, into: &batches)
-                if !mesh.name.isEmpty && namesInImage.count < 6 &&
-                    !namesInImage.contains(mesh.name) {
-                    namesInImage.append(mesh.name)
-                }
-            }
-            let label = namesInImage.isEmpty ? "" :
-                "Echte Meshes im Bild: " + namesInImage.prefix(4).joined(separator: " · ")
-            if label != input.sceneMeshNames {
-                DispatchQueue.main.async { [input] in input.sceneMeshNames = label }
-            }
-            // Nearest named original mesh for the HUD.
-            if let nearest = realMeshes.min(by: {
-                abs($0.boundsMin.x - player.x) < abs($1.boundsMin.x - player.x)
-            }), !nearest.name.isEmpty {
-                let text = "Original: \(nearest.name) · \(nearest.indices.count / 3) tris" +
-                    (nearest.textureIndex >= 0 ? " · diffuse mapped" : "")
-                if text != input.nearbyText {
-                    DispatchQueue.main.async { [input] in input.nearbyText = text }
-                }
-            }
-        }
-
 
         // MARK: - Night Market scene slice (original placement)
 
@@ -5950,6 +5760,11 @@ struct PlayableGameView: UIViewRepresentable {
                 // Original BLOCKING/COLLISION proxy: triangles
                 // feed collision, never the render batches.
                 var collisionOnly: Bool = false
+                // Render-LOD-culled (merged cell / ring) but
+                // ground-carrying: triangles feed collision,
+                // never the render batches (Phase A fix).
+                var renderCulled: Bool = false
+                var groundTriangles: Bool = false
             }
             struct PlacedDedupKey: Hashable {
                 var modelId: UInt32
@@ -6063,36 +5878,25 @@ struct PlayableGameView: UIViewRepresentable {
                         simd_length(SIMD2(extent.x, extent.y)) / 2
                     let isGeo = instance.w2 == 15
                     let diag = simd_length(extent)
-                    // Role classification (Wei-im-Baum fix):
-                    // foliage/trees/signs/lamps are never ground
-                    // and never a wall AABB (canopy footprint);
-                    // only geo, named ground and low flat
-                    // surfaces at street level lift Wei.
-                    let foliage = ["FOL_", "LEAV", "PALM", "TREE",
-                        "TRUNK", "BRANCH", "BUSH", "IVY", "GRASS",
-                        "FLOWER", "PLANT", "HEDGE"]
-                        .contains { name.contains($0) }
-                    let isWater = ["SRF_WATER", "WATERSURFACE",
-                                   "WATERGROUND", "WATERLEVEL"]
-                        .contains { name.contains($0) }
-                    let nonSolid = foliage || isWater ||
-                        ["SGN_", "SIGN", "LAMP", "LIGHT",
-                         "LANTERN", "DECAL", "BLOB", "WIRE",
-                         "CABLE", "BANNER", "FLAG", "AWNING",
-                         "CANOPY", "TARP"]
-                        .contains { name.contains($0) }
-                    let groundName = ["ROAD", "GROUND", "GRND",
-                        "FLOOR", "STAIR", "RAMP", "SIDEWALK",
-                        "PAVER", "PAVEMENT", "PLAZA", "STREET",
-                        "ASPHALT", "MARKETFLOOR", "GEO", "CELL_",
-                        "TERRAIN", "LAWN"]
-                        .contains { name.contains($0) }
-                    let groundSurface = !foliage && !isWater &&
-                        (collisionProxy
-                            ? name.contains("STAIR")
-                            : (isGeo || groundName ||
-                               (extent.z < 0.55 &&
-                                lo.z <= groundZ + 1.0 && !nonSolid)))
+                    // Role classification: single C++ rule
+                    // (GroundClassify.cpp, host-tested with the
+                    // real Night Market instances). Foliage/
+                    // signs/water never ground; ground triangles
+                    // and flat street-level ground boxes are
+                    // eligible independent of render culling.
+                    let groundFlags = ref.name.withCString { cName in
+                        sdieGroundClassify(
+                            cName, instance.w2,
+                            extent.x, extent.y, extent.z,
+                            lo.z, hi.z, groundZ,
+                            reach, distance, diag)
+                    }
+                    let foliage = groundFlags & 1 != 0
+                    let nonSolid = groundFlags & 2 != 0
+                    let groundSurface = groundFlags & 16 != 0
+                    let groundBoxEligible = groundFlags & 64 != 0
+                    let groundTrianglesEligible =
+                        groundFlags & 128 != 0
                     // Collision from original SceneChunk
                     // placement, independent of mesh residency
                     // and render LOD: a building/stall whose
@@ -6102,8 +5906,16 @@ struct PlayableGameView: UIViewRepresentable {
                     // not-yet-resident instance and could spawn
                     // inside one. Deduped across overlapping
                     // cells like the render path.
-                    if reach < 95, extent.x < 90, extent.y < 90,
-                       extent.z > 0.22 {
+                    // Solid AABBs keep the footprint cap (a
+                    // 200 m merged cell must not become one wall
+                    // box); ground boxes use the flat street-top
+                    // rule with no footprint cap -- the cap was
+                    // excluding exactly the road geo carrying
+                    // the Night Market street (201x204 m).
+                    let solidBoxGate = reach < 95 &&
+                        extent.x < 90 && extent.y < 90 &&
+                        (extent.z > 0.22 || groundSurface)
+                    if solidBoxGate || groundBoxEligible {
                         let collisionKey = PlacedDedupKey(
                             modelId: ref.modelId,
                             quantized: instance.matrix.map {
@@ -6122,11 +5934,11 @@ struct PlayableGameView: UIViewRepresentable {
                                            max(a.z, b.z)),
                                 bottom: min(a.y, b.y),
                                 top: max(a.y, b.y))
-                            if groundSurface {
+                            if groundBoxEligible {
                                 groundBoxes.append(box)
                             }
-                            if !isGeo && !nonSolid &&
-                                extent.z > 0.4 {
+                            if solidBoxGate && !isGeo &&
+                                !nonSolid && extent.z > 0.4 {
                                 collisionBoxes.append(box)
                             }
                         }
@@ -6155,17 +5967,35 @@ struct PlayableGameView: UIViewRepresentable {
                     // atlas) is the far LOD: near Wei it covers
                     // detailed roads/facades with flat atlas
                     // patches (offline-verified). It fills only
-                    // beyond 110 m centre distance; road/building
-                    // geo (the actual ground) always stays.
-                    if !collisionProxy && isGeo && distance < 110 && diag > 80 &&
-                        (name.hasPrefix("CELL_")
-                         || name.contains("NIGHTMARKET")) {
-                        continue
+                    // beyond 110 m centre distance. PHASE A FIX:
+                    // culling it from RENDERING must not cull
+                    // its ground -- NP_NIGHTMARKET_02/04 and the
+                    // road geo are exactly the instances whose
+                    // triangles carry the market street, and
+                    // dropping them here left Wei with no
+                    // ground under the original lanes (0/354
+                    // offline). Ground carriers stay placed as
+                    // renderCulled (collision triangles only).
+                    var renderCulled = false
+                    if groundFlags & 32 != 0 {
+                        if groundTrianglesEligible {
+                            renderCulled = true
+                        } else {
+                            continue
+                        }
                     }
                     if !isGeo && !collisionProxy {
-                        if reach > 220 && diag < 6 { continue }
-                        if reach > 130 && diag < 2.2 { continue }
-                        if reach > 60 && diag < 0.9 { continue }
+                        let ringCulled =
+                            (reach > 220 && diag < 6) ||
+                            (reach > 130 && diag < 2.2) ||
+                            (reach > 60 && diag < 0.9)
+                        if ringCulled {
+                            if groundTrianglesEligible {
+                                renderCulled = true
+                            } else {
+                                continue
+                            }
+                        }
                     }
                     // Overlapping cells repeat some instances
                     // verbatim; draw each placement once.
@@ -6189,7 +6019,10 @@ struct PlayableGameView: UIViewRepresentable {
                         solidSurface: collisionProxy || !nonSolid,
                         foliage: foliage,
                         radius: diag / 2,
-                        collisionOnly: collisionProxy))
+                        collisionOnly: collisionProxy,
+                        renderCulled: renderCulled,
+                        groundTriangles:
+                            groundTrianglesEligible))
                 }
             }
             // Safety cap only (simulation peak ~15k at the spawns):
@@ -6217,7 +6050,8 @@ struct PlayableGameView: UIViewRepresentable {
             // budget. Placed is nearest-first, so the budget
             // drops far silhouettes, never the street at Wei.
             let triangleBudget = 2_400_000
-            for item in placed where !item.collisionOnly {
+            for item in placed where !item.collisionOnly &&
+                !item.renderCulled {
                 let renderCenter = gameToRender(item.center)
                 let dx = renderCenter.x - player.x
                 let dz = renderCenter.z - player.z
@@ -6318,7 +6152,27 @@ struct PlayableGameView: UIViewRepresentable {
             // Wei at stall counters, railings and stairs the AABBs
             // approximate badly, and the ground snap raycasts it.
             var triCount = 0
-            for item in placed where item.distance < 55 &&
+            // Ground-role geometry first, nearest first: the
+            // 90k cap must never starve the street Wei stands
+            // on. Measured offline (tools/ground_truth.cpp,
+            // docs/GROUND-TRUTH.md): ground-role triangles
+            // within 55 m of the Night Market spawn alone
+            // number 188,807, so the cap always binds; without
+            // the distance tiebreak Swift's unstable sort let
+            // far ground fill the cap and discarded the floor
+            // under Wei -- a measured fall-through cause.
+            let triOrder = placed.sorted {
+                let a = $0.groundSurface ? 0 : 1
+                let b = $1.groundSurface ? 0 : 1
+                if a != b { return a < b }
+                return $0.distance < $1.distance
+            }
+            // Ground carriers are eligible by reach (< 95 m,
+            // per-triangle window below), not centre distance:
+            // a merged geo cell whose centre is 80 m away still
+            // carries the street under Wei.
+            for item in triOrder where
+                (item.distance < 55 || item.groundTriangles) &&
                 triCount < 90_000 {
                 for mesh in item.meshes where triCount < 90_000 {
                     let floats = decodedFloats(mesh)

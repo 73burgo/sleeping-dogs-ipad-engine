@@ -1,10 +1,124 @@
+# Sleeping Dogs native iPad port - repo hygiene (Phase A).
+# Burhan's proprietary game files and anything extracted or
+# converted from them must NEVER enter this public repository.
+# The app reads his own files at runtime on his device; local
+# copies for analysis/IPA injection stay untracked via the
+# rules below. When in doubt, a binary/asset format is blocked.
+
+# --- Proprietary game data (original 2012 Steam files) ---
+*.big
+*.BIG
+*.bix
+*.BIX
+*.pck
+*.PCK
+*.bik
+*.BIK
+*.exe
+*.EXE
+*.dll
+*.DLL
+*.cab
+*.CAB
+*.dat
+*.DAT
+*.bin
+*.BIN
+*.dds
+*.DDS
+*.perm
+*.temp
+*.perm.bin
+*.temp.bin
+*.mdmp
+*.vdf
+*.pdb
+# Wwise / Scaleform / middleware payloads
+*.bnk
+*.wem
+*.gfx
+*.swf
+# Extracted or converted assets (meshes, textures, audio, video)
+*.obj
+*.fbx
+*.gltf
+*.glb
+*.blend
+*.tga
+*.bmp
+*.psd
+*.wav
+*.mp3
+*.ogg
+*.m4a
+*.flac
+*.aac
+*.mp4
+*.mov
+*.mkv
+*.webm
+# Images: screenshots/extracted textures/cover art stay local.
+# (No tracked image assets exist in this repo by design.)
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.heic
+*.tiff
+# Archives that could smuggle game data in
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.xz
+*.dmg
+*.iso
+
+# --- Private local game-data trees (any depth) ---
+sd-private/
+sd-gamefiles/
+**/sd-private/**
+**/sd-gamefiles/**
+gamefiles/
+GameFiles/
+private/
+# App icon cover art: proprietary, injected locally into the
+# unsigned IPA only, never committed (also covered by *.png).
+apps/ipad/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+
+# --- Build artefacts ---
 build/
 DerivedData/
 *.xcarchive
 *.ipa
-.DS_Store
+*.app/
+*.dSYM/
+*.o
+*.a
+*.dylib
+*.so
+*.framework/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+*.xcuserstate
+xcuserdata/
+
+# --- Secrets / signing (project stays free, no paid account) ---
 *.p8
 *.p12
+*.cer
 *.mobileprovision
+*.provisionprofile
 .env
-apps/ipad/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+.env.*
+
+# --- OS / editor noise ---
+.DS_Store
+*.swp
+*~

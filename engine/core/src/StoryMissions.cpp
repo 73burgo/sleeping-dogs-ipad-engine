@@ -11,8 +11,9 @@
 // docs/STORY-MISSIONS.md). Only metadata (names, indices,
 // durations, loc keys, dependency ids) -- no assets, no
 // proprietary strings. Invented/engine-placeholder values
-// (script-step radii/target counts/marker reuse, rewards) are
-// marked as such below and in the header.
+// (script-step radii/target counts/marker reuse) are marked as
+// such below and in the header; rewards are OPEN/all-zero until
+// decoded from Global.big entry 421 (no invented amounts).
 
 namespace sdie::story {
 namespace {
@@ -650,12 +651,13 @@ bool validateChain() {
 // ENGINE PLACEHOLDERS (not original data): step order is a
 // playable subset of the real objectives-XML list, markers reuse
 // verified NIS scene-marker centres (not objective trigger
-// positions), and radii/target counts/rewards are invented
-// engine design values. Real trigger volumes, enemy counts and
-// reward amounts live in the Skookum gameslice bytecode and the
-// rewards-progression property sets, which are not decoded yet
-// (see docs/STORY-MISSIONS.md). Do not present these numbers as
-// original Sleeping Dogs values.
+// positions), and radii/target counts are invented engine design
+// values. Real trigger volumes and enemy counts live in the
+// Skookum gameslice bytecode, which is not decoded yet (see
+// docs/STORY-MISSIONS.md). Rewards are OPEN/inert (all zero):
+// the former invented reward table was removed in Phase A; real
+// amounts must be decoded from the rewards-progression property
+// sets in Global.big entry 421 before anything is paid out.
 namespace {
 
 // {objective, kind, marker, radius, targets, sceneBefore}
@@ -773,33 +775,24 @@ struct ScriptEntry {
     const char* missionId;
     const ScriptStep* steps;
     std::size_t stepCount;
-    Reward reward;
+    // No reward field: amounts are OPEN (Global.big entry 421
+    // undecoded). The invented placeholder amounts that used to
+    // live here were deleted in Phase A, not zeroed-and-kept.
 };
 
 const ScriptEntry kScripts[] = {
-    {"vendor-extortion", kVendorSteps, countOf(kVendorSteps),
-     {2000, 100, 0, 0}},
-    {"amanda", kAmandaSteps, countOf(kAmandaSteps), {500, 25, 0, 50}},
-    {"popstar-lead", kPopstarSteps, countOf(kPopstarSteps),
-     {1000, 0, 150, 0}},
-    {"night-market-chase", kChaseSteps, countOf(kChaseSteps),
-     {3000, 150, 0, 0}},
-    {"mrs-chus-revenge", kMrsChuSteps, countOf(kMrsChuSteps),
-     {4000, 200, 0, 0}},
-    {"club-bam-bam", kBamBamSteps, countOf(kBamBamSteps),
-     {6000, 250, 0, 50}},
-    {"meet-the-new-boss", kNewBossSteps, countOf(kNewBossSteps),
-     {8000, 300, 0, 0}},
-    {"uncle-po", kUnclePoSteps, countOf(kUnclePoSteps),
-     {10000, 350, 0, 50}},
-    {"hotshot-lead", kHotshotSteps, countOf(kHotshotSteps),
-     {3000, 0, 200, 0}},
-    {"bride-to-be", kBrideSteps, countOf(kBrideSteps),
-     {12000, 400, 0, 100}},
-    {"the-wedding", kWeddingSteps, countOf(kWeddingSteps),
-     {15000, 500, 0, 100}},
-    {"not-ping-lead", kNotPingSteps, countOf(kNotPingSteps),
-     {4000, 0, 250, 0}},
+    {"vendor-extortion", kVendorSteps, countOf(kVendorSteps)},
+    {"amanda", kAmandaSteps, countOf(kAmandaSteps)},
+    {"popstar-lead", kPopstarSteps, countOf(kPopstarSteps)},
+    {"night-market-chase", kChaseSteps, countOf(kChaseSteps)},
+    {"mrs-chus-revenge", kMrsChuSteps, countOf(kMrsChuSteps)},
+    {"club-bam-bam", kBamBamSteps, countOf(kBamBamSteps)},
+    {"meet-the-new-boss", kNewBossSteps, countOf(kNewBossSteps)},
+    {"uncle-po", kUnclePoSteps, countOf(kUnclePoSteps)},
+    {"hotshot-lead", kHotshotSteps, countOf(kHotshotSteps)},
+    {"bride-to-be", kBrideSteps, countOf(kBrideSteps)},
+    {"the-wedding", kWeddingSteps, countOf(kWeddingSteps)},
+    {"not-ping-lead", kNotPingSteps, countOf(kNotPingSteps)},
 };
 
 const ScriptEntry* findScript(const char* missionId) {
@@ -861,9 +854,11 @@ const ScriptStep* scriptSteps(const char* missionId, std::size_t& count) {
     return entry->steps;
 }
 
-Reward rewardFor(const char* missionId) {
-    const ScriptEntry* entry = findScript(missionId);
-    return entry != nullptr ? entry->reward : Reward{};
+Reward rewardFor(const char* /*missionId*/) {
+    // OPEN/inert: no reward amounts until they are decoded from
+    // the rewards-progression property sets in Global.big entry
+    // 421 (original data). Never invent cash/XP values here.
+    return Reward{};
 }
 
 bool serializeSave(const SaveState& save, std::uint8_t* out,
@@ -1143,8 +1138,8 @@ AdvanceResult advanceObjective(SaveState& save,
         static_cast<std::size_t>(progress.stepIndex) >= stepCount) {
         return AdvanceResult::Ignored;
     }
-    // Never pay a reward twice for a mission the save already
-    // marks completed (stale/fabricated progress object).
+    // Never complete twice a mission the save already marks
+    // completed (stale/fabricated progress object).
     if ((save.completedMask &
          (1U << static_cast<unsigned>(progress.missionIndex))) != 0) {
         progress.state = MissionState::Completed;
@@ -1198,18 +1193,10 @@ AdvanceResult advanceObjective(SaveState& save,
     progress.state = MissionState::Completed;
     save.completedMask |=
         1U << static_cast<unsigned>(progress.missionIndex);
-    const Reward reward = rewardFor(mission.id);
-    const auto addSaturating = [](std::int32_t& field, int delta) {
-        const std::int64_t sum =
-            static_cast<std::int64_t>(field) + delta;
-        field = static_cast<std::int32_t>(
-            std::max<std::int64_t>(0, std::min<std::int64_t>(
-                                          sum, 2000000000LL)));
-    };
-    addSaturating(save.cashHkd, reward.cashHkd);
-    addSaturating(save.triadXp, reward.triadXp);
-    addSaturating(save.copXp, reward.copXp);
-    addSaturating(save.faceXp, reward.faceXp);
+    // OPEN: completion pays no cash/XP yet. Reward amounts must
+    // be decoded from Global.big entry 421 first; the former
+    // invented placeholder payout was removed in Phase A, so
+    // save.cashHkd/triadXp/copXp/faceXp stay untouched here.
     if (save.activeMission == progress.missionIndex) {
         save.activeMission = -1;
         save.activeStep = 0;

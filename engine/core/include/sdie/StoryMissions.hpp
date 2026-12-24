@@ -40,11 +40,12 @@
 // through sdie::loc (Localization.hpp).
 //
 // ENGINE PLACEHOLDERS (invented, clearly marked, not original):
-// script-step radii, Defeat target counts, marker positions
-// (NIS marker centres reused as objective markers) and reward
-// amounts (kRewardsArePlaceholders). Real values live in the
-// undecoded Skookum gameslice bytecode / rewards-progression
-// property sets in Global.big.
+// script-step radii, Defeat target counts and marker positions
+// (NIS marker centres reused as objective markers). Real values
+// live in the undecoded Skookum gameslice bytecode. Rewards are
+// NOT placeholder-filled: they are OPEN/inert (all zero) until
+// the rewards-progression property sets (Global.big entry 421)
+// are decoded from the user's original data (Phase A).
 
 #include <cstddef>
 #include <cstdint>
@@ -129,11 +130,12 @@ bool validateChain();
 // ------------------------------------------------------------------
 // Mission scripting runtime (2.4.0). The data above says what the
 // missions are; this layer says how they play: an ordered objective
-// chain per mission with a HUD/minimap marker, a completion reward
-// and a versioned save state. ENGINE PLACEHOLDERS: objective kinds,
-// step subset/order, marker positions (NIS centres reused), radii,
-// target counts and rewards are engine design values, not original
-// data (see top comment).
+// chain per mission with a HUD/minimap marker and a versioned
+// save state. ENGINE PLACEHOLDERS: objective kinds, step
+// subset/order, marker positions (NIS centres reused), radii and
+// target counts are engine design values, not original data (see
+// top comment). Completion pays NO reward yet: reward amounts
+// are OPEN (entry 421 undecoded) and stay zero/inert.
 
 enum class ObjectiveKind {
     Reach,   // go to the marker (follow / drive / enter)
@@ -161,9 +163,13 @@ struct Reward {
     int copXp = 0;
     int faceXp = 0;
 };
-// Reward amounts are invented placeholders until the rewards-
-// progression property sets in Global.big are decoded.
-inline constexpr bool kRewardsArePlaceholders = true;
+// OPEN: reward amounts are not decoded yet. Real values must
+// come from the rewards-progression property sets in Global.big
+// entry 421 (user's original data); until then rewardFor() and
+// sdie_story_reward() return all-zero and advanceObjective()
+// pays nothing. No invented amounts anywhere (Phase A removed
+// the former placeholder table).
+inline constexpr bool kRewardsDecodedFromOriginalData = false;
 
 // Script steps for a mission (nullptr/0 for unknown id). Steps are
 // in play order and reference the mission's objective keys.
@@ -278,16 +284,17 @@ struct ObjectiveEvent {
 enum class AdvanceResult {
     Ignored,       // wrong kind / not active / outside marker
     StepAdvanced,  // moved to the next objective
-    MissionComplete, // reward applied to save, next unlocked
+    MissionComplete, // completed + next unlocked; reward OPEN
+                     // (zero/inert until entry 421 decoded)
 };
 
 // Advances the active mission. Reach/Talk/Collect/Photo/Defeat
 // steps only count while the player is inside the marker radius
 // (Defeat KOs across the map used to advance the step);
 // Chase/Escape/Race need a matching event with succeeded=true.
-// A mission already marked completed in the save never pays its
-// reward twice, and counters/rewards saturate instead of
-// overflowing.
+// A mission already marked completed in the save never completes
+// twice. Completion currently pays no cash/XP: rewards are OPEN
+// (see kRewardsDecodedFromOriginalData), never invented.
 AdvanceResult advanceObjective(SaveState& save,
                                MissionProgress& progress,
                                const ObjectiveEvent& event);
@@ -311,12 +318,15 @@ int sdie_story_mission_id(int missionIndex, char* buffer, int capacity);
 // German text via sdie_loc_lookup() after loading UI.big tables.
 std::uint32_t sdie_story_objective_key(int missionIndex, int objectiveIndex);
 float sdie_story_mission_nis_seconds(int missionIndex);
-// Scripting bridge: step count/kind/marker + reward per mission.
+// Scripting bridge: step count/kind/marker per mission, plus
+// the (currently OPEN/all-zero) reward query below.
 // kind matches sdie::story::ObjectiveKind order. Marker out:
 // [x, y, z, radius, kind, targetCount, sceneIndex]; returns 1/0.
 int sdie_story_script_step_count(int missionIndex);
 int sdie_story_script_step(int missionIndex, int stepIndex, float* out);
-// out: [cashHkd, triadXp, copXp, faceXp]
+// out: [cashHkd, triadXp, copXp, faceXp]. OPEN: always all
+// zero until rewards are decoded from Global.big entry 421;
+// returns 1 for a valid mission index, 0 otherwise.
 int sdie_story_reward(int missionIndex, int* out);
 // Mission metadata for menus/HUD (Teil C): chain rank (play
 // order), gameslice id, title loc key, prerequisite mask.
