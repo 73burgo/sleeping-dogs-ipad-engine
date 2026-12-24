@@ -40,7 +40,6 @@ struct ContentView: View {
     @StateObject private var gameAudio = GameAudioPlayer.shared
     @State private var isGameDataPanelVisible = false
     @State private var isTextureGalleryVisible = false
-    @State private var joystickOffset = CGSize.zero
     @State private var lastCameraDrag: CGSize?
     /// Decoded UI textures by name, built once (never per frame).
     @State private var uiImages: [String: UIImage] = [:]
@@ -49,6 +48,7 @@ struct ContentView: View {
     @State private var menuPanel = ""
     @State private var showDebug = false
     @State private var showMap = false
+    @State private var showHUDEditor = false
     @State private var regionFlashUntil = Date.distantPast
     @State private var loadingSpin = false
 
@@ -83,10 +83,14 @@ struct ContentView: View {
                              cityStreamer: gameDataImporter.makeCityStreamer(),
                              input: input)
                 .ignoresSafeArea()
-                .gesture(cameraDragGesture)
+                // Simultaneous: a second finger drags the camera
+                // while FIRE/stick stay held (adaptive HUD).
+                .simultaneousGesture(cameraDragGesture)
 
             if !isLoading && !showMainMenu && !input.isPaused {
                 gameHUD
+                AdaptiveTouchHUD(input: input,
+                                 editorVisible: $showHUDEditor)
             }
 
             if gameDataImporter.isScanning && !isLoading && !showMainMenu {
@@ -801,6 +805,12 @@ struct ContentView: View {
                             menuPanel = menuPanel == "options"
                                 ? "" : "options"
                         }
+                        menuSlot("STEUERUNG",
+                                 metrics: metrics) {
+                            input.isPaused = false
+                            menuPanel = ""
+                            showHUDEditor = true
+                        }
                         menuSlot(locDE(0xE3DD3AEA, "HAUPTMENÜ"),
                                  metrics: metrics) {
                             input.isPaused = false
@@ -985,10 +995,8 @@ struct ContentView: View {
             Spacer()
 
             HStack(alignment: .bottom, spacing: 16) {
-                VStack(spacing: 10) {
-                    minimap
-                    joystick
-                }
+                minimap
+                    .padding(.bottom, 150)
                 Spacer()
                 VStack(alignment: .trailing, spacing: 10) {
                     if !input.subtitleText.isEmpty {
@@ -1010,68 +1018,10 @@ struct ContentView: View {
                                         in: RoundedRectangle(cornerRadius: 12))
                             .foregroundStyle(.white)
                     }
-                    actionButtons
                 }
+                .padding(.bottom, 190)
             }
             .padding(20)
-        }
-    }
-
-    private var actionButtons: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                controlButton("Story", systemImage: "film.fill",
-                              isActive: false) {
-                    input.storyPressed = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        input.storyPressed = false
-                    }
-                }
-                controlButton("Schlag", systemImage: "hand.raised.fill",
-                              isActive: input.hitFlash) {
-                    input.punchPressed = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        input.punchPressed = false
-                    }
-                }
-                controlButton("Block", systemImage: "shield.fill",
-                              isActive: input.blockPressed) {
-                    input.blockPressed = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        input.blockPressed = false
-                    }
-                }
-                controlButton("Ausweichen", systemImage: "figure.roll",
-                              isActive: input.dodgePressed) {
-                    input.dodgePressed = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        input.dodgePressed = false
-                    }
-                }
-            }
-            HStack(spacing: 10) {
-                controlButton("Laufen", systemImage: "figure.run",
-                              isActive: input.isRunning) {
-                    input.isRunning.toggle()
-                }
-                controlButton(input.isDriving ? "Aussteigen" : "Einsteigen",
-                              systemImage: "car.fill",
-                              isActive: input.isDriving) {
-                    input.interactPressed = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        input.interactPressed = false
-                    }
-                }
-                controlButton("Stadt", systemImage: "building.2.fill") {
-                    input.districtRequest += 1
-                }
-                controlButton("Springen", systemImage: "arrow.up.circle.fill") {
-                    input.jumpPressed = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        input.jumpPressed = false
-                    }
-                }
-            }
         }
     }
 
@@ -1376,69 +1326,6 @@ struct ContentView: View {
     }
 
     // MARK: - Touch controls
-
-    private var joystick: some View {
-        ZStack {
-            if let backing = uiImage("STICK_BACKING") {
-                backing.resizable().scaledToFit()
-                    .frame(width: 150, height: 150)
-                    .opacity(0.85)
-            } else {
-                Circle()
-                    .fill(.black.opacity(0.35))
-                    .frame(width: 150, height: 150)
-                Circle()
-                    .stroke(.white.opacity(0.6), lineWidth: 2)
-                    .frame(width: 150, height: 150)
-            }
-            Circle()
-                .fill(.white.opacity(0.85))
-                .frame(width: 62, height: 62)
-                .offset(joystickOffset)
-        }
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    let radius: CGFloat = 52
-                    var dx = value.translation.width
-                    var dy = value.translation.height
-                    let length = sqrt(dx * dx + dy * dy)
-                    if length > radius {
-                        dx *= radius / length
-                        dy *= radius / length
-                    }
-                    joystickOffset = CGSize(width: dx, height: dy)
-                    input.joystick = CGVector(
-                        dx: dx / radius, dy: dy / radius)
-                }
-                .onEnded { _ in
-                    joystickOffset = .zero
-                    input.joystick = .zero
-                })
-    }
-
-    private func controlButton(
-        _ title: String, systemImage: String,
-        isActive: Bool = false,
-        action: @escaping () -> Void) -> some View
-    {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(.title2)
-                Text(title)
-                    .font(.caption.bold())
-            }
-            .foregroundStyle(.white)
-            .frame(width: 84, height: 68)
-            .background(isActive ? Color.orange.opacity(0.85)
-                                 : Color.black.opacity(0.55),
-                        in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.orange.opacity(isActive ? 0 : 0.45),
-                        lineWidth: 1))
-        }
-    }
 
     private var cameraDragGesture: some Gesture {
         // Free look (2.2.0): full 360-degree orbit, pitch from

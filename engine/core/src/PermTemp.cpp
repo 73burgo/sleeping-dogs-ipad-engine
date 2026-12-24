@@ -626,14 +626,16 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                         static_cast<float>(static_cast<std::int16_t>(u16(p + 4))) *
                             0.015625f};
                 } else if (vertexStream.stride == 16) {
-                    // int16 positions scaled by 2^-14 (documented format).
+                    // int16 positions scaled by 2^-12 = metres (2.7:
+                    // 2^-14 made stride-16 parts exactly BBox/4;
+                    // characters proved x4, vehicles mixed scales).
                     vertex.position = {
                         static_cast<float>(static_cast<std::int16_t>(u16(p))) *
-                            0.00006103515625f,
+                            0.000244140625f,
                         static_cast<float>(static_cast<std::int16_t>(u16(p + 2))) *
-                            0.00006103515625f,
+                            0.000244140625f,
                         static_cast<float>(static_cast<std::int16_t>(u16(p + 4))) *
-                            0.00006103515625f};
+                            0.000244140625f};
                 } else if (vertexStream.stride >= 12) {
                     vertex.position = {f32(p), f32(p + 4), f32(p + 8)};
                 } else {

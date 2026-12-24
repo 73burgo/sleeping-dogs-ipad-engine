@@ -95,6 +95,7 @@ if(SDIE_BUILD_IPAD_APP)
 
     add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
         apps/ipad/SleepingDogsIPadApp.swift
+        apps/ipad/AdaptiveTouchHUD.swift
         apps/ipad/ContentView.swift
         apps/ipad/GameAudio.swift
         apps/ipad/GameDataImport.swift

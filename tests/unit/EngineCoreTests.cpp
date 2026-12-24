@@ -1404,8 +1404,8 @@ int main() {
                                 mesh.textureIndex == 0 &&
                                 mesh.diffuseTextureId == 42,
                             "perm/temp mesh streams and material mapping");
-            passed &= check(nearlyEqual(mesh.vertices[1].position[0], 1.0) &&
-                                nearlyEqual(mesh.vertices[2].position[1], 1.0) &&
+            passed &= check(nearlyEqual(mesh.vertices[1].position[0], 4.0) &&
+                                nearlyEqual(mesh.vertices[2].position[1], 4.0) &&
                                 nearlyEqual(mesh.vertices[0].uv[1], 1.0),
                             "perm/temp vertex and UV decoding");
         }

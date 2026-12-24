@@ -1710,6 +1710,11 @@ final class GameDataImportModel: ObservableObject {
             let diffuseId = stats.realMeshes[index].diffuseTextureId
             if diffuseId != 0, let global = textureIndexByResourceId[diffuseId] {
                 stats.realMeshes[index].textureIndex = global
+            } else if diffuseId != 0 {
+                // Pool churn replaced the texture at the old
+                // index; a stale index paints a foreign (beige
+                // plaster) texture on floors/walls (2.7 audit).
+                stats.realMeshes[index].textureIndex = -1
             }
         }
         // Keep the most useful meshes: diffuse-mapped first, then named

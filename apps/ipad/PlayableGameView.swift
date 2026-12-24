@@ -182,6 +182,14 @@ final class PlayableInputModel: ObservableObject {
     @Published var enemyHealthText = ""
     @Published var counterPrompt = false
     @Published var storyPressed = false
+    /// Adaptive HUD (2.7): FIRE held = real combo chain keeps
+    /// striking; Ziel = lock-on aim stance (aiming layout).
+    /// Vehicle hold buttons override stick throttle.
+    @Published var firePressed = false
+    @Published var isAiming = false
+    @Published var acceleratePressed = false
+    @Published var brakePressed = false
+    @Published var handbrakePressed = false
     @Published var subtitleText = ""
     @Published var isDriving = false
     @Published var sceneMeshNames = ""
@@ -290,6 +298,7 @@ struct PlayableGameView: UIViewRepresentable {
         private var catalogMeshEntries: [Int32] = []
         private var residentEntries = Set<Int>()
         private var pendingEntries = Set<Int>()
+        private var streamDrainScheduled = false
         private let streamQueue = DispatchQueue(
             label: "sdie.city-streaming", qos: .utility)
         private var textureSlotByResourceId: [UInt32: Int] = [:]
@@ -821,7 +830,7 @@ struct PlayableGameView: UIViewRepresentable {
                     for (int i = 0; i < 3; i++) {
                         float3 toLight = lp[i] - in.world;
                         float d = length(toLight);
-                        float att = 26.0 / (1.0 + 0.22 * d * d);
+                        float att = min(26.0 / (1.0 + 0.22 * d * d), 0.85);
                         warm += float3(1.0, 0.62, 0.32) * att *
                             max(dot(n, toLight / max(d, 0.001)), 0.0);
                     }
@@ -832,7 +841,7 @@ struct PlayableGameView: UIViewRepresentable {
                     (in.world.y - groundRefY) / 3.5, 0.0, 1.0));
                 if (abs(geometricNormal.y) > 0.7) ao = 1.0;
                 float3 hemi = mix(float3(0.85, 0.9, 1.0),
-                                  float3(0.62, 0.68, 0.85),
+                                  float3(0.72, 0.76, 0.88),
                                   clamp(geometricNormal.y * 0.5 + 0.5, 0.0, 1.0));
                 float3 rgb = tex.rgb * in.color.rgb *
                     (ambient * hemi +
@@ -1540,34 +1549,9 @@ struct PlayableGameView: UIViewRepresentable {
                             bytesPerRow: bytesPerRow)
                     }
                 } else if let rgba = preview.rgbaData {
-                    // DXT3/DXT5 alpha is usually specular-packed, not
-                    // transparency (18K body: 47% of texels below the
-                    // discard threshold). Only foliage/hair/eyelash/
-                    // chain-link style textures alpha-test; force
-                    // alpha opaque for everything else.
-                    let upperName = preview.name.uppercased()
-                    let alphaTest = ["FOL_", "LEAV", "IVY", "CHAINLINK",
-                                     "FENCE", "EYELASH", "HAIR", "GRASS",
-                                     "PALM", "ROOTS", "BARBWIRE"]
-                        .contains { upperName.contains($0) }
-                    // Normal maps (material slot 0xADBE1A5A):
-                    // DXT5 _N stores the X component in alpha
-                    // (DXT5nm, verified offline) - forcing alpha
-                    // opaque would flatten every normal.
-                    let isNormalMap = upperName.hasSuffix("_N") ||
-                        upperName.contains("_N_")
-                    var rgba = rgba
-                    if !alphaTest && !isNormalMap {
-                        rgba.withUnsafeMutableBytes { buffer in
-                            guard let base = buffer.baseAddress else { return }
-                            let pixels = base.assumingMemoryBound(to: UInt8.self)
-                            var offset = 3
-                            while offset < buffer.count {
-                                pixels[offset] = 255
-                                offset += 4
-                            }
-                        }
-                    }
+                    // Alpha stays original (2.7): it is the
+                    // specular mask; discard is gated by
+                    // instance color.a in the shader.
                     rgba.withUnsafeBytes { buffer in
                         guard let base = buffer.baseAddress else { return }
                         texture.replace(
@@ -2086,6 +2070,22 @@ struct PlayableGameView: UIViewRepresentable {
                         self.pendingEntries.remove(entryIndex)
                         if let streamed {
                             self.mergeStreamedEntry(streamed)
+                            // Drain loop (2.7): one plan loads at
+                            // most 44 of 203-280 needed entries
+                            // and replans only after 25 m of
+                            // movement, so standing still never
+                            // finished streaming (holes/flat
+                            // floor). Keep planning until a plan
+                            // queues nothing new.
+                            if self.pendingEntries.isEmpty
+                                && !self.streamDrainScheduled {
+                                self.streamDrainScheduled = true
+                                DispatchQueue.main.asyncAfter(
+                                    deadline: .now() + 0.4) {
+                                    self.streamDrainScheduled = false
+                                    self.replanStreaming(force: true)
+                                }
+                            }
                         }
                     }
                 }
@@ -2109,8 +2109,11 @@ struct PlayableGameView: UIViewRepresentable {
         {
             var wanted = Set<UInt32>()
             for (index, scene) in catalog.scenes.enumerated() {
-                guard catalogLod[index] < 3 ||
-                        catalogDistance(scene, gamePos) <= 470
+                // Active cells only (2.7): 470 m prefetch offered
+                // 895-1680 diffuse textures to a ~506-slot pool
+                // first-come, starving near facades (Central
+                // 13% valid diffuse tris within 35 m offline).
+                guard catalogLod[index] < 3
                 else { continue }
                 for refId in scene.refModelIds
                 where catalog.meshEntryById[String(refId)] == entryIndex {
@@ -2235,27 +2238,7 @@ struct PlayableGameView: UIViewRepresentable {
                         mipmapLevel: 0, withBytes: base,
                         bytesPerRow: bytesPerRow)
                 }
-            } else if var rgba = preview.rgbaData {
-                let upperName = preview.name.uppercased()
-                let alphaTest = ["FOL_", "LEAV", "IVY", "CHAINLINK",
-                                 "FENCE", "EYELASH", "HAIR", "GRASS",
-                                 "PALM", "ROOTS", "BARBWIRE"]
-                    .contains { upperName.contains($0) }
-                // DXT5nm _N: alpha is the normal X component.
-                let isNormalMap = upperName.hasSuffix("_N") ||
-                    upperName.contains("_N_")
-                if !alphaTest && !isNormalMap {
-                    rgba.withUnsafeMutableBytes { buffer in
-                        guard let base = buffer.baseAddress else { return }
-                        let pixels = base.assumingMemoryBound(
-                            to: UInt8.self)
-                        var offset = 3
-                        while offset < buffer.count {
-                            pixels[offset] = 255
-                            offset += 4
-                        }
-                    }
-                }
+            } else if let rgba = preview.rgbaData {
                 rgba.withUnsafeBytes { buffer in
                     guard let base = buffer.baseAddress else { return }
                     texture.replace(
@@ -2309,11 +2292,11 @@ struct PlayableGameView: UIViewRepresentable {
                 // asphalt brightness, finer UV detail, only
                 // 0.18 m down so holes read as street, not a pit.
                 let roadTex = namedTexture(
-                    ["TRN_STREETGRND004_D", "TRN_STREETGRND003_D",
-                     "MARKETROAD001_D", "ASPHALTROUGH002_D"],
+                    ["RDS_ASPHALT001_D", "SWK_MARKETROAD001_D",
+                     "TRN_STREETGRND003_D", "ASPHALTROUGH002_D"],
                     procedural: "asphalt")
                 let floorCenter = SIMD3(
-                    (player.x / 20).rounded() * 20, groundY - 0.43,
+                    (player.x / 20).rounded() * 20, groundY - 0.60,
                     (player.z / 20).rounded() * 20)
                 return [Box(center: floorCenter,
                             size: SIMD3(220, 0.5, 220), texture: roadTex,
@@ -3310,7 +3293,32 @@ struct PlayableGameView: UIViewRepresentable {
                 input.infoText = "Ausweichen!"
             }
             wasDodgePressed = input.dodgePressed
-            if input.punchPressed && !wasPunchPressed {
+            // Ziel stance (adaptive HUD aiming layout): Wei
+            // keeps facing the nearest enemy while the camera
+            // stays free for a second finger.
+            if input.isAiming && !driving {
+                var nearestAim: (Float, Float, Float)?
+                for enemy in enemies where enemy.state[1] != 7 {
+                    let dist = simd_length(SIMD2(
+                        player.x - enemy.pos.x,
+                        player.z - enemy.pos.z))
+                    if dist < 9 && (nearestAim == nil
+                        || dist < nearestAim!.0) {
+                        nearestAim = (dist, enemy.pos.x, enemy.pos.z)
+                    }
+                }
+                if let target = nearestAim {
+                    facing = atan2(target.1 - player.x,
+                                   target.2 - player.z)
+                }
+            }
+            // FIRE held (adaptive HUD): chain the next real
+            // combo strike as soon as the current one ends,
+            // while another finger keeps dragging the camera.
+            if (input.punchPressed && !wasPunchPressed)
+                || (input.firePressed && !driving
+                    && elapsed >= combatUntil
+                    && elapsed >= blockUntil) {
                 if driving {
                     input.infoText = "Nicht beim Fahren schlagen."
                 } else if sprinting {
@@ -3604,7 +3612,7 @@ struct PlayableGameView: UIViewRepresentable {
             // Driving extras (2.4.0): handbrake (touch: Springen
             // button while driving, pad: X or A) and analog
             // throttle/brake on the pad triggers.
-            var handbrakeInput = false
+            var handbrakeInput = input.handbrakePressed
             var triggerGas: Float = 0
             var triggerBrake: Float = 0
             if let pad = GCController.current?.extendedGamepad {
@@ -3633,6 +3641,7 @@ struct PlayableGameView: UIViewRepresentable {
                 jump = jump || pad.buttonA.isPressed
                 interact = interact || pad.buttonB.isPressed
                 handbrakeInput = pad.buttonX.isPressed
+                    || input.handbrakePressed
                 triggerGas = pad.rightTrigger.value
                 triggerBrake = pad.leftTrigger.value
             }
@@ -3649,6 +3658,11 @@ struct PlayableGameView: UIViewRepresentable {
                 // actually happens and the blocked part is fed back
                 // so impacts kill speed instead of sliding.
                 var throttle = -move.y
+                if input.acceleratePressed
+                    || input.brakePressed {
+                    throttle = (input.acceleratePressed ? 1 : 0)
+                        - (input.brakePressed ? 1 : 0)
+                }
                 if triggerGas > 0.04 || triggerBrake > 0.04 {
                     throttle = triggerGas - triggerBrake
                 }
@@ -3988,6 +4002,7 @@ struct PlayableGameView: UIViewRepresentable {
                 min(1, dt * 3)
             let desiredDistance: Float = driving
                 ? 7.6 + min(abs(driveSpeedSmooth) / 38, 1) * 1.9
+                : input.isAiming ? 3.1
                 : (moveSpeed > 5 ? 5.4 : 4.3)
             cameraDistanceSmooth +=
                 (desiredDistance - cameraDistanceSmooth) * min(1, dt * 2.5)
@@ -4438,8 +4453,8 @@ struct PlayableGameView: UIViewRepresentable {
                 if rExtent.y > 0.0001 {
                     frameScale = 1.55 / rExtent.y
                     let footprint = max(rExtent.x, rExtent.z)
-                    if footprint * frameScale > 5.2 {
-                        frameScale = 5.2 / footprint
+                    if footprint * frameScale > 7.3 {
+                        frameScale = 7.3 / footprint
                     }
                 }
                 let frame = (upAxis: upAxis, center: frameCenter,
@@ -4449,7 +4464,10 @@ struct PlayableGameView: UIViewRepresentable {
                 for part in vehiclePartsCache {
                     appendRealMesh(
                         part, origin: center, targetHeight: 1.55,
-                        maxFootprint: 5.2, rotationY: yaw,
+                        maxFootprint: 7.3,
+                        // Nose is +X after remap; driving
+                        // forward is +Z (2.7 audit).
+                        rotationY: yaw - Float.pi / 2,
                         tint: part.textureIndex >= 0
                             ? SIMD4(1.2, 1.2, 1.2, 1)
                             : color,
@@ -5173,7 +5191,8 @@ struct PlayableGameView: UIViewRepresentable {
                     // beyond 110 m centre distance; road/building
                     // geo (the actual ground) always stays.
                     if isGeo && distance < 110 && diag > 80 &&
-                        name.hasPrefix("CELL_") {
+                        (name.hasPrefix("CELL_")
+                         || name.contains("NIGHTMARKET")) {
                         continue
                     }
                     if !isGeo {
@@ -5610,8 +5629,10 @@ struct PlayableGameView: UIViewRepresentable {
             normals.reserveCapacity(vertexCount)
             for vertex in 0..<vertexCount {
                 let base = vertex * 8
+                // Parser now returns metres (2.7 stride-16
+                // scale fix); no x4 compensation here.
                 let point = SIMD3<Float>(floats[base], floats[base + 1],
-                                         floats[base + 2]) * 4
+                                         floats[base + 2])
                 let normal = SIMD3<Float>(floats[base + 5], floats[base + 6],
                                           floats[base + 7])
                 var skinned = SIMD3<Float>(0, 0, 0)
