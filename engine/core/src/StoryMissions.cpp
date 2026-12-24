@@ -4,10 +4,15 @@
 #include <cmath>
 #include <cstring>
 
-// Data verified 24.12.2026 offline on the user's real
-// AnimationNIS.big/.bix and UI.big/.bix (see StoryMissions.hpp).
-// Only metadata (names, indices, durations, loc keys) -- no assets,
-// no proprietary strings.
+// Data verified 24.12.2026 offline on the user's real files:
+// AnimationNIS.big/.bix (NIS scenes/markers), UI.big/.bix (German
+// loc keys/strings) and Global.big entry 406 (metagame XML:
+// mission definitions, objectives, dependency graph -- see
+// docs/STORY-MISSIONS.md). Only metadata (names, indices,
+// durations, loc keys, dependency ids) -- no assets, no
+// proprietary strings. Invented/engine-placeholder values
+// (script-step radii/target counts/marker reuse, rewards) are
+// marked as such below and in the header.
 
 namespace sdie::story {
 namespace {
@@ -45,7 +50,7 @@ const DialogueTable kVendorDialogue[] = {
 
 // ------------------------------------------------------------ Amanda
 const NisScene kAmandaScenes[] = {
-    {"NIS_AMANDA_STORY_INTRO", "intro", 332, 360, -1, 51.667F, 1551, 4,
+    {"NIS_AMANDA_STORY_INTRO", "intro", 332, 360, -1, 51.667F, 1551, 5,
      "NIS_AMANDA_STORY_INTRO_WEI", "NIS_AMANDA_STORY_INTRO_CAMERA",
      true, {898.3F, -132.0F, 27.4F}, 15},
     {"NIS_AMANDA_STORY_MID", "mid", 84, 211, -1, 73.333F, 2201, 11,
@@ -55,7 +60,7 @@ const NisScene kAmandaScenes[] = {
     {"NIS_AMANDA_STORY_WALKING", "walking", 380, -1, -1, 10.667F, 321, 3,
      "NIS_AMANDA_STORY_WALKING_WEI", "NIS_AMANDA_STORY_WALKING_CAM",
      false, {0.0F, 0.0F, 0.0F}, 0},
-    {"NIS_AMANDA_STORY_OUTRO", "outro", 204, 61, -1, 84.733F, 2543, 6,
+    {"NIS_AMANDA_STORY_OUTRO", "outro", 204, 61, -1, 84.733F, 2543, 8,
      "NIS_AMANDA_STORY_OUTRO_WEI", "NIS_AMANDA_STORY_OUTRO_CAMERA",
      true, {899.0F, -462.5F, 11.1F}, 18},
 };
@@ -79,7 +84,7 @@ const NisScene kPopstarScenes[] = {
      "NIS_TENG_CASE_01_POPSTAR_WEI", "NIS_TENG_CASE_01_POPSTAR_CAMERA",
      true, {1449.8F, -525.2F, 13.9F}, 10},
     // Older 61-track rig; camera chunk carries no animation header.
-    {"NIS_POPSTAR_CASE_WEI", "mid", 63, -1, -1, 14.5F, 436, 2,
+    {"NIS_POPSTAR_CASE_WEI", "mid", 63, -1, -1, 14.5F, 436, 3,
      "NIS_POPSTAR_CASE_WEI_WEI", "NIS_POPSTAR_CASE_WEI_CAM",
      false, {0.0F, 0.0F, 0.0F}, 0},
     // Drug-deal scene without a Wei clip (thugs + camera only).
@@ -107,7 +112,7 @@ const DialogueTable kPopstarDialogue[] = {
 
 // ------------------------------------------------- Night Market Chase
 const NisScene kChaseScenes[] = {
-    {"NIS_CHASE_INTRO", "intro", 188, 191, -1, 50.667F, 1521, 8,
+    {"NIS_CHASE_INTRO", "intro", 188, 191, -1, 50.667F, 1521, 10,
      "NIS_CHASE_INTRO_WEI", "NIS_CHASE_INTRO_CAMERA",
      true, {908.3F, -223.2F, 21.4F}, 14},
     // Face clip NIS_CHASE_INTRO2_MING_FACE (entry 293) is shorter
@@ -115,10 +120,10 @@ const NisScene kChaseScenes[] = {
     {"NIS_CHASE_INTRO2", "intro2", 131, 27, 293, 10.467F, 315, 12,
      "NIS_CHASE_INTRO2_WEI", "NIS_CHASE_INTRO2_CAMERA",
      true, {1006.9F, -299.5F, 17.1F}, 80},
-    {"NIS_CHASE_MID", "mid", 121, 95, 153, 4.5F, 136, 5,
+    {"NIS_CHASE_MID", "mid", 121, 95, 153, 4.5F, 136, 7,
      nullptr, "NIS_CHASE_MID_Camera",
      true, {1008.0F, -250.1F, 29.8F}, 1},
-    {"NIS_CHASE_OUTRO", "outro", 372, 246, -1, 26.933F, 809, 9,
+    {"NIS_CHASE_OUTRO", "outro", 372, 246, -1, 26.933F, 809, 10,
      "NIS_CHASE_OUTRO_WEI", "NIS_CHASE_OUTRO_CAMERA",
      true, {1012.9F, -248.5F, 29.7F}, 13},
     // NIS_CHASE_END exists only as a light rig (entry 149), no clips.
@@ -141,13 +146,13 @@ const DialogueTable kChaseDialogue[] = {
 // ---------------------------------------------------- Mrs. Chu Revenge
 const NisScene kMrsChuScenes[] = {
     {"NIS_MRS_CHUS_REVENGE_INTRO", "intro", 71, 283, -1,
-     56.067F, 1683, 5,
+     56.067F, 1683, 12,
      "NIS_MRS_CHUS_REVENGE_INTRO_WEI", "NIS_MRS_CHUS_REVENGE_INTRO_CAMERA",
      true, {906.4F, -224.2F, 21.6F}, 13},
     // Marker bbox of ARGUE spans the whole map (center unreliable);
     // stored as found, do not use it as a spawn position.
-    {"NIS_MRS_CHUS_REVENGE_ARGUE", "argue", 54, 18, 345,
-     12.167F, 366, 4,
+    {"NIS_MRS_CHUS_REVENGE_ARGUE", "argue", 54, 18, -1,
+     12.167F, 366, 5,
      "NIS_MRS_CHUS_REVENGE_ARGUE_WEI", "NIS_MRS_CHUS_REVENGE_ARGUE_CAMERA",
      true, {373.9F, -500.2F, 5.0F}, 3},
     {"NIS_MRS_CHUS_REVENGE_OUTRO", "outro", 241, 156, -1,
@@ -175,7 +180,7 @@ const DialogueTable kMrsChuDialogue[] = {
 // ------------------------------------------------------- Club Bam Bam
 // Verified 24.12.2026 (AnimationNIS 433/433 + UI 2103/2103 decoded).
 const NisScene kBamBamScenes[] = {
-    {"NIS_BAMBAM_INTRO", "intro", 162, 34, -1, 30.167F, 906, 5,
+    {"NIS_BAMBAM_INTRO", "intro", 162, 34, -1, 30.167F, 906, 7,
      "NIS_BAMBAM_INTRO_WEI", "NIS_BAMBAM_INTRO_CAMERA",
      true, {905.7F, -223.1F, 21.1F}, 47},
     {"NIS_BAMBAM_MID", "mid", 164, 176, 272, 34.233F, 1028, 12,
@@ -204,7 +209,7 @@ const DialogueTable kBamBamDialogue[] = {
 
 // --------------------------------------------------- Meet the New Boss
 const NisScene kNewBossScenes[] = {
-    {"NIS_NEW_BOSS_INTRO", "intro", 268, 327, -1, 96.033F, 2882, 8,
+    {"NIS_NEW_BOSS_INTRO", "intro", 268, 327, -1, 96.033F, 2882, 10,
      "NIS_NEW_BOSS_INTRO_WEI", "NIS_NEW_BOSS_INTRO_CAMERA",
      true, {915.2F, 77.1F, 29.4F}, 31},
     {"NIS_NEW_BOSS_MID", "mid", 421, 366, -1, 19.7F, 592, 12,
@@ -212,7 +217,7 @@ const NisScene kNewBossScenes[] = {
      true, {843.4F, 27.9F, 23.5F}, 62},
     // Wei clip exists but carries no animation header (static).
     {"NIS_NEW_BOSS_JACKIE_CAR", "jackie-car", 347, 304, -1,
-     3.333F, 101, 4,
+     3.333F, 101, 5,
      "NIS_NEW_BOSS_JACKIE_CAR_WEI", "NIS_NEW_BOSS_JACKIE_CAR_CAMERA",
      true, {1264.6F, 42.8F, 50.5F}, 13},
     {"NIS_NEW_BOSS_CHASE", "chase", 140, 285, -1, 23.933F, 719, 10,
@@ -221,13 +226,13 @@ const NisScene kNewBossScenes[] = {
     {"NIS_NEW_BOSS_TACKLE", "tackle", 0, -1, -1, 4.8F, 145, 3,
      "NIS_NEW_BOSS_TACKLE_WEI", "NIS_NEW_BOSS_TACKLE_CAMERA",
      true, {923.9F, 670.3F, 18.9F}, 35},
-    {"NIS_NEW_BOSS_OUTRO", "outro", 39, 88, -1, 13.3F, 400, 3,
+    {"NIS_NEW_BOSS_OUTRO", "outro", 39, 88, -1, 13.3F, 400, 4,
      "NIS_NEW_BOSS_OUTRO_WEI", "NIS_NEW_BOSS_OUTRO_CAMERA",
      true, {926.3F, 658.1F, 20.1F}, 7},
     // Clips of this scene ship without the NIS_ prefix (only the
     // light clip has it); scene name keeps the NIS_ form.
     {"NIS_NEW_BOSS_BROKEN_NOSE", "broken-nose", 282, 427, -1,
-     111.633F, 3350, 5,
+     111.633F, 3350, 6,
      "NEW_BOSS_BROKEN_NOSE_WEI", "NEW_BOSS_BROKEN_NOSE_CAMERA",
      true, {925.0F, 842.0F, 7.0F}, 17},
 };
@@ -235,7 +240,7 @@ const Objective kNewBossObjectives[] = {
     {0xD792B9F7U, "german_GameplayAct1"}, // meet Winston at the club
     {0x1487D239U, "german_GameplayAct1"}, // beat the thugs
     {0x2F817B19U, "german_Global"},       // beat Ponytail
-    {0xCB7F2D54U, "german_GameplayAct1"}, // escape the cops
+    {0xB74B99C0U, "german_GameplayAct2"}, // escape the cops (verified DE string)
 };
 const DialogueTable kNewBossDialogue[] = {
     {"german_TNB_2_Brawl", 336, 12},    {"german_TNB_3_Chase", 1132, 5},
@@ -271,8 +276,8 @@ const NisScene kUnclePoScenes[] = {
 const Objective kUnclePoObjectives[] = {
     {0x80C61FC0U, "german_GameplayAct1"}, // meet Pockmark
     {0x4C7F80FEU, "german_Gameplay"},     // meet Roland
-    {0x35306821U, "german_Gameplay"},     // pick up Roland
-    {0x3CB2534FU, "german_Gameplay"},     // drive Hua Hua to Roland's aide
+    {0x35068839U, "german_Gameplay"},     // pick up Roland
+    {0x43D8B20CU, "german_Gameplay"},     // drive Hua Hua to Roland's aide
 };
 const DialogueTable kUnclePoDialogue[] = {
     {"german_UP1_Meet", 193, 28},     {"german_UP1b_Roland", 1875, 11},
@@ -287,12 +292,12 @@ const NisScene kHotshotScenes[] = {
      true, {1443.7F, -525.1F, 13.3F}, 7},
 };
 const Objective kHotshotObjectives[] = {
-    {0x35648D5BU, "german_Gameplay"}, // lead 1: make a mark street racing
+    {0x35306821U, "german_Gameplay"}, // lead 1: make a mark street racing
     {0x38734EF8U, "german_Gameplay"}, // lead 2: drive to the construction site
-    {0x3CC438E2U, "german_Gameplay"}, // lead 3: improve driving reputation
+    {0x3CB2534FU, "german_Gameplay"}, // lead 3: improve driving reputation
     {0x22F5034AU, "german_Gameplay"}, // lead 4: meet Ace
     {0x2912D7E2U, "german_Gameplay"}, // follow Hotshot to the pickup
-    {0x3172E004U, "german_Gameplay"}, // bug Hotshot's car
+    {0x8AD1082BU, "german_R_20_Teng"},  // bug Hotshot's car
     {0xD2BA9EFBU, "german_Gameplay"},  // chase Hotshot to the roadblock
     {0x4849EC28U, "german_Gameplay"}, // disable Hotshot's car
 };
@@ -303,6 +308,128 @@ const DialogueTable kHotshotDialogue[] = {
     {"german_R_31_Text", 393, 20},   {"german_R_33_Question", 563, 11},
     {"german_R_34_Photo", 1125, 9},  {"german_R_41_Find", 1987, 1},
     {"german_R_42_Race", 288, 30},   {"german_R_43_Disable", 167, 10},
+};
+
+
+// ------------------------------------------------------- Bride to Be
+// Verified 24.12.2026 (2.5.0) the same way: AnimationNIS 433/433
+// entries decoded, UI german tables 419 / 18,615 strings. Marker
+// centres/cuts from entry 404 (chunk 0xC762C801, names without the
+// NIS_ prefix). Objectives are german_GameplayAct2 keys.
+const NisScene kBrideScenes[] = {
+    {"NIS_BRIDE_TO_BE_INTRO", "intro", 278, 316, -1, 46.967F, 1410, 13,
+     "NIS_BRIDE_TO_BE_INTRO_WEI", "NIS_BRIDE_TO_BE_INTRO_CAMERA",
+     true, {909.6F, -222.7F, 20.7F}, 10},
+    {"NIS_BRIDE_TO_BE_MEET_PEGGY", "meet-peggy", 250, 92, -1,
+     22.5F, 676, 5,
+     "NIS_BRIDE_TO_BE_MEET_PEGGY_WEI",
+     "NIS_BRIDE_TO_BE_MEET_PEGGY_CAMERA",
+     true, {932.3F, -223.5F, 17.5F}, 6},
+    // Florist scenes at the temple (marker ~527,1570); no light rig.
+    {"NIS_BRIDE_TO_BE_MID", "mid", 158, -1, -1, 10.733F, 323, 4,
+     "NIS_BRIDE_TO_BE_MID_WEI", "NIS_BRIDE_TO_BE_MID_CAMERA",
+     true, {526.9F, 1570.0F, 10.8F}, 2},
+    {"NIS_BRIDE_TO_BE_MID_02", "mid-02", 93, -1, -1, 59.233F, 1778, 6,
+     "NIS_BRIDE_TO_BE_MID_02_WEI", "NIS_BRIDE_TO_BE_MID_02_CAMERA",
+     true, {528.3F, 1570.4F, 9.2F}, 15},
+    {"NIS_BRIDE_TO_BE_OUTRO", "outro", 48, 127, -1, 32.333F, 971, 5,
+     "NIS_BRIDE_TO_BE_OUTRO_WEI", "NIS_BRIDE_TO_BE_OUTRO_CAMERA",
+     true, {1210.2F, -86.5F, 10.2F}, 9},
+};
+const Objective kBrideObjectives[] = {
+    {0xB48C5B40U, "german_GameplayAct2"}, // drive Peggy to bridal shop
+    {0x7C13D72EU, "german_GameplayAct2"}, // drive Peggy to the temple
+    {0x6254872BU, "german_GameplayAct2"}, // persuade monks (orchid)
+    {0x78D2CA99U, "german_GameplayAct2"}, // drop Peggy at mahjong
+    {0x8541DD93U, "german_GameplayAct2"}, // drive Peggy to cake shop
+    {0x0F537545U, "german_GameplayAct2"}, // intercept the cake van
+    {0x8180C024U, "german_GameplayAct2"}, // hijack the cake van
+    {0x7150F1F7U, "german_GameplayAct2"}, // drive van to the bus depot
+    {0xBD0E602EU, "german_GameplayAct2"}, // return to Peggy's car
+};
+const DialogueTable kBrideDialogue[] = {
+    {"german_BTB_4_Go_Shop", 530, 34},  {"german_BTB_6_Go_Take", 1382, 15},
+    {"german_BTB_7_Take", 955, 36},     {"german_BTB_7a_Go_Pick", 330, 21},
+    {"german_BTB_7b_Pick", 527, 14},    {"german_BTB_7c_Return", 1282, 14},
+    {"german_BTB_7d_Cops", 1171, 3},    {"german_BTB_8_Go_Deliver", 1715, 18},
+};
+
+// --------------------------------------------------------- The Wedding
+const NisScene kWeddingScenes[] = {
+    {"NIS_WEDDING_INTRO", "intro", 252, 219, -1, 66.5F, 1996, 21,
+     "NIS_WEDDING_INTRO_WEI", "NIS_WEDDING_INTRO_CAMERA",
+     true, {-52.8F, 1018.2F, 17.5F}, 17},
+    {"NIS_WEDDING_INTRO_PT2", "intro-pt2", 141, 199, -1,
+     12.467F, 375, 5,
+     "NIS_WEDDING_INTRO_PT2_WEI", "NIS_WEDDING_INTRO_PT2_CAMERA",
+     true, {-103.6F, 1006.2F, 17.0F}, 6},
+    // Older 61/63-track rig, no light rig, no scene marker.
+    {"NIS_WEDDING_ATTACK", "attack", 408, -1, -1, 27.667F, 831, 8,
+     "NIS_WEDDING_ATTACK_WEI", "NIS_WEDDING_ATTACK_CAM",
+     false, {0.0F, 0.0F, 0.0F}, 0},
+    {"NIS_WEDDING_FOYER", "foyer", 321, 28, 397, 13.667F, 411, 10,
+     "NIS_WEDDING_FOYER_WEI", "NIS_WEDDING_FOYER_CAMERA",
+     true, {-46.7F, 1044.3F, 21.4F}, 2},
+    {"NIS_WEDDING_MID_3", "mid-3", 205, 174, -1, 13.9F, 418, 10,
+     "NIS_WEDDING_MID_3_WEI", "NIS_WEDDING_MID_3_CAMERA",
+     true, {-70.5F, 1088.1F, 18.2F}, 5},
+    {"NIS_WEDDING_MID_WINSTON_DIES", "winston-dies", 17, 118, -1,
+     28.633F, 860, 5,
+     "NIS_WEDDING_MID_WINSTON_DIES_WEI",
+     "NIS_WEDDING_MID_WINSTON_DIES_CAMERA",
+     true, {-84.0F, 1018.9F, 17.9F}, 8},
+    // No Wei clip (Po + Johnny + thugs only).
+    {"NIS_WEDDING_PO_FLEES", "po-flees", 8, 49, -1, 7.667F, 231, 13,
+     nullptr, "NIS_WEDDING_PO_FLEES_CAMERA",
+     true, {-49.2F, 1068.7F, 20.0F}, 2},
+    // Marker bbox is degenerate (min -377,0,0; centre unreliable),
+    // stored as found, do not use it as a spawn position.
+    {"NIS_WEDDING_OUTRO", "outro", 78, 200, 197, 27.2F, 817, 8,
+     "NIS_WEDDING_OUTRO_WEI", "NIS_WEDDING_OUTRO_CAMERA",
+     true, {-188.7F, 531.0F, 9.2F}, 8},
+};
+const Objective kWeddingObjectives[] = {
+    {0x5D3DA3F1U, "german_GameplayAct2"}, // pick up the tuxedo
+    {0x507E8528U, "german_GameplayAct2"}, // drive to the banquet hall
+    {0x4E39D52DU, "german_GameplayAct2"}, // find a way into the hall
+    {0x66959A9CU, "german_GameplayAct2"}, // fight through to Peggy
+    {0x665FDA8BU, "german_GameplayAct2"}, // repel the attackers
+    {0x3E4ED31EU, "german_GameplayAct2"}, // beat the 18k thugs
+    {0x47B78F08U, "german_GameplayAct2"}, // rescue the hostage
+};
+const DialogueTable kWeddingDialogue[] = {
+    {"german_WED_0_Tux", 110, 1},     {"german_WED_1_Intro", 947, 3},
+    {"german_WED_2_Fetch", 620, 7},   {"german_WED_3_RescueA", 1014, 3},
+    {"german_WED_4_RescueB", 418, 2}, {"german_WED_5_EscortA", 1104, 22},
+    {"german_WED_6_EscortB", 823, 29},
+};
+
+// -------------------------------------------------------- Not Ping lead
+// Teng case 03 (police case). No scene marker and no light rig for
+// the briefing; face clips ship inside the same entry (422).
+const NisScene kNotPingScenes[] = {
+    {"NIS_TENG_CASE_03_NOTPING", "case-briefing", 422, -1, 422,
+     45.167F, 1356, 5,
+     "NIS_TENG_CASE_03_NOTPING_WEI", "NIS_TENG_CASE_03_NOTPING_CAM",
+     false, {0.0F, 0.0F, 0.0F}, 0},
+};
+// Real M_PB ("Pendrew's Bugs") objectives, in objectives-XML order
+// (M_PB_Catch_Thief / _Call_Raymond / _Goto_Construction /
+// _Climb_Here / _Plant_Bug / _Leave_Restaurant). The previous
+// Act-2 "meet/call Not Ping" keys belong to the Not Ping date,
+// not to this mission, and were removed 24.12.2026.
+const Objective kNotPingObjectives[] = {
+    {0x91D4310DU, "german_GameplayAct1"}, // catch thief, recover bug
+    {0x6C7CC35DU, "german_GameplayAct1"}, // call Raymond
+    {0xCDDCA640U, "german_GameplayAct1"}, // go to construction site
+    {0x6C417C56U, "german_GameplayAct1"}, // climb the construction
+    {0x7F6BEAC4U, "german_GameplayAct1"}, // plant bug in vent
+    {0x7DF10EEBU, "german_GameplayAct1"}, // leave the restaurant
+};
+const DialogueTable kNotPingDialogue[] = {
+    {"german_TW_NP_01_Gameplay", 1083, 13},
+    {"german_TW_NP_02_Gameplay", 622, 11},
+    {"german_TW_NP_03_Gameplay", 96, 7},
 };
 
 template <typename T, std::size_t N>
@@ -316,55 +443,85 @@ const Mission kMissions[] = {
      0x15136CCEU, "german_Global",
      kVendorScenes, countOf(kVendorScenes),
      kVendorObjectives, countOf(kVendorObjectives),
-     kVendorDialogue, countOf(kVendorDialogue)},
+     kVendorDialogue, countOf(kVendorDialogue),
+     "M_VE", 0U, "M_GU (after M_WTHK/M_STARTER)", 0},
     {"amanda", "AM", MissionKind::Triad,
      0xEFEC7A57U, "german_GameplayAct1",
      0x86EEC23FU, "german_Global",
      kAmandaScenes, countOf(kAmandaScenes),
      kAmandaObjectives, countOf(kAmandaObjectives),
-     kAmandaDialogue, countOf(kAmandaDialogue)},
+     kAmandaDialogue, countOf(kAmandaDialogue),
+     "M_AM", (1U << 2), "C_PS2 (Popstar lead 2)", 3},
     {"popstar-lead", "PS", MissionKind::PoliceCase,
      0x18C013AFU, "german_Gameplay",
      0U, nullptr,
      kPopstarScenes, countOf(kPopstarScenes),
      kPopstarObjectives, countOf(kPopstarObjectives),
-     kPopstarDialogue, countOf(kPopstarDialogue)},
+     kPopstarDialogue, countOf(kPopstarDialogue),
+     "C_PS", (1U << 3), "C_PS_Start after E_OutToOpenWorld/M_NMC; C_PS3 also needs M_AM+M_MB", 2},
     {"night-market-chase", "NMC", MissionKind::Triad,
      0x0B8B2F6CU, "german_GameplayAct1",
      0x4C54CED3U, "german_Global",
      kChaseScenes, countOf(kChaseScenes),
      kChaseObjectives, countOf(kChaseObjectives),
-     kChaseDialogue, countOf(kChaseDialogue)},
+     kChaseDialogue, countOf(kChaseDialogue),
+     "M_NMC", (1U << 0), "M_VE", 1},
     {"mrs-chus-revenge", "MCR", MissionKind::Triad,
      0x2020CC53U, "german_Global",
      0x48B547A9U, "german_Global",
      kMrsChuScenes, countOf(kMrsChuScenes),
      kMrsChuObjectives, countOf(kMrsChuObjectives),
-     kMrsChuDialogue, countOf(kMrsChuDialogue)},
+     kMrsChuDialogue, countOf(kMrsChuDialogue),
+     "M_MCR", (1U << 10) | (1U << 8), "C_R4 (after M_CK3/M_WED)", 10},
     {"club-bam-bam", "BBC", MissionKind::Triad,
      0xF95D74A7U, "german_GameplayAct1",
      0xF31D4DD6U, "german_Global",
      kBamBamScenes, countOf(kBamBamScenes),
      kBamBamObjectives, countOf(kBamBamObjectives),
-     kBamBamDialogue, countOf(kBamBamDialogue)},
+     kBamBamDialogue, countOf(kBamBamDialogue),
+     "M_BBC", (1U << 1) | (1U << 2), "M_AM + C_PS2 + M_MB", 4},
     {"meet-the-new-boss", "TNB", MissionKind::Triad,
      0xFEC69D12U, "german_Global",
      0x7EA8406CU, "german_Global",
      kNewBossScenes, countOf(kNewBossScenes),
      kNewBossObjectives, countOf(kNewBossObjectives),
-     kNewBossDialogue, countOf(kNewBossDialogue)},
+     kNewBossDialogue, countOf(kNewBossDialogue),
+     "M_TNB", (1U << 10) | (1U << 8), "C_R4 (after M_CK3/M_WED)", 11},
     {"uncle-po", "UP", MissionKind::Triad,
      0xA31919DDU, "german_Global",
      0x235030DCU, "german_Global",
      kUnclePoScenes, countOf(kUnclePoScenes),
      kUnclePoObjectives, countOf(kUnclePoObjectives),
-     kUnclePoDialogue, countOf(kUnclePoDialogue)},
+     kUnclePoDialogue, countOf(kUnclePoDialogue),
+     "M_UP", (1U << 11) | (1U << 8), "SweatshopSleep (M_SS + C_R2); M_SS after M_TG/M_PB", 7},
     {"hotshot-lead", "R", MissionKind::PoliceCase,
-     0x54176EEFU, "german_Gameplay",
+     0x54589055U, "german_Gameplay", // HOTSHOT (verified)
      0U, nullptr,
      kHotshotScenes, countOf(kHotshotScenes),
      kHotshotObjectives, countOf(kHotshotObjectives),
-     kHotshotDialogue, countOf(kHotshotDialogue)},
+     kHotshotDialogue, countOf(kHotshotDialogue),
+     "C_R", (1U << 2) | (1U << 5), "C_R_Start after TextPrePB/SnitchScene (C_PS3+M_CK1); C_R4 completion after M_CK3/M_WED", 6},
+    {"bride-to-be", "BTB", MissionKind::Triad,
+     0x8FF241F8U, "german_GameplayAct2",
+     0x6F632273U, "german_Global",
+     kBrideScenes, countOf(kBrideScenes),
+     kBrideObjectives, countOf(kBrideObjectives),
+     kBrideDialogue, countOf(kBrideDialogue),
+     "M_BTB", (1U << 7), "M_CK2 (after M_UP)", 8},
+    {"the-wedding", "WED", MissionKind::Triad,
+     0xAC065E7AU, "german_GameplayAct2",
+     0x205BB2C9U, "german_Global",
+     kWeddingScenes, countOf(kWeddingScenes),
+     kWeddingObjectives, countOf(kWeddingObjectives),
+     kWeddingDialogue, countOf(kWeddingDialogue),
+     "M_WED", (1U << 9) | (1U << 7), "M_BTB + R_NP_03 (after M_CK2/M_UP)", 9},
+    {"not-ping-lead", "PB", MissionKind::PoliceCase,
+     0x058861ABU, "german_Gameplay",
+     0U, nullptr,
+     kNotPingScenes, countOf(kNotPingScenes),
+     kNotPingObjectives, countOf(kNotPingObjectives),
+     kNotPingDialogue, countOf(kNotPingDialogue),
+     "M_PB", (1U << 2) | (1U << 5), "TextPrePB/SnitchScene (C_PS3+M_CK1; M_CK1 after M_BBC)", 5},
 };
 
 } // namespace
@@ -387,12 +544,15 @@ const Mission* findMission(const char* id) {
 }
 
 const Mission* nextMission(const char* id) {
-    if (id == nullptr) {
+    // Next by chainRank (linear extension of the real dependency
+    // graph), not by storage order in kMissions.
+    const Mission* current = findMission(id);
+    if (current == nullptr) {
         return nullptr;
     }
-    for (std::size_t i = 0; i + 1 < countOf(kMissions); ++i) {
-        if (std::strcmp(kMissions[i].id, id) == 0) {
-            return &kMissions[i + 1];
+    for (const Mission& mission : kMissions) {
+        if (mission.chainRank == current->chainRank + 1) {
+            return &mission;
         }
     }
     return nullptr;
@@ -410,8 +570,25 @@ bool validateChain() {
     for (std::size_t i = 0; i < countOf(kMissions); ++i) {
         const Mission& mission = kMissions[i];
         if (mission.id == nullptr || mission.sceneCount == 0 ||
-            mission.objectiveCount == 0 || mission.titleKey == 0) {
+            mission.objectiveCount == 0 || mission.titleKey == 0 ||
+            mission.gamesliceId == nullptr ||
+            mission.externalPrerequisites == nullptr ||
+            mission.chainRank < 0 ||
+            static_cast<std::size_t>(mission.chainRank) >=
+                countOf(kMissions) ||
+            (mission.prerequisiteMask >> countOf(kMissions)) != 0 ||
+            (mission.prerequisiteMask & (1U << i)) != 0) {
             return false;
+        }
+        for (std::size_t j = 0; j < countOf(kMissions); ++j) {
+            if (j != i &&
+                kMissions[j].chainRank == mission.chainRank) {
+                return false; // ranks must be a permutation
+            }
+            if ((mission.prerequisiteMask & (1U << j)) != 0 &&
+                kMissions[j].chainRank >= mission.chainRank) {
+                return false; // prerequisite must come first
+            }
         }
         for (std::size_t j = i + 1; j < countOf(kMissions); ++j) {
             if (std::strcmp(mission.id, kMissions[j].id) == 0) {
@@ -441,9 +618,16 @@ bool validateChain() {
 
 
 // ------------------------------------------------------------------
-// Mission scripting runtime (2.4.0, see header). Markers reuse the
-// verified NIS scene-marker centres; radii/target counts/rewards
-// are engine design values until the mission scripts are decoded.
+// Mission scripting runtime (2.4.0, see header).
+// ENGINE PLACEHOLDERS (not original data): step order is a
+// playable subset of the real objectives-XML list, markers reuse
+// verified NIS scene-marker centres (not objective trigger
+// positions), and radii/target counts/rewards are invented
+// engine design values. Real trigger volumes, enemy counts and
+// reward amounts live in the Skookum gameslice bytecode and the
+// rewards-progression property sets, which are not decoded yet
+// (see docs/STORY-MISSIONS.md). Do not present these numbers as
+// original Sleeping Dogs values.
 namespace {
 
 // {objective, kind, marker, radius, targets, sceneBefore}
@@ -526,6 +710,37 @@ const ScriptStep kHotshotSteps[] = {
     {7, ObjectiveKind::Defeat, {1443.7F, -525.1F, 13.3F}, 20.0F, 1, -1},
 };
 
+const ScriptStep kBrideSteps[] = {
+    {0, ObjectiveKind::Reach, {932.3F, -223.5F, 17.5F}, 12.0F, 1, 0},
+    {1, ObjectiveKind::Reach, {526.9F, 1570.0F, 10.8F}, 14.0F, 1, 2},
+    {2, ObjectiveKind::Talk, {528.3F, 1570.4F, 9.2F}, 6.0F, 1, 3},
+    {3, ObjectiveKind::Reach, {909.6F, -222.7F, 20.7F}, 12.0F, 1, -1},
+    {4, ObjectiveKind::Reach, {1210.2F, -86.5F, 10.2F}, 12.0F, 1, -1},
+    {5, ObjectiveKind::Chase, {1210.2F, -86.5F, 10.2F}, 40.0F, 1, -1},
+    {6, ObjectiveKind::Collect, {1210.2F, -86.5F, 10.2F}, 8.0F, 1, -1},
+    {7, ObjectiveKind::Reach, {932.3F, -223.5F, 17.5F}, 14.0F, 1, -1},
+    {8, ObjectiveKind::Reach, {932.3F, -223.5F, 17.5F}, 8.0F, 1, 4},
+};
+const ScriptStep kWeddingSteps[] = {
+    {0, ObjectiveKind::Collect, {-52.8F, 1018.2F, 17.5F}, 8.0F, 1, 0},
+    {1, ObjectiveKind::Reach, {-103.6F, 1006.2F, 17.0F}, 14.0F, 1, 1},
+    {2, ObjectiveKind::Reach, {-46.7F, 1044.3F, 21.4F}, 8.0F, 1, 3},
+    {3, ObjectiveKind::Defeat, {-70.5F, 1088.1F, 18.2F}, 16.0F, 5, 2},
+    {4, ObjectiveKind::Defeat, {-84.0F, 1018.9F, 17.9F}, 16.0F, 5, 5},
+    {5, ObjectiveKind::Defeat, {-49.2F, 1068.7F, 20.0F}, 16.0F, 4, 6},
+    {6, ObjectiveKind::Talk, {-49.2F, 1068.7F, 20.0F}, 8.0F, 1, 7},
+};
+const ScriptStep kNotPingSteps[] = {
+    // No NIS marker for this case; markers reuse the Teng HQ
+    // briefing position of the Popstar/Hotshot cases.
+    {0, ObjectiveKind::Talk, {1443.7F, -525.1F, 13.3F}, 6.0F, 1, 0},
+    {1, ObjectiveKind::Talk, {1443.7F, -525.1F, 13.3F}, 6.0F, 1, -1},
+    {2, ObjectiveKind::Reach, {1443.7F, -525.1F, 13.3F}, 12.0F, 1, -1},
+    {3, ObjectiveKind::Reach, {1443.7F, -525.1F, 13.3F}, 10.0F, 1, -1},
+    {4, ObjectiveKind::Collect, {1443.7F, -525.1F, 13.3F}, 6.0F, 1, -1},
+    {5, ObjectiveKind::Collect, {1443.7F, -525.1F, 13.3F}, 6.0F, 1, -1},
+};
+
 struct ScriptEntry {
     const char* missionId;
     const ScriptStep* steps;
@@ -551,6 +766,12 @@ const ScriptEntry kScripts[] = {
      {10000, 350, 0, 50}},
     {"hotshot-lead", kHotshotSteps, countOf(kHotshotSteps),
      {3000, 0, 200, 0}},
+    {"bride-to-be", kBrideSteps, countOf(kBrideSteps),
+     {12000, 400, 0, 100}},
+    {"the-wedding", kWeddingSteps, countOf(kWeddingSteps),
+     {15000, 500, 0, 100}},
+    {"not-ping-lead", kNotPingSteps, countOf(kNotPingSteps),
+     {4000, 0, 250, 0}},
 };
 
 const ScriptEntry* findScript(const char* missionId) {
@@ -697,16 +918,14 @@ bool isAvailable(const SaveState& save, int missionIndex) {
          (1U << static_cast<unsigned>(missionIndex))) != 0) {
         return false; // already completed
     }
-    // Earlier triad missions gate progress; earlier police cases
-    // are parallel leads and never block the story.
-    for (int i = 0; i < missionIndex; ++i) {
-        if (all[i].kind == MissionKind::Triad &&
-            (save.completedMask & (1U << static_cast<unsigned>(i))) ==
-                0) {
-            return false;
-        }
-    }
-    return true;
+    // Real dependency graph (Global.big metagame XML): a mission
+    // unlocks when its in-set prerequisites are completed.
+    // External prerequisites (missions not in this table, e.g.
+    // M_GU before Vendor Extortion, M_MB before Club Bam Bam)
+    // are documented in Mission::externalPrerequisites and are
+    // not enforced until those missions are added.
+    return (save.completedMask & all[missionIndex].prerequisiteMask) ==
+           all[missionIndex].prerequisiteMask;
 }
 
 MissionState missionState(const SaveState& save, int missionIndex) {

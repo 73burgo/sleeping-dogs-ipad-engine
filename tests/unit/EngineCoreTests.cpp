@@ -159,7 +159,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "2.4.0", "engine version is 2.4.0");
+    passed &= check(sdie::engineVersion() == "2.6.0", "engine version is 2.6.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -269,7 +269,7 @@ int main() {
                         "far districts culled at Night Market");
         // Hysteresis: 390 m outside the bbox keeps a loaded scene,
         // but does not load a fresh one (load 340 < 390 < unload 440;
-        // radii raised in 2.4.0 when instancing replaced the
+        // radii raised in 2.5.0 when instancing replaced the
         // density-killing render budget).
         const std::vector<sdie::SceneCell> one = {city[0]};
         const auto kept = sdie::planSceneStreaming(one, {true}, 1039, 263);
@@ -1748,7 +1748,7 @@ int main() {
                         "ground height from AABB top");
     }
 
-    // Combat AI (2.4.0): approach -> circle -> telegraph (counter
+    // Combat AI (2.5.0): approach -> circle -> telegraph (counter
     // window) -> strike damages Wei -> recover; hits stun; KO ends.
     {
         using namespace sdie::combat;
@@ -2019,7 +2019,7 @@ int main() {
         sdie_hirc_destroy(handle);
     }
 
-    // Crowd (2.4.0): dense sidewalk flow from real NPC sets,
+    // Crowd (2.5.0): dense sidewalk flow from real NPC sets,
     // spawn/despawn ring, avoidance, panic reactions, perf caps.
     {
         using namespace sdie::crowd;
@@ -2180,14 +2180,14 @@ int main() {
                         "crowd bridge npc set entries");
     }
 
-    // Mission scripting (2.4.0): extended chain, objective chain
+    // Mission scripting (2.5.0): extended chain, objective chain
     // with markers, rewards, unlock rules, save-state roundtrip.
     {
         using namespace sdie::story;
         std::size_t missionCount = 0;
         const Mission* all = missions(missionCount);
-        passed &= check(missionCount == 9 && validateChain(),
-                        "story chain extended to nine missions");
+        passed &= check(missionCount == 12 && validateChain(),
+                        "story chain extended to twelve missions");
         passed &= check(std::strcmp(all[5].id, "club-bam-bam") == 0 &&
                             std::strcmp(all[6].id,
                                         "meet-the-new-boss") == 0 &&
@@ -2213,9 +2213,17 @@ int main() {
                             unclePo->sceneCount == 6 &&
                             unclePo->scenes[4].weiClip == nullptr,
                         "uncle po patsy scene has no Wei clip");
-        passed &= check(nextMission("mrs-chus-revenge") == bamBam &&
-                            nextMission("hotshot-lead") == nullptr,
-                        "story chain order after extension");
+        // Real dependency graph (Global.big metagame XML): Mrs Chu and
+        // Meet the New Boss are late Act-2 missions after the wedding.
+        passed &= check(nextMission("mrs-chus-revenge") == newBoss &&
+                            nextMission("hotshot-lead") != nullptr &&
+                            std::strcmp(nextMission("hotshot-lead")->id,
+                                        "uncle-po") == 0 &&
+                            nextMission("not-ping-lead") != nullptr &&
+                            std::strcmp(nextMission("not-ping-lead")->id,
+                                        "hotshot-lead") == 0 &&
+                            nextMission("meet-the-new-boss") == nullptr,
+                        "story chain order from real graph");
 
         // Every mission has a script whose steps reference real
         // objectives and NIS scenes.
@@ -2246,15 +2254,16 @@ int main() {
                             missionState(save, 5) ==
                                 MissionState::Locked,
                         "mission unlock starts at vendor extortion");
-        save.completedMask = 0x3U; // vendor + amanda done
-        passed &= check(isAvailable(save, 2) && isAvailable(save, 3),
-                        "police case does not block next triad mission");
+        // Amanda unlocks after Popstar lead 2 (real graph), not before.
+        save.completedMask = 0xDU; // vendor + popstar + night market chase
+        passed &= check(isAvailable(save, 1) && !isAvailable(save, 5),
+                        "amanda after popstar, bam bam still locked");
 
         // Play Club Bam Bam end to end through the objective chain.
-        save.completedMask = 0x1FU; // first five missions done
+        save.completedMask = 0x6U; // amanda + popstar done (real prereqs)
         MissionProgress progress;
         passed &= check(startMission(save, 5, progress),
-                        "club bam bam starts after mrs chu");
+                        "club bam bam starts after amanda");
         save.activeMission = 5;
         float marker[3] = {};
         float radius = 0.0F;
@@ -2294,11 +2303,12 @@ int main() {
                             save.triadXp == 250 &&
                             missionState(save, 5) ==
                                 MissionState::Completed &&
-                            isAvailable(save, 6),
-                        "mission completion pays reward and unlocks next");
+                            isAvailable(save, 11),
+                        "mission completion pays reward and unlocks not ping");
 
         // Defeat counter: partial progress does not advance.
         MissionProgress bossProgress;
+        save.completedMask |= (1U << 10) | (1U << 8); // wedding + hotshot
         passed &= check(startMission(save, 6, bossProgress),
                         "meet the new boss starts");
         save.activeMission = 6;
@@ -2348,7 +2358,7 @@ int main() {
                         "save state rejects small buffer");
 
         // Scripting C bridge.
-        passed &= check(sdie_story_mission_count() == 9 &&
+        passed &= check(sdie_story_mission_count() == 12 &&
                             sdie_story_script_step_count(5) == 10 &&
                             sdie_story_script_step_count(99) == -1,
                         "story bridge script step count");

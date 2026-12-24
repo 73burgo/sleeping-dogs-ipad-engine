@@ -55,6 +55,119 @@ void freeDecodedAudio(DecodedAudio& audio) noexcept {
     std::free(audio.samples);
     audio = {};
 }
+
+// Gameplay cue catalog (2.5.0, see AudioPlayback.hpp for how every
+// name was verified against the real SFX.pck banks).
+namespace {
+struct CueEntry {
+    const char* event;
+    float minIntervalSeconds;
+};
+constexpr CueEntry kCues[] = {
+    {"PLAY_FOOTSTEPS", 0.16F},          // Footstep
+    {"play_cloth_snap", 0.08F},         // PunchSwing
+    {"play_whoosh_knee", 0.08F},        // KickSwing
+    {"play_punch_face", 0.05F},         // PunchHit
+    {"play_punch_face_hard", 0.05F},    // PunchHitHard
+    {"play_kick_body_hard", 0.05F},     // KickHit
+    {"play_fight_bone_break", 0.25F},   // BoneBreak
+    {"defense_audio_strike_a", 0.08F},  // Block (inferred use)
+    {"play_punch_face", 0.08F},         // HitTaken
+    {"play_punch_face_hard", 0.08F},    // HitTakenHard
+    {"Play_sp_accept", 0.0F},           // UiAccept
+    {"Play_sp_back", 0.0F},             // UiBack
+    {"play_ui_click", 0.03F},           // UiClick
+    {"play_car_door_open01", 0.0F},     // CarDoorOpen
+    {"play_car_door_close01", 0.0F},    // CarDoorClose
+    {"play_car_door_swing", 0.0F},      // CarDoorSwing
+    {"play_success", 0.0F},             // MissionComplete
+    {"play_ui_objective_success", 0.0F},// ObjectiveComplete
+    {"play_ui_success", 0.0F},          // UiSuccess
+};
+static_assert(sizeof(kCues) / sizeof(kCues[0]) ==
+                  static_cast<std::size_t>(GameAudioCue::Count),
+              "cue catalog must match GameAudioCue");
+} // namespace
+
+const char* gameAudioCueEvent(GameAudioCue cue) noexcept {
+    const int index = static_cast<int>(cue);
+    if (index < 0 ||
+        index >= static_cast<int>(sizeof(kCues) / sizeof(kCues[0]))) {
+        return nullptr;
+    }
+    return kCues[index].event;
+}
+
+float gameAudioCueMinInterval(GameAudioCue cue) noexcept {
+    const int index = static_cast<int>(cue);
+    if (index < 0 ||
+        index >= static_cast<int>(sizeof(kCues) / sizeof(kCues[0]))) {
+        return 0.0F;
+    }
+    return kCues[index].minIntervalSeconds;
+}
+
+const char* vehicleEngineEvent(const char* vehicleClass) noexcept {
+    // Verified play_<class>_engine blend loops in SFX.pck.
+    if (vehicleClass != nullptr) {
+        if (std::strcmp(vehicleClass, "suv2") == 0) {
+            return "play_suv2_engine";
+        }
+        if (std::strcmp(vehicleClass, "suv3") == 0) {
+            return "play_suv3_engine";
+        }
+        if (std::strcmp(vehicleClass, "van") == 0) {
+            return "play_van_engine";
+        }
+        if (std::strcmp(vehicleClass, "truck") == 0) {
+            return "play_truck_engine";
+        }
+        if (std::strcmp(vehicleClass, "bus") == 0) {
+            return "play_bus_engine";
+        }
+        if (std::strcmp(vehicleClass, "sampan") == 0) {
+            return "play_sampan_engine";
+        }
+    }
+    return "play_suv_engine";
+}
+
+float footstepStrideMeters(float speedMetersPerSecond) noexcept {
+    // Walk (3.4 m/s in the playable view) -> ~1.05 m stride, sprint
+    // (7.6 m/s) -> ~1.9 m; clamped so slow shuffles still step.
+    const float stride = 0.55F + 0.18F * speedMetersPerSecond;
+    if (stride < 0.7F) {
+        return 0.7F;
+    }
+    return stride > 2.0F ? 2.0F : stride;
+}
+
+int FootstepCadence::update(float distanceDeltaMeters,
+                            float speedMetersPerSecond, bool grounded,
+                            bool driving) noexcept {
+    if (!grounded || driving || speedMetersPerSecond < 0.6F ||
+        distanceDeltaMeters <= 0.0F) {
+        // Standing/airborne/driving: forget the partial stride so
+        // the next step starts cleanly instead of firing at once.
+        if (!grounded || driving || speedMetersPerSecond < 0.6F) {
+            accumulatedMeters = 0.0F;
+        }
+        return 0;
+    }
+    // A single frame never counts more than 4 m (teleport/hitch).
+    accumulatedMeters +=
+        distanceDeltaMeters > 4.0F ? 4.0F : distanceDeltaMeters;
+    const float stride = footstepStrideMeters(speedMetersPerSecond);
+    int steps = 0;
+    while (accumulatedMeters >= stride && steps < 2) {
+        accumulatedMeters -= stride;
+        ++steps;
+    }
+    if (accumulatedMeters >= stride) {
+        accumulatedMeters = 0.0F; // drop backlog after a hitch
+    }
+    return steps;
+}
 } // namespace sdie
 
 extern "C" {
@@ -84,4 +197,23 @@ int sdie_wwise_decode_wem(const std::uint8_t* wem, std::size_t size,
     return 1;
 }
 void sdie_audio_free(float* samples) { std::free(samples); }
+const char* sdie_audio_cue_event(int cue) {
+    return sdie::gameAudioCueEvent(static_cast<sdie::GameAudioCue>(cue));
+}
+float sdie_audio_cue_min_interval(int cue) {
+    return sdie::gameAudioCueMinInterval(
+        static_cast<sdie::GameAudioCue>(cue));
+}
+const char* sdie_audio_engine_event(const char* vehicleClass) {
+    return sdie::vehicleEngineEvent(vehicleClass);
+}
+int sdie_footstep_update(float* accumulated, float distanceDelta,
+                         float speed, int grounded, int driving) {
+    if (!accumulated) return 0;
+    sdie::FootstepCadence cadence{*accumulated};
+    const int steps = cadence.update(distanceDelta, speed, grounded != 0,
+                                     driving != 0);
+    *accumulated = cadence.accumulatedMeters;
+    return steps;
+}
 }

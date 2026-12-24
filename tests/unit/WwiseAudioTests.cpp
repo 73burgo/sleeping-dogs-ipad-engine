@@ -4,7 +4,9 @@
 // build and run it directly with g++ -std=c++20, the engine/core/include
 // include path, engine/core/src/WwiseAudio.cpp and this file.
 
+#include "sdie/AudioPlayback.hpp"
 #include "sdie/WwiseAudio.hpp"
+#include "sdie/WwiseHirc.hpp"
 
 #include <array>
 #include <cstdint>
@@ -489,6 +491,85 @@ void testPcmWem() {
           "PCM WEM has no Ogg reconstruction");
 }
 
+
+// Gameplay audio hooks (2.5.0): cue catalog + footstep cadence.
+// Event names were verified offline against the real SFX.pck
+// (hash exists as an Event and resolves to media); here we only
+// pin the catalog, hashing and cadence logic.
+void testGameplayAudioCues() {
+    using namespace sdie;
+    const int cueCount = static_cast<int>(GameAudioCue::Count);
+    check(cueCount == 19, "gameplay cue count");
+    for (int i = 0; i < cueCount; ++i) {
+        const char* event =
+            gameAudioCueEvent(static_cast<GameAudioCue>(i));
+        check(event != nullptr && event[0] != '\0', "cue has event");
+        check(wwiseIdHash(event) != 0, "cue event hashes");
+        check(gameAudioCueMinInterval(static_cast<GameAudioCue>(i)) >=
+                  0.0F,
+              "cue interval sane");
+    }
+    check(gameAudioCueEvent(GameAudioCue::Footstep) != nullptr &&
+              std::string(gameAudioCueEvent(GameAudioCue::Footstep)) ==
+                  "PLAY_FOOTSTEPS",
+          "footstep event");
+    check(std::string(gameAudioCueEvent(GameAudioCue::PunchHit)) ==
+              "play_punch_face",
+          "punch hit event");
+    check(std::string(gameAudioCueEvent(GameAudioCue::MissionComplete)) ==
+              "play_success",
+          "mission complete sting event");
+    check(gameAudioCueEvent(static_cast<GameAudioCue>(99)) == nullptr,
+          "bad cue rejected");
+    check(std::string(vehicleEngineEvent("suv")) == "play_suv_engine",
+          "suv engine event");
+    check(std::string(vehicleEngineEvent("truck")) ==
+              "play_truck_engine",
+          "truck engine event");
+    check(std::string(vehicleEngineEvent("unknown")) ==
+              "play_suv_engine",
+          "engine fallback");
+    check(std::string(vehicleEngineEvent(nullptr)) ==
+              "play_suv_engine",
+          "engine null fallback");
+
+    // Cadence: walking 3.4 m/s for 3 s covers ~10.2 m at ~1.16 m
+    // stride -> 8 steps (first step after one full stride).
+    FootstepCadence cadence;
+    int steps = 0;
+    for (int frame = 0; frame < 180; ++frame) {
+        steps += cadence.update(3.4F / 60.0F, 3.4F, true, false);
+    }
+    check(steps >= 7 && steps <= 9, "walk cadence steps");
+    // Sprint stride is longer: fewer steps per metre.
+    check(footstepStrideMeters(7.6F) > footstepStrideMeters(3.4F),
+          "sprint stride longer");
+    check(footstepStrideMeters(0.0F) >= 0.7F &&
+              footstepStrideMeters(30.0F) <= 2.0F,
+          "stride clamped");
+    // No steps standing, airborne, or driving; state resets.
+    FootstepCadence idle;
+    check(idle.update(1.0F, 0.0F, true, false) == 0, "no idle step");
+    check(idle.update(1.0F, 3.4F, false, false) == 0, "no air step");
+    check(idle.update(1.0F, 3.4F, true, true) == 0, "no driving step");
+    check(idle.accumulatedMeters == 0.0F, "cadence reset");
+    // Teleport/hitch is capped, never a burst.
+    FootstepCadence hitch;
+    check(hitch.update(100.0F, 3.4F, true, false) <= 2,
+          "hitch step cap");
+    // C bridge mirrors the C++ cadence.
+    float accumulated = 0.0F;
+    int bridgeSteps = 0;
+    for (int frame = 0; frame < 180; ++frame) {
+        bridgeSteps += sdie_footstep_update(&accumulated, 3.4F / 60.0F,
+                                            3.4F, 1, 0);
+    }
+    check(bridgeSteps == steps, "footstep bridge matches");
+    check(sdie_audio_cue_event(0) != nullptr &&
+              sdie_audio_cue_event(99) == nullptr,
+          "cue bridge bounds");
+}
+
 } // namespace
 
 int main() {
@@ -499,6 +580,7 @@ int main() {
     testPacketChainAndReconstruction();
     testCodebookTemplates();
     testPcmWem();
+    testGameplayAudioCues();
     if (failures != 0) {
         std::cerr << failures << " of " << checks << " checks failed\n";
         return 1;

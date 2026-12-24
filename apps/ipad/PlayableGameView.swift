@@ -29,6 +29,12 @@ private func sdieCombatStep(
 @_silgen_name("sdie_combo_damage")
 private func sdieComboDamage(_ comboIndex: Int32) -> Float
 
+// Footstep cadence bridge (engine/core/src/AudioPlayback.cpp, 2.5.0).
+@_silgen_name("sdie_footstep_update")
+private func sdieFootstepUpdate(
+    _ accumulated: UnsafeMutablePointer<Float>?, _ distanceDelta: Float,
+    _ speed: Float, _ grounded: Int32, _ driving: Int32) -> Int32
+
 // Localization bridge (engine/core/src/Localization.cpp, 2.1.0).
 @_silgen_name("sdie_loc_load")
 private func sdieLocLoad(_ chunk: UnsafePointer<UInt8>?,
@@ -49,7 +55,8 @@ private func sdieRoadSample(_ laneId: Int32, _ distance: Float,
 private func sdieRoadNearest(_ x: Float, _ y: Float,
                              _ maxDist: Float, _ seed: Int32) -> Int32
 
-// Vehicle physics bridge (engine/core/src/VehiclePhysics.cpp, 2.4.0).
+// Vehicle physics bridge (engine/core/src/VehiclePhysics.cpp, 2.4.0;
+// per-class handling table decoded from Global.big, 2.5.0).
 @_silgen_name("sdie_vehicle_step")
 private func sdieVehicleStep(
     _ state: UnsafeMutablePointer<Float>?, _ dt: Float,
@@ -60,6 +67,53 @@ private func sdieVehicleCollide(
     _ state: UnsafeMutablePointer<Float>?, _ intendedX: Float,
     _ intendedZ: Float, _ actualX: Float, _ actualZ: Float,
     _ dt: Float) -> Float
+@_silgen_name("sdie_vehicle_step_class")
+private func sdieVehicleStepClass(
+    _ state: UnsafeMutablePointer<Float>?, _ dt: Float,
+    _ throttle: Float, _ steer: Float, _ handbrake: Int32,
+    _ boost: Int32, _ vehicleClass: Int32,
+    _ out: UnsafeMutablePointer<Float>?)
+@_silgen_name("sdie_vehicle_collide_class")
+private func sdieVehicleCollideClass(
+    _ state: UnsafeMutablePointer<Float>?, _ intendedX: Float,
+    _ intendedZ: Float, _ actualX: Float, _ actualZ: Float,
+    _ dt: Float, _ vehicleClass: Int32) -> Float
+@_silgen_name("sdie_vehicle_class_for_name")
+private func sdieVehicleClassForName(
+    _ name: UnsafePointer<CChar>?) -> Int32
+
+// Crowd bridge (engine/core/src/Crowd.cpp, 2.4.0 logic, 2.5.0
+// Swift rendering): TrueCrowd-style ambient pedestrians over
+// walk segments derived below from the road lanes / market
+// corridor. Segment kinds: 0 sidewalk, 1 road edge, 2 market,
+// 3 crossing. Threat kinds: 0 combat, 1 vehicle, 2 gunshot,
+// 3 bump. Ped state: 0 walk, 1 idle, 2 flee, 3 rejoin.
+@_silgen_name("sdie_crowd_reset")
+private func sdieCrowdReset(_ seed: UInt32, _ maxPeds: Int32)
+@_silgen_name("sdie_crowd_configure")
+private func sdieCrowdConfigure(_ densityPer100m: Float,
+                                _ marketDensityBoost: Float,
+                                _ minSpawnDistance: Float)
+@_silgen_name("sdie_crowd_begin_segments")
+private func sdieCrowdBeginSegments()
+@_silgen_name("sdie_crowd_add_segment")
+private func sdieCrowdAddSegment(
+    _ ax: Float, _ ay: Float, _ bx: Float, _ by: Float,
+    _ z: Float, _ width: Float, _ kind: Int32) -> Int32
+@_silgen_name("sdie_crowd_step")
+private func sdieCrowdStep(
+    _ dt: Float, _ playerX: Float, _ playerY: Float,
+    _ playerZ: Float, _ playerVx: Float, _ playerVy: Float,
+    _ threats: UnsafePointer<Float>?, _ threatCount: Int32) -> Int32
+@_silgen_name("sdie_crowd_get")
+private func sdieCrowdGet(_ index: Int32,
+                          _ out: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_crowd_set_body_entry")
+private func sdieCrowdSetBodyEntry(_ setIndex: Int32) -> Int32
+@_silgen_name("sdie_crowd_set_head_entry")
+private func sdieCrowdSetHeadEntry(_ setIndex: Int32) -> Int32
+@_silgen_name("sdie_crowd_set_female")
+private func sdieCrowdSetFemale(_ setIndex: Int32) -> Int32
 
 // City streaming planner bridge (engine/core/src/WorldStreaming.cpp, 1.8.0).
 @_silgen_name("sdie_plan_scene_streaming")
@@ -170,7 +224,7 @@ struct PlayableGameView: UIViewRepresentable {
         view.delegate = context.coordinator
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
-        view.clearColor = MTLClearColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1)
+        view.clearColor = MTLClearColor(red: 0.05, green: 0.07, blue: 0.14, alpha: 1)
         view.preferredFramesPerSecond = 60
         view.sampleCount = 2 // MSAA (2.1.0 perf: 4x cost 23 fps)
         view.isPaused = false
@@ -355,6 +409,9 @@ struct PlayableGameView: UIViewRepresentable {
         // [x, z, yaw, velX, velZ, steerAngle, driftTime, impactShake]
         private var vehicleState: [Float] =
             [0, 0, 0, 0, 0, 0, 0, 0]
+        // Handling class id (2.5.0 decoded table), resolved from
+        // the drivable mesh name in appendCar; 0 = sedan fallback.
+        private var vehicleClassId: Int32 = 0
         private var vehicleFovKick: Float = 0
         private var vehicleFovKickSmooth: Float = 0
         private var vehicleImpactShake: Float = 0
@@ -434,6 +491,8 @@ struct PlayableGameView: UIViewRepresentable {
         private var lastTime: CFTimeInterval = 0
         private var frameCount = 0
         private var fpsAccumulator: Double = 0
+        private var lastInfoText = ""
+        private var infoTextSince: Float = 0
         private var currentScale: CGFloat = 1
 
         // Player state.
@@ -442,6 +501,7 @@ struct PlayableGameView: UIViewRepresentable {
         private var facing: Float = Float.pi
         private var grounded = true
         private var walkPhase: Float = 0
+        private var footstepAccumulated: Float = 0 // 2.5.0 audio
         private var moveSpeed: Float = 0
         /// Smoothed ground velocity (2.3.0 light movement):
         /// acceleration/deceleration instead of instant speed
@@ -470,6 +530,35 @@ struct PlayableGameView: UIViewRepresentable {
         private var npcFlee: [Float] = [0, 0, 0, 0]
         private var npcFleeDir: [SIMD2<Float>] = Array(repeating: SIMD2(1, 0), count: 4)
         private var npcFleeOffset: [SIMD2<Float>] = Array(repeating: SIMD2(0, 0), count: 4)
+        // Crowd rendering (2.5.0): peds simulated by the C++
+        // TrueCrowd module, read back per frame in render space
+        // and sorted nearest-first for the distance render caps.
+        // The 4 legacy loop NPCs above stay as the fallback when
+        // no crowd is resident (no segments / no NPC meshes).
+        private struct CrowdPed {
+            var pos = SIMD3<Float>(0, 0, 0) // render space
+            var heading: Float = 0 // game space atan2(dx, dy)
+            var speed: Float = 0
+            var state: Int = 0
+            var setIndex: Int = 0
+            var clipVariant: Int = 0
+            var phase: Float = 0
+        }
+        private var crowdPeds: [CrowdPed] = []
+        private var crowdAnchor = SIMD2<Float>(1e9, 1e9)
+        private var crowdSegmentsReady = false
+        private var crowdRoadWasLoaded = false
+        private var crowdResetPending = true
+        private var crowdSeedUntil: Float = -10
+        /// Flattened threat rows [kind, x, y, vx, vy, radius]
+        /// queued by combat events, consumed by updateCrowd.
+        private var crowdThreatPulse: [Float] = []
+        /// Verified NPC set meshes by catalog index, resolved
+        /// from Characters.big entry indices (2.5.0).
+        private var crowdSetCache: [Int: (body: [RealMesh],
+                                          head: [RealMesh],
+                                          female: Bool)] = [:]
+        private var crowdSetCacheKey = ""
         private var driving = false
         private var driveCar = SIMD3<Float>(4.2, 0, 18)
         private var driveYaw: Float = Float.pi
@@ -713,14 +802,22 @@ struct PlayableGameView: UIViewRepresentable {
                 // flagged alpha-test materials (color.a < 0.5:
                 // foliage/fence/hair) punch through.
                 if (in.color.a < 0.5 && tex.a < 0.3) discard_fragment();
-                float ambient = mix(0.46, 0.34, uniforms.night);
+                float ambient = mix(0.55, 0.52, uniforms.night);
                 // Warm market lights along the street (night):
                 // three soft point lights, no shadow cost.
                 float3 warm = float3(0.0);
                 if (uniforms.night > 0.5) {
-                    float3 lp[3] = {float3(-3.0, 4.5, 6.0),
-                                    float3(3.0, 4.5, 18.0),
-                                    float3(-3.0, 4.5, 30.0)};
+                    // Street/market lights follow Wei on a snapped
+                    // 14 m grid (2.5 fix): the old fixed stage
+                    // positions left the real city unlit once he
+                    // walked away from the spawn street.
+                    float2 grid = floor(
+                        uniforms.cameraPosition.xz / 14.0) * 14.0;
+                    float ly = uniforms.cameraPosition.y + 3.2;
+                    float3 lp[3] = {
+                        float3(grid.x - 3.0, ly, grid.y + 4.0),
+                        float3(grid.x + 10.0, ly, grid.y - 3.0),
+                        float3(grid.x + 4.0, ly, grid.y + 12.0)};
                     for (int i = 0; i < 3; i++) {
                         float3 toLight = lp[i] - in.world;
                         float d = length(toLight);
@@ -730,14 +827,32 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                 }
                 // Soft ambient occlusion near the ground on vertical faces.
-                float ao = mix(0.55, 1.0, clamp(in.world.y / 3.5, 0.0, 1.0));
+                float groundRefY = uniforms.cameraPosition.y - 3.0;
+                float ao = mix(0.62, 1.0, clamp(
+                    (in.world.y - groundRefY) / 3.5, 0.0, 1.0));
                 if (abs(geometricNormal.y) > 0.7) ao = 1.0;
                 float3 hemi = mix(float3(0.85, 0.9, 1.0),
-                                  float3(0.55, 0.65, 0.95),
+                                  float3(0.62, 0.68, 0.85),
                                   clamp(geometricNormal.y * 0.5 + 0.5, 0.0, 1.0));
                 float3 rgb = tex.rgb * in.color.rgb *
                     (ambient * hemi +
                      0.9 * diffuse * shadowFactor + warm) * ao;
+                // World-space detail breakup on up-facing surfaces
+                // (2.5 fix): large ground/geo areas whose texture
+                // is missing, atlas-flat or mip-blurred must never
+                // read as one smooth blue/beige slab. Two hash
+                // scales (0.35 m grain, 2.8 m patchiness) modulate
+                // brightness only, so real texture detail stays.
+                if (geometricNormal.y > 0.7) {
+                    float2 gp = in.world.xz;
+                    float grain = fract(sin(dot(
+                        floor(gp * 2.8),
+                        float2(127.1, 311.7))) * 43758.5453);
+                    float patch = fract(sin(dot(
+                        floor(gp * 0.36),
+                        float2(269.5, 183.3))) * 28001.8384);
+                    rgb *= 0.86 + 0.20 * grain + 0.14 * patch;
+                }
                 // Specular (2.2.0): diffuse alpha is the original
                 // specular mask; Blinn-Phong from the key light
                 // plus neon rim at night gives wet Hong Kong
@@ -747,7 +862,8 @@ struct PlayableGameView: UIViewRepresentable {
                 float3 halfDir = normalize(
                     normalize(uniforms.lightDirection) + viewDir0);
                 float spec = pow(max(dot(n, halfDir), 0.0), 42.0) *
-                    tex.a * 0.22 * shadowFactor;
+                    tex.a * 0.22 * shadowFactor *
+                    mix(1.0, 1.7, uniforms.night);
                 rgb += spec * mix(float3(1.0, 0.95, 0.85),
                                   float3(0.65, 0.8, 1.0),
                                   uniforms.night);
@@ -758,32 +874,64 @@ struct PlayableGameView: UIViewRepresentable {
                     clamp(1.0 - length(in.world -
                         uniforms.cameraPosition) / 60.0, 0.0, 1.0);
                 // Wet-street sheen: grazing view on upward faces.
+                // At night (2.5.0) the sheen picks up cheap neon
+                // colour bands (pink/cyan by world position, no
+                // extra texture or pass) so the street feels like
+                // it reflects the signs; day is unchanged.
                 float3 viewDir = normalize(uniforms.cameraPosition - in.world);
                 float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
-                if (geometricNormal.y > 0.7 && in.world.y < 0.4) {
+                if (geometricNormal.y > 0.7 &&
+                    in.world.y < groundRefY + 1.4) {
+                    float shimmer = 0.7 + 0.3 *
+                        sin(uniforms.time * 2.0 + in.world.z);
                     rgb += float3(0.10, 0.14, 0.22) * fresnel *
-                        (0.7 + 0.3 * sin(uniforms.time * 2.0 + in.world.z));
+                        shimmer;
+                    float band = 0.5 + 0.5 * sin(
+                        in.world.z * 0.35 + in.world.x * 0.20);
+                    float3 neonTint = mix(
+                        float3(0.30, 0.08, 0.22),
+                        float3(0.05, 0.20, 0.30), band);
+                    rgb += neonTint * fresnel * shimmer *
+                        uniforms.night * 0.85;
                 }
-                // Neon glow: colours above 1.0 bloom into the scene.
-                float emissive = max(max(in.color.r, in.color.g), in.color.b);
-                if (emissive > 1.0) {
-                    rgb += tex.rgb * in.color.rgb * (emissive - 1.0) * 0.9;
-                }
+                // Neon glow (2.5.0): vertex/instance colours above
+                // 1.0 encode emissive signs and lamps (sign tint
+                // 1.9, lanterns ~2.3). The emissive term is kept
+                // separate and added AFTER the ACES tonemap below:
+                // before, ACES clamped it to <= 1.0, so signs could
+                // never feed the HDR bloom bright pass and the
+                // whole lit scene bloomed instead. A small part is
+                // still added pre-tonemap so the sign face itself
+                // stays bright; day keeps roughly the old level.
+                float3 emissiveColor = tex.rgb *
+                    max(in.color.rgb - 1.0, float3(0.0));
+                rgb += emissiveColor * 0.35;
                 float distance = length(in.world - uniforms.cameraPosition);
                 float fog = 1.0 - exp(-distance * uniforms.fogDensity);
                 float3 fogColor = mix(float3(0.35,0.55,0.75),
-                                      float3(0.04,0.06,0.14), uniforms.night);
+                                      float3(0.10,0.12,0.20), uniforms.night);
                 rgb = mix(rgb, fogColor, clamp(fog, 0.0, 0.92));
                 // Colour grading: saturation, filmic shoulder
                 // (ACES approximation) so neon highlights roll
                 // off instead of clipping, then vignette.
                 float luma = dot(rgb, float3(0.299, 0.587, 0.114));
-                rgb = mix(float3(luma), rgb, 1.32);
+                rgb *= mix(1.10, 1.38, uniforms.night);
+                rgb = mix(float3(luma) *
+                          mix(1.10, 1.38, uniforms.night), rgb, 1.16);
                 rgb = clamp(rgb * (2.51 * rgb + 0.03) /
                             (rgb * (2.43 * rgb + 0.59) + 0.14),
                             0.0, 1.0);
+                // HDR emissive for bloom: signs/lamps exceed 1.0
+                // at night (sign tint 1.9 -> ~0.5 extra over the
+                // tonemapped face, lamps far more). The day factor
+                // 0.5 reproduces roughly the old pre-tonemap-only
+                // sign brightness, so daylight is unchanged. Fog
+                // still applies via the pre-tonemap part; distant
+                // signs glowing through fog is the desired look.
+                rgb += emissiveColor *
+                    mix(0.5, 1.15, uniforms.night);
                 float2 uv = in.position.xy / uniforms.viewport;
-                float vignette = 1.0 - 0.38 * pow(length(uv - 0.5) * 1.35, 2.0);
+                float vignette = 1.0 - 0.26 * pow(length(uv - 0.5) * 1.35, 2.0);
                 rgb *= clamp(vignette, 0.55, 1.0);
                 // Soft contact shadow discs encode alpha in
                 // color.a 0.5...0.9 (drawn last, blended, no
@@ -1603,9 +1751,19 @@ struct PlayableGameView: UIViewRepresentable {
                     let grain = hash(x / 4, y / 4) % 20 - 10
                     switch kind {
                     case "asphalt":
-                        let crack = (x + y * 3) % 97 == 0 ? -25 : 0
-                        setPixel(x, y, 34 + noise + crack, 36 + noise + crack,
-                                 42 + noise + crack)
+                        // Neutral mid-grey asphalt with aggregate
+                        // speckle, patch rectangles and slab joints
+                        // (2.5: was 34,36,42 - blue-black and smooth
+                        // at street scale).
+                        let crack = (x + y * 3) % 97 == 0 ? -22 : 0
+                        let speckle = hash(x, y) % 11 == 0 ? 34
+                            : (hash(x, y) % 13 == 0 ? -26 : 0)
+                        let patch = hash(x / 64, y / 64) % 24 - 12
+                        let joint = x % 128 == 0 || y % 128 == 0
+                            ? -18 : 0
+                        let base = 64 + noise + grain + crack +
+                            speckle + patch + joint
+                        setPixel(x, y, base, base + 1, base + 4)
                     case "concrete":
                         let joint = x % 64 == 0 || y % 64 == 0 ? -30 : 0
                         setPixel(x, y, 118 + noise + grain + joint,
@@ -1622,9 +1780,13 @@ struct PlayableGameView: UIViewRepresentable {
                                      48 + noise)
                         }
                     case "plaster":
+                        // Cooler, less saturated (2.5: 172,158,138
+                        // made every unmapped wall a beige slab).
                         let stain = hash(x / 32, y / 32) % 36 - 18
-                        setPixel(x, y, 172 + noise + stain, 158 + noise + stain,
-                                 138 + noise + stain)
+                        let streak = hash(x / 8, 0) % 16 - 8
+                        setPixel(x, y, 154 + noise + stain + streak,
+                                 150 + noise + stain + streak,
+                                 142 + noise + stain)
                     case "facade":
                         let windowX = x % 42, windowY = y % 52
                         let inWindow = windowX > 8 && windowX < 34 &&
@@ -1659,8 +1821,13 @@ struct PlayableGameView: UIViewRepresentable {
                             setPixel(x, y, 168 + noise, 178 + noise,
                                      180 + noise)
                         }
-                    default: // paintDark
-                        setPixel(x, y, 30 + grain, 34 + grain, 44 + grain)
+                    default: // paintDark: neutral graphite car paint
+                        // with metallic flake (2.5: was blue-black,
+                        // read as a blue box on unmapped car parts).
+                        let flake = hash(x, y) % 9 == 0 ? 26 : 0
+                        setPixel(x, y, 54 + grain + flake,
+                                 56 + grain + flake,
+                                 60 + grain + flake)
                     }
                 }
             }
@@ -2134,22 +2301,24 @@ struct PlayableGameView: UIViewRepresentable {
 
         private func sceneBoxes() -> [Box] {
             if sceneActive {
-                // Safety floor only, well under the original geo
-                // ground: the old 320 m slab at groundY-0.3 was
-                // the empty grey surface of the 2.2 test whenever
-                // a geo cell had not streamed in yet. Small, dark
-                // and 0.55 m down it only plugs streaming holes.
+                // Safety floor under the original geo ground. 2.5
+                // fix: tint was 0.20 over already-dark asphalt, so
+                // wherever geo had not streamed (or was culled)
+                // the Night Market floor was a smooth near-black
+                // blue slab - Burhan's 2.4 screenshot. Now full
+                // asphalt brightness, finer UV detail, only
+                // 0.18 m down so holes read as street, not a pit.
                 let roadTex = namedTexture(
                     ["TRN_STREETGRND004_D", "TRN_STREETGRND003_D",
                      "MARKETROAD001_D", "ASPHALTROUGH002_D"],
                     procedural: "asphalt")
                 let floorCenter = SIMD3(
-                    (player.x / 20).rounded() * 20, groundY - 0.55,
+                    (player.x / 20).rounded() * 20, groundY - 0.43,
                     (player.z / 20).rounded() * 20)
                 return [Box(center: floorCenter,
-                            size: SIMD3(140, 0.5, 140), texture: roadTex,
-                            color: SIMD4(0.20, 0.20, 0.24, 1), solid: false,
-                            uvScale: 30)]
+                            size: SIMD3(220, 0.5, 220), texture: roadTex,
+                            color: SIMD4(1.05, 1.05, 1.08, 1), solid: false,
+                            uvScale: 64)]
             }
             let proceduralCycle = ["brick", "plaster", "concrete", "tile",
                                    "shutter", "wood", "facade"]
@@ -2668,6 +2837,241 @@ struct PlayableGameView: UIViewRepresentable {
             return SIMD3(nx, ny, nz)
         }
 
+        // MARK: - Crowd (2.5.0 TrueCrowd rendering integration)
+
+        /// Night Market spawn in game coordinates; the market
+        /// corridor around it carries the densest crowd.
+        private static let crowdMarketSpawn = SIMD2<Float>(1039, -240)
+
+        /// Walk segments for the C++ crowd, derived from real
+        /// city data: Night Market lanes along the verified
+        /// market corridor (render x -1.8/0/1.8, the same lanes
+        /// the legacy NPC loops used, plus cross lanes), and
+        /// sidewalk lines offset from the original RoadNetwork
+        /// traffic lanes around Wei (both kerbs, successor lanes
+        /// followed). Falls back to the legacy NPC corridor when
+        /// neither source yields segments. Rebuilt when Wei moves
+        /// 45 m from the anchor; peds survive the swap (Rejoin).
+        private func rebuildCrowdSegments(gamePos: SIMD2<Float>) {
+            sdieCrowdBeginSegments()
+            var added = 0
+            func add(_ a: SIMD2<Float>, _ b: SIMD2<Float>,
+                     _ z: Float, _ width: Float, _ kind: Int32) {
+                if added < 240 &&
+                    sdieCrowdAddSegment(a.x, a.y, b.x, b.y,
+                                        z, width, kind) >= 0 {
+                    added += 1
+                }
+            }
+            // Night Market lanes (absolute game coordinates).
+            if simd_length(gamePos - Self.crowdMarketSpawn) < 115 {
+                let origin = Self.crowdMarketSpawn
+                func marketPoint(_ renderX: Float,
+                                 _ renderZ: Float) -> SIMD2<Float> {
+                    SIMD2(origin.x + renderX, origin.y - renderZ)
+                }
+                for laneX: Float in [-1.8, 0, 1.8] {
+                    var z: Float = -34
+                    while z < 34 {
+                        add(marketPoint(laneX, z),
+                            marketPoint(laneX, z + 17),
+                            16.1, laneX == 0 ? 3.2 : 2.4, 2)
+                        z += 17
+                    }
+                }
+                for crossZ: Float in [-24, -8, 8, 24] {
+                    add(marketPoint(-3.2, crossZ),
+                        marketPoint(3.2, crossZ), 16.1, 2.4, 2)
+                }
+            }
+            // Sidewalks from the original traffic lanes.
+            if roadLoaded {
+                func laneSample(_ lane: Int,
+                                _ dist: Float) -> [Float]? {
+                    var out = [Float](repeating: 0, count: 7)
+                    let ok = out.withUnsafeMutableBufferPointer {
+                        sdieRoadSample(Int32(lane), dist,
+                                       $0.baseAddress)
+                    }
+                    return ok == 1 ? out : nil
+                }
+                var queue: [Int] = []
+                for seed in stride(from: 0, to: 48, by: 3) {
+                    let lane = sdieRoadNearest(
+                        gamePos.x, gamePos.y, 150, Int32(seed))
+                    if lane >= 0 && !queue.contains(Int(lane)) {
+                        queue.append(Int(lane))
+                    }
+                    if queue.count >= 10 { break }
+                }
+                var visited = Set<Int>()
+                var processed = 0
+                while processed < queue.count && processed < 24 &&
+                        added < 240 {
+                    let lane = queue[processed]
+                    processed += 1
+                    if visited.contains(lane) { continue }
+                    visited.insert(lane)
+                    guard let first = laneSample(lane, 0) else {
+                        continue
+                    }
+                    let length = first[4]
+                    let successor = Int(first[6])
+                    if successor >= 0 && queue.count < 24 &&
+                        !visited.contains(successor) {
+                        queue.append(successor)
+                    }
+                    // Sample the lane every ~14 m; peds walk the
+                    // kerb lines 4.3 m either side of the lane.
+                    var prevLeft: (SIMD2<Float>, Float)?
+                    var prevRight: (SIMD2<Float>, Float)?
+                    var dist: Float = 0
+                    while dist <= length {
+                        guard let sample = laneSample(lane, dist)
+                        else { break }
+                        let point = SIMD2<Float>(sample[0], sample[1])
+                        if simd_length(point - gamePos) > 105 {
+                            prevLeft = nil
+                            prevRight = nil
+                        } else {
+                            let heading = sample[3]
+                            let perp = SIMD2<Float>(cos(heading),
+                                                    -sin(heading))
+                            let left = point + perp * 4.3
+                            let right = point - perp * 4.3
+                            if let prev = prevLeft {
+                                add(prev.0, left,
+                                    (prev.1 + sample[2]) / 2, 2.6, 1)
+                            }
+                            if let prev = prevRight {
+                                add(prev.0, right,
+                                    (prev.1 + sample[2]) / 2, 2.6, 1)
+                            }
+                            prevLeft = (left, sample[2])
+                            prevRight = (right, sample[2])
+                        }
+                        dist += 14
+                    }
+                }
+            }
+            // Fallback: legacy NPC corridor around Wei.
+            if added == 0 {
+                let z = sceneOrigin.z + player.y
+                let offsets: [Float] = sceneActive
+                    ? [-1.8, 1.8] : [-6.8, 6.8]
+                for offset in offsets {
+                    add(SIMD2(gamePos.x + offset, gamePos.y + 34),
+                        SIMD2(gamePos.x + offset, gamePos.y - 34),
+                        z, 2.6, sceneActive ? 2 : 0)
+                }
+            }
+            crowdAnchor = gamePos
+            crowdSegmentsReady = added > 0
+            if crowdPeds.isEmpty {
+                // Seed fill: allow closer spawns for the first
+                // seconds so the market is already alive when
+                // Wei arrives, then restore no-pop-in distance.
+                crowdSeedUntil = elapsed + 2.5
+            }
+        }
+
+        /// Step the C++ crowd with this frame's threats (combat
+        /// swings queued by the punch handler, enemy attacks,
+        /// Wei's car + traffic as vehicle threats, sprint bumps)
+        /// and read the peds back nearest-first for rendering.
+        private func updateCrowd(dt: Float) {
+            let gamePos = playerGamePosition()
+            if crowdResetPending {
+                crowdResetPending = false
+                sdieCrowdReset(0x5D1E_2501, 64)
+                crowdSegmentsReady = false
+                crowdAnchor = SIMD2(1e9, 1e9)
+                crowdPeds = []
+            }
+            if !crowdSegmentsReady ||
+                simd_length(gamePos - crowdAnchor) > 45 ||
+                (roadLoaded && !crowdRoadWasLoaded) {
+                rebuildCrowdSegments(gamePos: gamePos)
+            }
+            crowdRoadWasLoaded = roadLoaded
+            // TrueCrowd density: packed at the market, ordinary
+            // sidewalk flow elsewhere; seed fill spawns closer.
+            let nearMarket =
+                simd_length(gamePos - Self.crowdMarketSpawn) < 75
+            sdieCrowdConfigure(nearMarket ? 13 : 11,
+                               nearMarket ? 3.8 : 3.2,
+                               elapsed < crowdSeedUntil ? 6 : 16)
+            var threats = crowdThreatPulse
+            crowdThreatPulse = []
+            func vehicleThreat(pos: SIMD3<Float>, yaw: Float,
+                               speed: Float) {
+                // Render dir (sin, cos) -> game velocity
+                // (sin, -cos) * speed (y ground flips).
+                threats += [1, sceneOrigin.x + pos.x,
+                            sceneOrigin.y - pos.z,
+                            sin(yaw) * speed, -cos(yaw) * speed, 14]
+            }
+            if driving && abs(driveSpeedSmooth) > 4 {
+                vehicleThreat(pos: driveCar, yaw: driveYaw,
+                              speed: driveSpeedSmooth)
+            }
+            var trafficThreats = 0
+            for car in trafficCars
+            where car.speed > 4 && trafficThreats < 3 &&
+                simd_length(SIMD2(car.pos.x - player.x,
+                                  car.pos.z - player.z)) < 48 {
+                vehicleThreat(pos: car.pos, yaw: car.yaw,
+                              speed: car.speed)
+                trafficThreats += 1
+            }
+            if enemies.contains(where: {
+                $0.state[1] == 3 || $0.state[1] == 4
+            }) {
+                threats += [0, gamePos.x, gamePos.y, 0, 0, 9]
+            }
+            if !driving && moveSpeed > 4.6 {
+                // Sprinting through the crowd bumps peds aside.
+                threats += [3, gamePos.x, gamePos.y, 0, 0, 1.5]
+            }
+            if threats.count > 60 {
+                threats = Array(threats.prefix(60))
+            }
+            let playerVelocity = driving
+                ? SIMD2<Float>(sin(driveYaw) * driveSpeedSmooth,
+                               -cos(driveYaw) * driveSpeedSmooth)
+                : SIMD2<Float>(moveVelocity.x, -moveVelocity.y)
+            let active = threats.withUnsafeBufferPointer { ptr in
+                sdieCrowdStep(dt, gamePos.x, gamePos.y,
+                              sceneOrigin.z + player.y,
+                              playerVelocity.x, playerVelocity.y,
+                              ptr.baseAddress,
+                              Int32(threats.count / 6))
+            }
+            var peds: [CrowdPed] = []
+            peds.reserveCapacity(max(0, Int(active)))
+            for index in 0..<max(0, Int(active)) {
+                var out = [Float](repeating: 0, count: 9)
+                guard sdieCrowdGet(Int32(index), &out) == 1 else {
+                    break
+                }
+                peds.append(CrowdPed(
+                    pos: gameToRender(SIMD3(out[0], out[1], out[2])),
+                    heading: out[3], speed: out[4],
+                    state: Int(out[5]), setIndex: Int(out[6]),
+                    clipVariant: Int(out[7]), phase: out[8]))
+            }
+            peds.sort {
+                simd_length(SIMD2($0.pos.x - player.x,
+                                  $0.pos.z - player.z)) <
+                simd_length(SIMD2($1.pos.x - player.x,
+                                  $1.pos.z - player.z))
+            }
+            crowdPeds = peds
+            if !peds.isEmpty {
+                input.npcPositions = peds.prefix(4).map { $0.pos }
+            }
+        }
+
         private func update(dt: Float) {
             elapsed += dt
             if input.districtRequest != lastDistrictRequest {
@@ -2681,6 +3085,11 @@ struct PlayableGameView: UIViewRepresentable {
                 trafficCars = []
                 laneCars = []
                 enemies = []
+                // Teleport: the crowd ring belongs to the old
+                // district; reseed around the new spawn (2.5.0).
+                crowdResetPending = true
+                crowdPeds = []
+                crowdThreatPulse = []
                 playerHealth = 100
                 fightRewarded = false
                 collisionBoxes = []; groundBoxes = []
@@ -2865,6 +3274,7 @@ struct PlayableGameView: UIViewRepresentable {
                 blockClipName = animationChunks[wanted] != nil
                     ? wanted : "DEF_Block_HI_Center"
                 input.infoText = "Block!"
+                GameAudioPlayer.cue(.block)
                 // Original counter: block during the enemy
                 // telegraph flash counters with a real clip.
                 for index in enemies.indices
@@ -2886,6 +3296,7 @@ struct PlayableGameView: UIViewRepresentable {
                         facing = atan2(ep.x - player.x,
                                        ep.z - player.z)
                         input.infoText = "Konter!"
+                        GameAudioPlayer.cue(.kickSwing)
                         break
                     }
                 }
@@ -2907,19 +3318,40 @@ struct PlayableGameView: UIViewRepresentable {
                     combatUntil = elapsed + 0.6
                 } else if elapsed >= blockUntil && elapsed >= dodgeUntil {
                     // Lock-on: face the nearest NPC in range.
+                    // With a resident crowd (2.5.0) that is the
+                    // nearest ped; the legacy loop NPCs only
+                    // exist when no crowd is rendered.
                     var nearest: (Int, Float)?
-                    for index in 0..<4 {
-                        let npc = npcPosition(index)
-                        let dist = simd_length(SIMD2(
-                            player.x - npc.x, player.z - npc.z))
-                        if dist < 4.5 && (nearest == nil ||
-                            dist < nearest!.1) {
-                            nearest = (index, dist)
-                            facing = atan2(npc.x - player.x,
-                                           npc.z - player.z)
+                    if !crowdPeds.isEmpty {
+                        for ped in crowdPeds {
+                            let dist = simd_length(SIMD2(
+                                player.x - ped.pos.x,
+                                player.z - ped.pos.z))
+                            if dist < 4.5 {
+                                facing = atan2(ped.pos.x - player.x,
+                                               ped.pos.z - player.z)
+                                break // crowdPeds is nearest-first
+                            }
+                        }
+                    } else {
+                        for index in 0..<4 {
+                            let npc = npcPosition(index)
+                            let dist = simd_length(SIMD2(
+                                player.x - npc.x, player.z - npc.z))
+                            if dist < 4.5 && (nearest == nil ||
+                                dist < nearest!.1) {
+                                nearest = (index, dist)
+                                facing = atan2(npc.x - player.x,
+                                               npc.z - player.z)
+                            }
                         }
                     }
                     lockTargetIndex = nearest?.0
+                    // Combat panic (2.5.0): every swing scares
+                    // the crowd around Wei (C++ threat kind 0).
+                    let fightPos = playerGamePosition()
+                    crowdThreatPulse += [0, fightPos.x, fightPos.y,
+                                         0, 0, 9]
                     if elapsed - lastPunchAt > 1.6 { comboIndex = 0 }
                     lastPunchAt = elapsed
                     punchTime = elapsed
@@ -2972,6 +3404,14 @@ struct PlayableGameView: UIViewRepresentable {
                                          npc.z - player.z)
                         npcFleeDir[index] = away / max(simd_length(away), 0.01)
                         hit = true
+                    }
+                    // 2.5.0 audio: swing always, impact on hit;
+                    // combo steps 6/7 are the kick finishers.
+                    GameAudioPlayer.cue(comboIndex >= 6
+                        ? .kickSwing : .punchSwing)
+                    if hit {
+                        GameAudioPlayer.cue(comboIndex >= 6
+                            ? .kickHit : .punchHit)
                     }
                     input.hitFlash = true
                     input.infoText = hit ? "Treffer!"
@@ -3054,9 +3494,12 @@ struct PlayableGameView: UIViewRepresentable {
                     } else if elapsed < blockUntil {
                         playerHealth = max(0, playerHealth - out[11] * 0.25)
                         input.infoText = "Geblockt!"
+                        GameAudioPlayer.cue(.block)
                     } else {
                         playerHealth = max(0, playerHealth - out[11])
                         playerHitUntil = elapsed + 0.55
+                        GameAudioPlayer.cue(
+                            out[11] > 12 ? .hitTakenHard : .hitTaken)
                         input.infoText = playerHealth <= 0
                             ? "Wei ist K.O. — Gesundheit lädt neu."
                             : "Treffer kassiert! Block = Konter beim Aufblinken."
@@ -3065,6 +3508,7 @@ struct PlayableGameView: UIViewRepresentable {
                 }
                 if out[12] > 0.5 {
                     input.infoText = "Gegner K.O.!"
+                    GameAudioPlayer.cue(.boneBreak)
                     input.money += 250
                     input.faceProgress = min(1, input.faceProgress + 0.15)
                 }
@@ -3143,6 +3587,8 @@ struct PlayableGameView: UIViewRepresentable {
                     input.money += missionTargets[missionStage].2
                     input.faceProgress = min(1, input.faceProgress + 0.2)
                     input.infoText = loc(0x08333E74, "MISSION ABGESCHLOSSEN") + " +HK$ \(missionTargets[missionStage].2)"
+                    GameAudioPlayer.cue(
+                        .missionComplete)
                     missionStage += 1
                     if missionStage >= missionTargets.count {
                         input.missionText = "Freies Hong Kong — erkunde die Straße"
@@ -3216,10 +3662,11 @@ struct PlayableGameView: UIViewRepresentable {
                 var vehicleOut = [Float](repeating: 0, count: 7)
                 vehicleState.withUnsafeMutableBufferPointer { statePtr in
                     vehicleOut.withUnsafeMutableBufferPointer { outPtr in
-                        sdieVehicleStep(
+                        sdieVehicleStepClass(
                             statePtr.baseAddress, dt, throttle,
                             move.x, handbrake ? 1 : 0,
-                            running ? 1 : 0, outPtr.baseAddress)
+                            running ? 1 : 0, vehicleClassId,
+                            outPtr.baseAddress)
                     }
                 }
                 driveYaw = vehicleState[2]
@@ -3248,9 +3695,9 @@ struct PlayableGameView: UIViewRepresentable {
                     driveCar.x - carBefore.x,
                     driveCar.z - carBefore.z)
                 vehicleState.withUnsafeMutableBufferPointer { statePtr in
-                    _ = sdieVehicleCollide(
+                    _ = sdieVehicleCollideClass(
                         statePtr.baseAddress, intended.x, intended.y,
-                        actual.x, actual.y, dt)
+                        actual.x, actual.y, dt, vehicleClassId)
                 }
                 vehicleState[0] = driveCar.x
                 vehicleState[1] = driveCar.z
@@ -3328,6 +3775,19 @@ struct PlayableGameView: UIViewRepresentable {
                 moveSpeed = simd_length(moveVelocity)
             }
             walkPhase += dt * (2 + moveSpeed * 1.55)
+            // 2.5.0 audio: steps from travelled distance (C++
+            // cadence), so walk/run/sprint stay in sync.
+            if sdieFootstepUpdate(&footstepAccumulated,
+                                  moveSpeed * dt, moveSpeed,
+                                  grounded ? 1 : 0,
+                                  driving ? 1 : 0) > 0 {
+                GameAudioPlayer.cue(
+                    .footstep, volume: 0.8)
+            }
+            if driving {
+                GameAudioPlayer.engineSpeed(
+                    driveSpeedSmooth)
+            }
             if jump && !wasJumpPressed && grounded && !driving {
                 velocityY = 6.2
                 grounded = false
@@ -3420,6 +3880,9 @@ struct PlayableGameView: UIViewRepresentable {
                 if driving {
                     driving = false
                     input.isDriving = false
+                    GameAudioPlayer.engineStop()
+                    GameAudioPlayer.cue(.carDoorOpen)
+                    GameAudioPlayer.cue(.carDoorClose)
                     driveSpeedSmooth = 0
                     vehicleState = [0, 0, 0, 0, 0, 0, 0, 0]
                     vehicleFovKick = 0
@@ -3430,6 +3893,9 @@ struct PlayableGameView: UIViewRepresentable {
                 } else if carDistance < 3.2 {
                     driving = true
                     input.isDriving = true
+                    GameAudioPlayer.cue(.carDoorOpen)
+                    GameAudioPlayer.cue(.carDoorClose)
+                    GameAudioPlayer.engineStart()
                     driveSpeedSmooth = 0
                     vehicleState = [driveCar.x, driveCar.z,
                                     driveYaw, 0, 0, 0, 0, 0]
@@ -3531,10 +3997,27 @@ struct PlayableGameView: UIViewRepresentable {
             let cameraTarget = player + SIMD3(0, 1.55, 0)
             cameraTargetSmooth += (cameraTarget - cameraTargetSmooth) *
                 min(1, dt * 10)
+            // Crowd step last (2.5.0): final player position,
+            // driving speed and this frame's combat threats.
+            updateCrowd(dt: dt)
             advanceAnimation(dt: dt)
             input.playerPosition = player
-            if sceneActive {
-                input.playerGamePosition = playerGamePosition()
+            // Minimap centre must track Wei in every mode (2.5:
+            // gated on sceneActive, so before/without the city
+            // scene the minimap sat at the stale spawn point).
+            input.playerGamePosition = playerGamePosition()
+            // Info line auto-expires (2.5): it was set on events
+            // and never cleared, so a permanent text box sat on
+            // the HUD like a debug overlay. Debug data itself
+            // (FPS/streaming) only ever goes to sceneMeshNames,
+            // which ContentView shows behind its Diagnose toggle.
+            if input.infoText != lastInfoText {
+                lastInfoText = input.infoText
+                infoTextSince = elapsed
+            } else if !input.infoText.isEmpty &&
+                        elapsed - infoTextSince > 6 {
+                input.infoText = ""
+                lastInfoText = ""
             }
         }
 
@@ -3905,6 +4388,11 @@ struct PlayableGameView: UIViewRepresentable {
                 }) {
                     let prefix = vehicle.name.uppercased()
                         .contains("LIMO01") ? "LIMO01" : "CUNGSAU"
+                    // Handling follows the drivable mesh (2.5.0):
+                    // LIMO01 -> limo class, CUNGSAU -> truck.
+                    vehicleClassId = prefix.withCString {
+                        sdieVehicleClassForName($0)
+                    }
                     let parts = realMeshes.filter {
                         $0.archivePath == vehicle.archivePath &&
                         $0.entryIndex == vehicle.entryIndex &&
@@ -3918,13 +4406,57 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
             if !vehiclePartsCache.isEmpty {
+                // One shared frame from the union of all part
+                // bounds (2.5 fix, see appendRealMesh): correct
+                // Y-up orientation and parts stay assembled.
+                var unionMin = SIMD3<Float>(
+                    repeating: .greatestFiniteMagnitude)
+                var unionMax = SIMD3<Float>(
+                    repeating: -.greatestFiniteMagnitude)
                 for part in vehiclePartsCache {
-                    appendRealMesh(part, origin: center, targetHeight: 1.75,
-                                   maxFootprint: 5.4, rotationY: yaw,
-                                   tint: part.textureIndex >= 0
-                                       ? SIMD4(1.15, 1.15, 1.15, 1)
-                                       : color * 1.3,
-                                   into: &batches)
+                    unionMin = simd_min(unionMin, part.boundsMin)
+                    unionMax = simd_max(unionMax, part.boundsMax)
+                }
+                let unionExtent = unionMax - unionMin
+                let upAxis = unionExtent.x <= unionExtent.y &&
+                        unionExtent.x <= unionExtent.z ? 0
+                    : (unionExtent.y <= unionExtent.z ? 1 : 2)
+                func remap(_ v: SIMD3<Float>) -> SIMD3<Float> {
+                    switch upAxis {
+                    case 2: return SIMD3(v.x, v.z, -v.y)
+                    case 0: return SIMD3(v.z, v.x, v.y)
+                    default: return v
+                    }
+                }
+                let rMin = remap(unionMin)
+                let rMax = remap(unionMax)
+                let rExtent = SIMD3(abs(rMax.x - rMin.x),
+                                    abs(rMax.y - rMin.y),
+                                    abs(rMax.z - rMin.z))
+                let frameCenter = remap((unionMin + unionMax) / 2)
+                var frameScale: Float = 1
+                if rExtent.y > 0.0001 {
+                    frameScale = 1.55 / rExtent.y
+                    let footprint = max(rExtent.x, rExtent.z)
+                    if footprint * frameScale > 5.2 {
+                        frameScale = 5.2 / footprint
+                    }
+                }
+                let frame = (upAxis: upAxis, center: frameCenter,
+                             scale: frameScale,
+                             groundOffset: (frameCenter.y -
+                                 min(rMin.y, rMax.y)) * frameScale)
+                for part in vehiclePartsCache {
+                    appendRealMesh(
+                        part, origin: center, targetHeight: 1.55,
+                        maxFootprint: 5.2, rotationY: yaw,
+                        tint: part.textureIndex >= 0
+                            ? SIMD4(1.2, 1.2, 1.2, 1)
+                            : color,
+                        contactShadow: false,
+                        smallestAxisIsUp: true,
+                        frameOverride: frame,
+                        into: &batches)
                 }
                 return
             }
@@ -3939,8 +4471,10 @@ struct PlayableGameView: UIViewRepresentable {
                           rotationY: yaw, into: &batches)
             }
             part(SIMD3(0, 0.55, 0), SIMD3(1.9, 0.72, 4.4), "paintDark", color)
+            // Dark glass cabin (2.5: was saturated blue - the
+            // "blue box" when no vehicle mesh was resident).
             part(SIMD3(0, 1.14, -0.25), SIMD3(1.68, 0.58, 2.15), "paintDark",
-                 SIMD4(0.3, 0.45, 0.7, 1))
+                 SIMD4(0.35, 0.42, 0.52, 1))
             part(SIMD3(0, 0.62, 2.24), SIMD3(1.7, 0.34, 0.12), "tile",
                  SIMD4(1.9, 1.8, 1.2, 1)) // headlights
             part(SIMD3(0, 0.62, -2.24), SIMD3(1.7, 0.3, 0.12), "paintDark",
@@ -3949,6 +4483,153 @@ struct PlayableGameView: UIViewRepresentable {
                 for wheelZ: Float in [-1.5, 1.5] {
                     part(SIMD3(wheelX, 0.34, wheelZ), SIMD3(0.3, 0.68, 0.68),
                          "paintDark", SIMD4(0.09, 0.09, 0.1, 1))
+                }
+            }
+        }
+
+        /// Verified NPC set for a crowd catalog index (2.5.0):
+        /// body/head meshes resolved from Characters.big by the
+        /// entry indices verified offline in 2.4.0. Sets whose
+        /// meshes are not resident (extraction cap) fall back to
+        /// the existing npcSetsCache pool so no ped is headless.
+        private func crowdSet(
+            _ setIndex: Int,
+            fallback: [(body: [RealMesh], head: [RealMesh],
+                        female: Bool)])
+            -> (body: [RealMesh], head: [RealMesh], female: Bool)
+        {
+            if crowdSetCacheKey != meshKey {
+                crowdSetCacheKey = meshKey
+                crowdSetCache = [:]
+            }
+            if let cached = crowdSetCache[setIndex] {
+                return cached
+            }
+            let bodyEntry = Int(sdieCrowdSetBodyEntry(Int32(setIndex)))
+            let headEntry = Int(sdieCrowdSetHeadEntry(Int32(setIndex)))
+            let female = sdieCrowdSetFemale(Int32(setIndex)) == 1
+            func meshes(entry: Int, body: Bool) -> [RealMesh] {
+                guard entry >= 0 else { return [] }
+                return realMeshes.filter { mesh in
+                    guard mesh.entryIndex == entry &&
+                        mesh.archivePath.lowercased()
+                            .contains("characters") &&
+                        !mesh.skinData.isEmpty else { return false }
+                    let name = mesh.name.uppercased()
+                    return body
+                        ? name.contains("SKIN_BODY_A_MT00") ||
+                          name.contains("SKIN_BOBY_A_MT00") ||
+                          name.hasSuffix("_BODY_A_MT00")
+                        : name.contains("SKIN_HEAD_A_MT00")
+                }
+            }
+            let body = meshes(entry: bodyEntry, body: true)
+            let resolved: (body: [RealMesh], head: [RealMesh],
+                           female: Bool)
+            if body.isEmpty {
+                resolved = fallback[abs(setIndex) % fallback.count]
+            } else {
+                let head = meshes(entry: headEntry, body: false)
+                resolved = (body: body,
+                            head: head.isEmpty
+                                ? fallback[abs(setIndex) %
+                                           fallback.count].head
+                                : head,
+                            female: female)
+            }
+            crowdSetCache[setIndex] = resolved
+            return resolved
+        }
+
+        /// Crowd peds with real bodies + PED Havok clips (2.5.0).
+        /// FPS budget: CPU skinning is the cost, so rendering is
+        /// distance-tiered and hard-capped (near <= 30 m full
+        /// with contact shadow, 30-52 m without, beyond culled;
+        /// caps shrink when the frame rate sags). Skin matrices
+        /// are shared per frame across peds with the same clip,
+        /// gender and quantized phase/rate bucket.
+        private func appendCrowd(
+            npcBodies: [(body: [RealMesh], head: [RealMesh],
+                         female: Bool)],
+            into batches: inout [Int: [Vertex]])
+        {
+            let fps = input.framesPerSecond
+            let nearCap = fps > 0 && fps < 34 ? 9
+                : fps > 0 && fps < 46 ? 14 : 20
+            let farCap = fps > 0 && fps < 34 ? 0
+                : fps > 0 && fps < 46 ? 6 : 12
+            let walkClips = ["PED_Walk_CYC_2", "PED_Walk_CYC_3",
+                             "PED_Walk_Fast_CYC"]
+            let idleClips = ["PED_Idle_HandsInPockets",
+                             "PED_Idle_HandsBehindBack",
+                             "PED_Stand_CrossArms",
+                             "PED_Stand_LookWatch", "PED_Stand_Idle"]
+            var near = 0
+            var far = 0
+            var matrixCache: [String: [Float]] = [:]
+            for ped in crowdPeds { // nearest-first from update
+                let dist = simd_length(SIMD2(ped.pos.x - player.x,
+                                             ped.pos.z - player.z))
+                if dist <= 30 {
+                    if near >= nearCap { continue }
+                    near += 1
+                } else if dist <= 52 {
+                    if far >= farCap { continue }
+                    far += 1
+                } else {
+                    break
+                }
+                let set = crowdSet(ped.setIndex, fallback: npcBodies)
+                guard !set.body.isEmpty else { continue }
+                let clip: String
+                let rate: Float
+                switch ped.state {
+                case 1: // idle
+                    clip = idleClips[abs(ped.clipVariant) %
+                                     idleClips.count]
+                    rate = 1
+                case 2: // flee
+                    clip = "LOC_Run_CYC"
+                    rate = 1.35
+                default: // walk / rejoin
+                    clip = walkClips[abs(ped.clipVariant) %
+                                     walkClips.count]
+                    rate = min(1.45, max(0.75, ped.speed / 1.35))
+                }
+                let phaseBucket = Int(ped.phase * 2) % 8
+                let key = "\(clip)|\(set.female)|\(phaseBucket)|" +
+                    "\(Int(rate * 4))"
+                let matrices: [Float]
+                if let cached = matrixCache[key] {
+                    matrices = cached
+                } else {
+                    matrices = clipSkinMatrices(
+                        clip,
+                        time: elapsed * rate +
+                            Float(phaseBucket) * 0.5,
+                        female: set.female)
+                        ?? Self.identitySkinMatrices
+                    matrixCache[key] = matrices
+                }
+                var origin = ped.pos
+                origin.y = sceneActive
+                    ? (groundHeightAt(x: origin.x, z: origin.z,
+                                      referenceY: origin.y)
+                        ?? origin.y)
+                    : 0
+                if dist <= 30 {
+                    appendSoftShadow(origin: origin, radius: 0.5,
+                                     into: &batches)
+                }
+                // Game heading atan2(dx, dy) -> render facing
+                // (same conversion as lane traffic yaw).
+                let facing = Float.pi - ped.heading
+                for mesh in set.body + set.head {
+                    appendSkinnedMesh(
+                        mesh, matrices: matrices, origin: origin,
+                        facing: facing,
+                        tint: SIMD4(1.1, 1.1, 1.1, 1),
+                        into: &batches)
                 }
             }
         }
@@ -4053,6 +4734,11 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
             let npcBodies = npcSetsCache
+            if !crowdPeds.isEmpty && !npcBodies.isEmpty {
+                // TrueCrowd peds replace the 4 legacy loop NPCs
+                // (2.5.0); same skinning budget, real density.
+                appendCrowd(npcBodies: npcBodies, into: &batches)
+            } else {
             for index in 0..<4 {
                 let fleeing = npcFlee[index] > 0
                 if !npcBodies.isEmpty {
@@ -4105,6 +4791,7 @@ struct PlayableGameView: UIViewRepresentable {
                                 punch: -10, shirt: npcShirts[index],
                                 into: &batches)
             }
+            }
 
             // Winston beside Wei during the story NIS (2.1.0),
             // real NIS clip on a real AM body.
@@ -4154,18 +4841,18 @@ struct PlayableGameView: UIViewRepresentable {
             // ambient traffic outside the pedestrian market.
             if !sceneActive {
                 appendCar(center: SIMD3(-2.5, 0, carZ), yaw: 0,
-                          color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
+                          color: SIMD4(0.62, 0.63, 0.65, 1), into: &batches)
             }
             for car in trafficCars where sceneActive &&
                 simd_length(SIMD2(car.pos.x - player.x,
                                   car.pos.z - player.z)) < 80 {
                 appendCar(center: car.pos, yaw: car.yaw,
-                          color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
+                          color: SIMD4(0.62, 0.63, 0.65, 1), into: &batches)
                 appendSoftShadow(origin: car.pos, radius: 2.2,
                                  into: &batches)
             }
             appendCar(center: driveCar, yaw: driveYaw,
-                      color: SIMD4(0.3, 0.4, 0.55, 1), into: &batches)
+                      color: SIMD4(0.68, 0.69, 0.71, 1), into: &batches)
             appendSoftShadow(origin: driveCar, radius: 2.2,
                              into: &batches)
             // Punch arm swing (fallback only; with Havok animation
@@ -4714,7 +5401,12 @@ struct PlayableGameView: UIViewRepresentable {
                 upperName.hasPrefix("RD_") ||
                 upperName.hasPrefix("RDD_") ||
                 upperName.contains("GROUND") ||
+                upperName.contains("GRND") ||
                 upperName.contains("MARKETFLOOR") ||
+                upperName.contains("FLOOR") ||
+                upperName.contains("STREET") ||
+                upperName.contains("PLAZA") ||
+                upperName.contains("PAVEMENT") ||
                 upperName.contains("SIDEWALK") ||
                 upperName.contains("PAVER") ||
                 upperName.contains("ASPHALT")
@@ -4787,8 +5479,12 @@ struct PlayableGameView: UIViewRepresentable {
                 texName.contains("_ASI") ||
                 texName.hasPrefix("SGN_") ||
                 upperName.contains("SIGN")
+            // 2.5: ground and unmapped fallbacks were tinted
+            // below 1.0 on top of night ambient, which crushed
+            // streets/walls to dark blue or flat beige.
             let tint: Float = isSign ? 1.9
-                : mapped ? 1.15 : (isGround ? 0.95 : 0.85)
+                : isGround ? (mapped ? 1.30 : 1.25)
+                : mapped ? 1.15 : 0.98
             let alphaTest: Float = ["FOL_", "LEAV", "IVY", "CHAINLINK",
                 "FENCE", "GRASS", "PALM", "BARBWIRE", "FLOWERBED"]
                 .contains { texName.contains($0) ||
@@ -5005,15 +5701,26 @@ struct PlayableGameView: UIViewRepresentable {
             tint: SIMD4<Float> = SIMD4(1.25, 1.25, 1.25, 1),
             animPhase: Float = 0, animAmount: Float = 0, punch: Float = -10,
             contactShadow: Bool = true,
+            smallestAxisIsUp: Bool = false,
+            frameOverride: (upAxis: Int, center: SIMD3<Float>,
+                            scale: Float, groundOffset: Float)? = nil,
             into batches: inout [Int: [Vertex]])
         {
             let extent = mesh.boundsMax - mesh.boundsMin
             guard extent.x > 0.0001, extent.y > 0.0001, extent.z > 0.0001
             else { return }
             // Tallest axis is up: character bounds are ~0.36 tall in Z,
-            // props are usually tallest in Y.
-            let upAxis = extent.z >= extent.y && extent.z >= extent.x ? 2
-                : (extent.y >= extent.x ? 1 : 0)
+            // props are usually tallest in Y. Vehicles are the
+            // exception (2.5 fix): their LONGEST axis is the car
+            // length, so tallest-is-up stood every car on its nose
+            // (Burhan's vertical car in 2.4). For a car the height
+            // is the SMALLEST extent (1.5 < width 1.9 < length 4.6),
+            // whichever authoring axis that is.
+            let upAxis = frameOverride?.upAxis ?? (smallestAxisIsUp
+                ? (extent.x <= extent.y && extent.x <= extent.z ? 0
+                   : (extent.y <= extent.z ? 1 : 2))
+                : (extent.z >= extent.y && extent.z >= extent.x ? 2
+                   : (extent.y >= extent.x ? 1 : 0)))
             func remap(_ value: SIMD3<Float>) -> SIMD3<Float> {
                 switch upAxis {
                 case 2: return SIMD3(value.x, value.z, -value.y)
@@ -5031,8 +5738,15 @@ struct PlayableGameView: UIViewRepresentable {
             var scale = targetHeight / remappedExtent.y
             let footprint = max(remappedExtent.x, remappedExtent.z)
             if footprint * scale > maxFootprint { scale = maxFootprint / footprint }
-            let center = remap((mesh.boundsMin + mesh.boundsMax) / 2)
-            let groundOffset = (center.y - min(remappedMin.y, remappedMax.y)) * scale
+            // Shared frame (vehicle parts): every submesh of one
+            // car must use the UNION bounds' centre/scale, or each
+            // part is normalised to full car height on its own and
+            // wheels/glass/body explode into a jumbled box (2.4).
+            let center = frameOverride?.center
+                ?? remap((mesh.boundsMin + mesh.boundsMax) / 2)
+            let groundOffset = frameOverride?.groundOffset
+                ?? (center.y - min(remappedMin.y, remappedMax.y)) * scale
+            if let frameOverride { scale = frameOverride.scale }
             let mappedValid = mappedTextureValid(mesh.textureIndex)
             // Unmapped fallback must never be a blood/grime/decal
             // texture (1.4.1 Wei wore OBJ_SCUFFBLOOD). Characters
@@ -5086,9 +5800,19 @@ struct PlayableGameView: UIViewRepresentable {
                     scaled.y,
                     -scaled.x * sin(rotationY) + scaled.z * cos(rotationY))
                 let position = origin + rotated
+                // Normals must yaw with the mesh (2.5: they did
+                // not, so turned cars/props lit from the wrong
+                // side and read as flat dark boxes).
+                let rotatedNormal = SIMD3(
+                    normal.x * cos(rotationY) +
+                        normal.z * sin(rotationY),
+                    normal.y,
+                    -normal.x * sin(rotationY) +
+                        normal.z * cos(rotationY))
                 return Vertex(
                     px: position.x, py: position.y, pz: position.z,
-                    nx: normal.x, ny: normal.y, nz: normal.z,
+                    nx: rotatedNormal.x, ny: rotatedNormal.y,
+                    nz: rotatedNormal.z,
                     u: floats[base + 3], v: floats[base + 4], // v=0 top, no flip (2.3.0)
                     r: tint.x, g: tint.y, b: tint.z, a: 1)
             }
@@ -5142,14 +5866,21 @@ struct PlayableGameView: UIViewRepresentable {
             let night = input.isNight
             var uniforms = PostUniforms(
                 // radius 0.55 m, bias, intensity, near
-                ssao: SIMD4<Float>(0.55, 0.025, 0.85, nearPlane),
+                ssao: SIMD4<Float>(0.55, 0.025, 0.60, nearPlane),
                 proj: SIMD4<Float>(farPlane, tan(fovY * 0.5),
                                    aspect, elapsed),
-                blur: SIMD4<Float>(1, 0, 1, night ? 0.72 : 0.95),
+                // Bloom threshold (2.5.0 neon): emissive signs
+                // now exceed 1.0 in HDR at night, so the night
+                // threshold rises 0.72 -> 0.82 and only signs,
+                // lamps and specular peaks bloom instead of the
+                // whole lit street; strength up, knee tighter.
+                // Day values unchanged.
+                blur: SIMD4<Float>(1, 0, 1, night ? 0.82 : 0.95),
                 // ao strength, bloom strength, night, knee
                 comp: SIMD4<Float>(
-                    postAOEnabled ? 0.85 : 0,
-                    night ? 0.8 : 0.4, night ? 1 : 0, 0.35),
+                    postAOEnabled ? 0.55 : 0,
+                    night ? 0.95 : 0.4, night ? 1 : 0,
+                    night ? 0.30 : 0.35),
                 size: SIMD4<Float>(fullW, fullH, fullW / 2,
                                    fullH / 2))
 
@@ -5430,7 +6161,7 @@ struct PlayableGameView: UIViewRepresentable {
                 eye: eye, center: target,
                 up: SIMD3<Float>(0, 1, 0))
             view.clearColor = input.isNight
-                ? MTLClearColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1)
+                ? MTLClearColor(red: 0.05, green: 0.07, blue: 0.14, alpha: 1)
                 : MTLClearColor(red: 0.35, green: 0.55, blue: 0.75, alpha: 1)
             // Directional light (sun by day, moon at night) and
             // its shadow camera: 110 m ortho box centred on Wei,
@@ -5475,13 +6206,13 @@ struct PlayableGameView: UIViewRepresentable {
                 // washed the streamed city grey-blue (2.2 test);
                 // the original keeps facades readable across the
                 // whole 340 m ring, fog only softens the skyline.
-                fogDensity: input.isNight ? 0.0024 : 0.0016,
+                fogDensity: input.isNight ? 0.0017 : 0.0016,
                 viewport: SIMD2<Float>(Float(view.drawableSize.width),
                                        Float(view.drawableSize.height)),
                 time: elapsed, normalStrength: 0.9,
                 shadowMVP: shadowMVP,
                 shadowParams: SIMD4<Float>(
-                    input.isNight ? 0.55 : 0.85,
+                    input.isNight ? 0.40 : 0.85,
                     1.0 / 2048, 0.035, 0.0004))
 
             guard let commandBuffer = queue.makeCommandBuffer()

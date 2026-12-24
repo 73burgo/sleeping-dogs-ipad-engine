@@ -101,6 +101,10 @@ struct Config {
     float spawnRadius = 55.0F; // spawn annulus outer edge
     float minSpawnDistance = 16.0F; // no pop-in closer than this
     float despawnRadius = 78.0F;
+    // TrueCrowd density (2.5.0) is applied live via configure():
+    // Swift raises these near the Night Market (13 / 3.8) so the
+    // market lanes pack shoulder-to-shoulder while side streets
+    // stay sparse. Defaults stay the 2.4.0 baseline.
     float densityPer100m = 9.0F; // target peds per 100 m of segment
     float marketDensityBoost = 2.2F;
     int maxSpawnPerStep = 6;   // amortise spawning over frames
@@ -140,6 +144,16 @@ class Crowd {
     explicit Crowd(Config config = {});
 
     void clearSegments();
+    // Segment streaming (2.5.0): drop the walk segments but keep
+    // the population. Walk/idle peds switch to Rejoin and pick up
+    // the replacement segments the caller adds next, so moving
+    // the segment window with Wei never pops the crowd out.
+    void beginSegmentReplace();
+    // Live density tuning (2.5.0): market proximity and the
+    // initial seed fill (small minSpawnDistance while the first
+    // crowd forms, then back to the no-pop-in distance).
+    void configure(float densityPer100m, float marketDensityBoost,
+                   float minSpawnDistance);
     // Returns segment index or -1 for a degenerate segment.
     int addSegment(const Segment& segment);
     std::size_t segmentCount() const { return segments_.size(); }
@@ -181,6 +195,11 @@ extern "C" {
 // city), then step per frame and read back flat ped records.
 // kind: 0 sidewalk, 1 road edge, 2 market, 3 crossing.
 void sdie_crowd_reset(unsigned int seed, int maxPeds);
+void sdie_crowd_configure(float densityPer100m,
+                          float marketDensityBoost,
+                          float minSpawnDistance);
+// Clear segments, keep peds (they rejoin the new segments).
+void sdie_crowd_begin_segments();
 int sdie_crowd_add_segment(float ax, float ay, float bx, float by,
                            float z, float width, int kind);
 // threats: threatCount x [kind, x, y, vx, vy, radius]

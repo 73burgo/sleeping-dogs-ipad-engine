@@ -1,7 +1,10 @@
 #include "sdie/VehiclePhysics.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
+#include <string>
 
 namespace sdie::vehicle {
 namespace {
@@ -17,7 +20,199 @@ float approach(float value, float target, float maxDelta) {
     return std::max(target, value - maxDelta);
 }
 
+// Decoded handling sources, one representative vehicle per class
+// (Global.big entry 421, Vehicles-*Properties; field semantics in
+// the header). Order matches VehicleClass ids.
+//   mass, topKmh, power, torque, friction, brakeF, brakeR,
+//   steerRad, wheelBase, steerSensitivity
+constexpr std::array<HandlingSource, 10> kHandlingSources{{
+    // Sedan: Exec (625MHC01/Taxi/NeoV are near-identical)
+    {2000.0f, 130.0f, 85.0f, 240.0f, 1.15f, 20500.0f, 20500.0f,
+     0.46f, 3.20f, 0.40f},
+    // Compact: 860MHC (Prime8C/Enterprise similar, 1200 kg)
+    {1000.0f, 120.0f, 85.0f, 220.0f, 1.15f, 20500.0f, 20500.0f,
+     0.46f, 3.20f, 0.40f},
+    // Sports: Blast (Velocita/WanganGSX/Tuono/Etalon/Lowin
+    // 135 km/h, power 120, friction 1.5-2.0)
+    {1400.0f, 135.0f, 130.0f, 235.0f, 1.50f, 10000.0f, 1500.0f,
+     1.00f, 3.50f, 0.45f},
+    // SUV: CopSUV (RidgeSport 3000 kg, 110 km/h, power 80)
+    {3000.0f, 125.0f, 80.0f, 800.0f, 2.00f, 20000.0f, 6500.0f,
+     0.35f, 3.60f, 0.38f},
+    // Truck: CungSau (Aggressor identical; the drivable pickup)
+    {8000.0f, 90.0f, 60.0f, 900.0f, 1.15f, 15000.0f, 5000.0f,
+     0.42f, 3.20f, 0.32f},
+    // Van: Movit (GenericVan 2800 kg / 130 km/h / power 65)
+    {5000.0f, 100.0f, 65.0f, 650.0f, 1.15f, 25000.0f, 10000.0f,
+     0.42f, 2.80f, 0.35f},
+    // Limo: Limo (Bismarck near-identical, torque 340)
+    {2800.0f, 130.0f, 65.0f, 250.0f, 1.15f, 25000.0f, 25000.0f,
+     0.42f, 3.10f, 0.35f},
+    // Police: CopCruiser (DampfrossCop heavier, power 100)
+    {1000.0f, 125.0f, 100.0f, 200.0f, 1.00f, 12000.0f, 5000.0f,
+     0.45f, 3.20f, 0.35f},
+    // Bike: CS750R (Drag979/Sting/1100NAR01 135 km/h).
+    // Wheelbase is a design value: bike hardpoint offsets do not
+    // sum to a bike wheelbase, and the bicycle model is a car
+    // approximation for bikes until a lean model exists.
+    {650.0f, 130.0f, 100.0f, 130.0f, 1.00f, 3000.0f, 1000.0f,
+     0.22f, 1.45f, 0.50f},
+    // Scooter: LittleBear (Citta near-identical)
+    {450.0f, 90.0f, 65.0f, 130.0f, 1.00f, 2500.0f, 600.0f,
+     0.22f, 1.25f, 0.50f},
+}};
+
+bool containsName(const std::string& upper, const char* needle) {
+    return upper.find(needle) != std::string::npos;
+}
+
 } // namespace
+
+const HandlingSource& handlingSource(VehicleClass vehicleClass) {
+    const int index = static_cast<int>(vehicleClass);
+    if (index < 0 ||
+        index >= static_cast<int>(kHandlingSources.size())) {
+        return kHandlingSources[0];
+    }
+    return kHandlingSources[static_cast<std::size_t>(index)];
+}
+
+Params paramsForClass(VehicleClass vehicleClass) {
+    const HandlingSource& s = handlingSource(vehicleClass);
+    Params p;
+    p.massKg = s.massKg;
+    p.wheelBase = s.wheelBaseM;
+    p.topSpeed = s.topSpeedKmh / 3.6f;
+    // Boost ("Turbo") has no decoded field; +18% is the 2.4.0
+    // design ratio (46/38), kept for every class.
+    p.boostTopSpeed = p.topSpeed * 1.18f;
+    p.reverseTopSpeed = clampf(p.topSpeed * 0.25f, 6.0f, 10.0f);
+    // Acceleration from the decoded power index, mass-adjusted:
+    // sedan 85 -> ~11 m/s^2 (2.4.0 feel), sports 130 -> ~14.5,
+    // truck 60 at 8 t -> ~7.5.
+    p.engineAccel = clampf(
+        (5.0f + 0.07f * s.powerIndex) *
+            std::pow(2000.0f / s.massKg, 0.15f),
+        5.5f, 14.5f);
+    // Braking from decoded brake torque per mass, floored by tyre
+    // friction (the sports template's low brake torque would
+    // otherwise brake worse than a truck).
+    p.brakeDecel = clampf(
+        std::max((s.brakeTorqueFrontNm + s.brakeTorqueRearNm) /
+                     s.massKg * 0.75f,
+                 9.0f * s.tyreFriction) *
+            std::pow(2000.0f / s.massKg, 0.2f),
+        6.0f, 15.5f);
+    p.handbrakeDecel = p.brakeDecel * 0.57f;
+    // Grip and lateral cap scale with decoded tyre friction;
+    // calibrated so friction 1.15 reproduces the 2.4.0 sedan.
+    p.gripNormal = clampf(7.8f * s.tyreFriction, 6.0f, 11.0f);
+    p.gripHandbrake = p.gripNormal * 0.23f;
+    p.maxLateralAccel =
+        clampf(9.6f * s.tyreFriction, 8.0f, 14.0f);
+    p.driftLateralAccel = p.maxLateralAccel * 1.36f;
+    p.driftYawBoost =
+        clampf(1.55f * s.tyreFriction / 1.15f, 1.3f, 1.9f);
+    // Steering lock from the decoded max angle (the bicycle model
+    // needs more lock at parking speed than the raw Havok angle).
+    p.maxSteerLowSpeed =
+        clampf(s.maxSteerAngleRad * 1.35f, 0.34f, 0.85f);
+    p.maxSteerHighSpeed = p.maxSteerLowSpeed * 0.24f;
+    p.steerAttackRate =
+        clampf(5.5f * s.steerSensitivity / 0.40f, 3.2f, 8.0f);
+    p.steerReturnRate = p.steerAttackRate * 1.36f;
+    p.maxYawRate = clampf(2.6f * 2.85f / s.wheelBaseM, 1.6f, 3.2f);
+    p.rollingDrag = 0.55f * std::pow(s.massKg / 2000.0f, 0.2f);
+    // Aero drag per class so full throttle actually settles at
+    // the decoded top speed: at top speed the faded engine force
+    // is 0.35 * engineAccel, which drag must match there. With
+    // the sedan aero value light/powerful classes overshot their
+    // top speed and the heavy limo never reached it.
+    p.aeroDrag = clampf(
+        (0.35f * p.engineAccel - p.rollingDrag) /
+            (p.topSpeed * p.topSpeed),
+        0.0012f, 0.008f);
+    // Heavy vehicles bounce and shake less on impact.
+    p.collisionRestitution =
+        clampf(0.16f * 2000.0f / s.massKg, 0.05f, 0.22f);
+    return p;
+}
+
+VehicleClass classForVehicleName(std::string_view name) {
+    std::string upper(name);
+    for (char& c : upper) {
+        c = static_cast<char>(
+            std::toupper(static_cast<unsigned char>(c)));
+    }
+    // Order matters: COPSUV before COP, COPBIKE before COP,
+    // CUNGSAU (truck) before generic substrings.
+    if (containsName(upper, "LIMO") ||
+        containsName(upper, "BISMARCK")) {
+        return VehicleClass::Limo;
+    }
+    if (containsName(upper, "CUNGSAU") ||
+        containsName(upper, "AGGRESSOR") ||
+        containsName(upper, "CANZI") ||
+        containsName(upper, "FIRETRUCK") ||
+        containsName(upper, "HTRAM")) {
+        return VehicleClass::Truck;
+    }
+    if (containsName(upper, "COPSUV") ||
+        containsName(upper, "RIDGESPORT")) {
+        return VehicleClass::Suv;
+    }
+    if (containsName(upper, "COPBIKE") ||
+        containsName(upper, "CS750R") ||
+        containsName(upper, "DRAG979") ||
+        containsName(upper, "STING") ||
+        containsName(upper, "1100NAR") ||
+        containsName(upper, "270DX") ||
+        containsName(upper, "DX305") ||
+        containsName(upper, "MVR")) {
+        return VehicleClass::Bike;
+    }
+    if (containsName(upper, "LITTLEBEAR") ||
+        containsName(upper, "CITTA")) {
+        return VehicleClass::Scooter;
+    }
+    if (containsName(upper, "COP") ||
+        containsName(upper, "DAMPFROSSCOP")) {
+        return VehicleClass::Police;
+    }
+    if (containsName(upper, "BLAST") ||
+        containsName(upper, "VELOCITA") ||
+        containsName(upper, "WANGAN") ||
+        containsName(upper, "TUONO") ||
+        containsName(upper, "ETALON") ||
+        containsName(upper, "LOWIN") ||
+        containsName(upper, "HASSHA") ||
+        containsName(upper, "KYOUKAN") ||
+        containsName(upper, "BISAI") ||
+        containsName(upper, "LOEWE") ||
+        containsName(upper, "TERRE") ||
+        containsName(upper, "TAIKAI")) {
+        return VehicleClass::Sports;
+    }
+    if (containsName(upper, "MOVIT") ||
+        containsName(upper, "GENERICVAN") ||
+        containsName(upper, "YUNSONG") ||
+        containsName(upper, "CHEER") ||
+        containsName(upper, "GOPHER") ||
+        containsName(upper, "GUIDE")) {
+        return VehicleClass::Van;
+    }
+    if (containsName(upper, "860MHC") ||
+        containsName(upper, "PRIME8C") ||
+        containsName(upper, "ENTERPRISE") ||
+        containsName(upper, "600COUPE")) {
+        return VehicleClass::Compact;
+    }
+    return VehicleClass::Sedan;
+}
+
+Params paramsForVehicleName(std::string_view name) {
+    return paramsForClass(classForVehicleName(name));
+}
 
 StepResult step(State& s, const Params& p, const Input& in, float dt) {
     StepResult result{};
@@ -194,7 +389,13 @@ float applyCollision(State& s, const Params& p, float intendedX,
     s.velX -= tangentX * tangentSpeed * scrub;
     s.velZ -= tangentZ * tangentSpeed * scrub;
     if (intoWall > 2.0f) {
-        s.impactShake = std::min(1.0f, intoWall / 14.0f);
+        // Mass from the handling table: an 8 t truck shrugs off
+        // hits that shake a scooter (2 t sedan = 2.4.0 feel).
+        const float massScale = clampf(
+            std::sqrt(2000.0f / std::max(p.massKg, 100.0f)),
+            0.45f, 1.8f);
+        s.impactShake =
+            std::min(1.0f, intoWall / 14.0f * massScale);
         s.driftTime = 0.0f;
     }
     return intoWall;
@@ -202,14 +403,19 @@ float applyCollision(State& s, const Params& p, float intendedX,
 
 } // namespace sdie::vehicle
 
-extern "C" {
+namespace {
 
-void sdie_vehicle_step(float* state, float dt, float throttle,
-                       float steer, int handbrake, int boost,
-                       float* out) {
-    if (state == nullptr || out == nullptr) {
-        return;
+// vehicleClass < 0 keeps the 2.4.0 sedan defaults (Params{});
+// valid ids use the decoded handling table, invalid ids Sedan.
+sdie::vehicle::Params bridgeParams(int vehicleClass) {
+    if (vehicleClass < 0) {
+        return sdie::vehicle::Params{};
     }
+    return sdie::vehicle::paramsForClass(
+        static_cast<sdie::vehicle::VehicleClass>(vehicleClass));
+}
+
+sdie::vehicle::State bridgeState(const float* state) {
     sdie::vehicle::State s;
     s.x = state[0];
     s.z = state[1];
@@ -219,12 +425,26 @@ void sdie_vehicle_step(float* state, float dt, float throttle,
     s.steerAngle = state[5];
     s.driftTime = state[6];
     s.impactShake = state[7];
+    return s;
+}
+
+} // namespace
+
+extern "C" {
+
+void sdie_vehicle_step_class(float* state, float dt, float throttle,
+                             float steer, int handbrake, int boost,
+                             int vehicleClass, float* out) {
+    if (state == nullptr || out == nullptr) {
+        return;
+    }
+    sdie::vehicle::State s = bridgeState(state);
     sdie::vehicle::Input in;
     in.throttle = throttle;
     in.steer = steer;
     in.handbrake = handbrake != 0;
     in.boost = boost != 0;
-    const sdie::vehicle::Params params;
+    const auto params = bridgeParams(vehicleClass);
     const auto result = sdie::vehicle::step(s, params, in, dt);
     state[0] = s.x;
     state[1] = s.z;
@@ -243,22 +463,22 @@ void sdie_vehicle_step(float* state, float dt, float throttle,
     out[6] = result.engineLoad;
 }
 
-float sdie_vehicle_collide(float* state, float intendedX,
-                           float intendedZ, float actualX,
-                           float actualZ, float dt) {
+void sdie_vehicle_step(float* state, float dt, float throttle,
+                       float steer, int handbrake, int boost,
+                       float* out) {
+    sdie_vehicle_step_class(state, dt, throttle, steer, handbrake,
+                            boost, -1, out);
+}
+
+float sdie_vehicle_collide_class(float* state, float intendedX,
+                                 float intendedZ, float actualX,
+                                 float actualZ, float dt,
+                                 int vehicleClass) {
     if (state == nullptr) {
         return 0.0f;
     }
-    sdie::vehicle::State s;
-    s.x = state[0];
-    s.z = state[1];
-    s.yaw = state[2];
-    s.velX = state[3];
-    s.velZ = state[4];
-    s.steerAngle = state[5];
-    s.driftTime = state[6];
-    s.impactShake = state[7];
-    const sdie::vehicle::Params params;
+    sdie::vehicle::State s = bridgeState(state);
+    const auto params = bridgeParams(vehicleClass);
     const float impact = sdie::vehicle::applyCollision(
         s, params, intendedX, intendedZ, actualX, actualZ, dt);
     state[3] = s.velX;
@@ -266,6 +486,25 @@ float sdie_vehicle_collide(float* state, float intendedX,
     state[6] = s.driftTime;
     state[7] = s.impactShake;
     return impact;
+}
+
+float sdie_vehicle_collide(float* state, float intendedX,
+                           float intendedZ, float actualX,
+                           float actualZ, float dt) {
+    return sdie_vehicle_collide_class(state, intendedX, intendedZ,
+                                      actualX, actualZ, dt, -1);
+}
+
+int sdie_vehicle_class_for_name(const char* name) {
+    if (name == nullptr) {
+        return 0;
+    }
+    return static_cast<int>(
+        sdie::vehicle::classForVehicleName(name));
+}
+
+float sdie_vehicle_top_speed(int vehicleClass) {
+    return bridgeParams(vehicleClass).topSpeed;
 }
 
 } // extern "C"

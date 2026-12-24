@@ -49,6 +49,31 @@ private func sdieHircStats(_ index: UnsafeMutableRawPointer?,
                            _ outObjects: UnsafeMutablePointer<UInt32>?,
                            _ outEvents: UnsafeMutablePointer<UInt32>?)
 
+// Gameplay cue catalog (2.5.0, AudioPlayback.cpp): cue index ->
+// verified Wwise event name + anti-spam interval, engine loop event
+// per vehicle class. Order matches sdie::GameAudioCue.
+@_silgen_name("sdie_audio_cue_event")
+private func sdieAudioCueEvent(_ cue: Int32) -> UnsafePointer<CChar>?
+
+@_silgen_name("sdie_audio_cue_min_interval")
+private func sdieAudioCueMinInterval(_ cue: Int32) -> Float
+
+@_silgen_name("sdie_audio_engine_event")
+private func sdieAudioEngineEvent(
+    _ vehicleClass: UnsafePointer<CChar>?) -> UnsafePointer<CChar>?
+
+/// Gameplay sound cues (2.5.0). Raw values match the C++ catalog;
+/// every event was verified against the real SFX.pck banks and a
+/// cue that does not resolve at runtime is a graceful no-op.
+enum GameAudioCue: Int32 {
+    case footstep = 0
+    case punchSwing, kickSwing, punchHit, punchHitHard, kickHit
+    case boneBreak, block, hitTaken, hitTakenHard
+    case uiAccept, uiBack, uiClick
+    case carDoorOpen, carDoorClose, carDoorSwing
+    case missionComplete, objectiveComplete, uiSuccess
+}
+
 /// Real Wwise audio from the user's own PCK files (2.3.0): clean-room
 /// reconstruction + stb_vorbis in C++, played through AVAudioEngine.
 /// Since 2.4 sounds are addressed by game event (HIRC): playEvent
@@ -57,6 +82,10 @@ private func sdieHircStats(_ index: UnsafeMutableRawPointer?,
 /// sounds below remain as a fallback/demo.
 @MainActor
 final class GameAudioPlayer: ObservableObject {
+    /// Shared instance so gameplay hooks (PlayableGameView
+    /// coordinator, menus) play through the same engine/index.
+    /// ContentView owns it as a StateObject and attaches the folder.
+    static let shared = GameAudioPlayer()
     @Published var status = "Audio: noch nicht geladen"
     private let engine = AVAudioEngine()
     private let musicNode = AVAudioPlayerNode()
@@ -75,6 +104,13 @@ final class GameAudioPlayer: ObservableObject {
     // shot + tail, ...) play simultaneously instead of queueing.
     private let eventNodes = (0..<8).map { _ in AVAudioPlayerNode() }
     private var nextEventNode = 0
+    // Vehicle engine blend loop (2.5.0): one layer of the verified
+    // play_<class>_engine event, looped, pitch/volume follow speed.
+    private let engineNode = AVAudioPlayerNode()
+    private let enginePitch = AVAudioUnitTimePitch()
+    private var engineRunning = false
+    private var engineSpeed: Float = -1
+    private var lastCueAt: [Int32: Date] = [:]
 
     // Verified offline against the user's files: stereo music stream in
     // SFX.pck, Wei voice line in English(US).pck, mono SFX stream.
@@ -102,6 +138,11 @@ final class GameAudioPlayer: ObservableObject {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: nil)
         }
+        engine.attach(engineNode)
+        engine.attach(enginePitch)
+        engine.connect(engineNode, to: enginePitch, format: nil)
+        engine.connect(enginePitch, to: engine.mainMixerNode,
+                       format: nil)
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback,
                                                             mode: .default)
@@ -315,8 +356,14 @@ final class GameAudioPlayer: ObservableObject {
     /// per call, layered children play simultaneously. Events without
     /// a Play action (stop_*, set_state_*) produce no sound here.
     func playEvent(named name: String) {
+        _ = playEvent(named: name, maxSounds: 16, volume: 1)
+    }
+
+    @discardableResult
+    private func playEvent(named name: String, maxSounds: Int,
+                           volume: Float) -> Bool {
         guard ensureEngine(), loadHircEvents(), let hircIndex else {
-            return
+            return false
         }
         eventSeed &+= 1
         let capacity = 16
@@ -332,16 +379,17 @@ final class GameAudioPlayer: ObservableObject {
         }
         guard count > 0 else {
             status = "Audio: Event \(name) ohne Sound"
-            return
+            return false
         }
         var played = 0
-        for i in 0..<Int(count) {
+        for i in 0..<min(Int(count), maxSounds) {
             guard let buffer = bufferForEventSound(
                     mediaId: mediaIds[i], streamType: streamTypes[i],
                     bankId: bankIds[i], offsetInBank: offsets[i],
                     mediaSize: sizes[i]) else { continue }
             let node = eventNodes[nextEventNode % eventNodes.count]
             nextEventNode += 1
+            node.volume = volume
             node.scheduleBuffer(buffer, at: nil, options: [])
             node.play()
             played += 1
@@ -349,12 +397,124 @@ final class GameAudioPlayer: ObservableObject {
         status = played > 0
             ? "Audio: Event \(name) (\(played) Sounds)"
             : "Audio: Event \(name) nicht dekodierbar"
+        return played > 0
     }
 
-    // Verified event names from the game data, for UI/gameplay hooks.
-    func playUiAccept() { playEvent(named: "Play_sp_accept") }
-    func playUiBack() { playEvent(named: "Play_sp_back") }
-    func playFootstep() { playEvent(named: "PLAY_FOOTSTEPS") }
+    // MARK: - Gameplay hooks (2.5.0)
+
+    /// Plays one catalog cue with its anti-spam interval. Missing
+    /// files / unresolved events are a silent no-op (status text
+    /// only), so hooks can fire unconditionally.
+    func playCue(_ cue: GameAudioCue, volume: Float = 1) {
+        let now = Date()
+        let interval = sdieAudioCueMinInterval(cue.rawValue)
+        if interval > 0, let last = lastCueAt[cue.rawValue],
+           now.timeIntervalSince(last) < Double(interval) {
+            return
+        }
+        guard let event = sdieAudioCueEvent(cue.rawValue) else { return }
+        lastCueAt[cue.rawValue] = now
+        _ = playEvent(named: String(cString: event), maxSounds: 4,
+                      volume: volume)
+    }
+
+    func playUiAccept() { playCue(.uiAccept) }
+    func playUiBack() { playCue(.uiBack) }
+    func playFootstep() { playCue(.footstep, volume: 0.8) }
+
+    /// Nonisolated entry for the Metal coordinator / menu actions:
+    /// hops to the main actor, never blocks the render loop.
+    nonisolated func playGameplayCue(_ cue: GameAudioCue,
+                                     volume: Float = 1) {
+        Task { @MainActor [weak self] in
+            self?.playCue(cue, volume: volume)
+        }
+    }
+
+    /// Starts the verified per-class engine blend loop. Only the
+    /// first blend layer loops (the original crossfades 5-15 layers
+    /// by RPM); pitch/volume follow speed in updateEngine.
+    func startEngineLoop(vehicleClass: String = "suv") {
+        guard ensureEngine(), loadHircEvents(), let hircIndex,
+              !engineRunning else { return }
+        let name = vehicleClass.withCString { cClass in
+            sdieAudioEngineEvent(cClass).map { String(cString: $0) }
+        } ?? "play_suv_engine"
+        eventSeed &+= 1
+        let capacity = 16
+        var mediaIds = [UInt32](repeating: 0, count: capacity)
+        var streamTypes = [UInt32](repeating: 0, count: capacity)
+        var bankIds = [UInt32](repeating: 0, count: capacity)
+        var offsets = [UInt32](repeating: 0, count: capacity)
+        var sizes = [UInt32](repeating: 0, count: capacity)
+        let count = name.withCString { cName in
+            sdieHircResolveEventName(hircIndex, cName, eventSeed,
+                                     &mediaIds, &streamTypes, &bankIds,
+                                     &offsets, &sizes, Int32(capacity))
+        }
+        guard count > 0,
+              let buffer = bufferForEventSound(
+                mediaId: mediaIds[0], streamType: streamTypes[0],
+                bankId: bankIds[0], offsetInBank: offsets[0],
+                mediaSize: sizes[0]) else {
+            status = "Audio: Motor-Event \(name) ohne Sound"
+            return
+        }
+        engineNode.stop()
+        engineNode.scheduleBuffer(buffer, at: nil, options: .loops)
+        engineNode.volume = 0.35
+        enginePitch.rate = 0.8
+        engineNode.play()
+        engineRunning = true
+        engineSpeed = -1
+        status = "Audio: Motor läuft (\(name))"
+    }
+
+    func updateEngine(speedMetersPerSecond speed: Float) {
+        guard engineRunning, abs(speed - engineSpeed) > 1.5 else {
+            return
+        }
+        engineSpeed = speed
+        let t = min(abs(speed) / 28, 1)
+        enginePitch.rate = 0.8 + t * 1.1
+        engineNode.volume = 0.35 + t * 0.4
+    }
+
+    func stopEngineLoop() {
+        engineNode.stop()
+        engineRunning = false
+        engineSpeed = -1
+    }
+
+    nonisolated func startEngine() {
+        Task { @MainActor [weak self] in self?.startEngineLoop() }
+    }
+    nonisolated func stopEngine() {
+        Task { @MainActor [weak self] in self?.stopEngineLoop() }
+    }
+    nonisolated func engineSpeedChanged(_ speed: Float) {
+        Task { @MainActor [weak self] in
+            self?.updateEngine(speedMetersPerSecond: speed)
+        }
+    }
+
+    // Static hook entry points for the Metal coordinator: the
+    // shared instance is only touched on the main actor.
+    nonisolated static func cue(_ cue: GameAudioCue,
+                                volume: Float = 1) {
+        Task { @MainActor in shared.playCue(cue, volume: volume) }
+    }
+    nonisolated static func engineStart() {
+        Task { @MainActor in shared.startEngineLoop() }
+    }
+    nonisolated static func engineStop() {
+        Task { @MainActor in shared.stopEngineLoop() }
+    }
+    nonisolated static func engineSpeed(_ speed: Float) {
+        Task { @MainActor in
+            shared.updateEngine(speedMetersPerSecond: speed)
+        }
+    }
 
     func playMusic() {
         guard ensureEngine(),
@@ -388,6 +548,7 @@ final class GameAudioPlayer: ObservableObject {
     func stopAll() {
         musicNode.stop()
         sfxNode.stop()
+        stopEngineLoop()
         for node in eventNodes { node.stop() }
         status = "Audio: gestoppt"
     }

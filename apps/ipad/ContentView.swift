@@ -37,7 +37,7 @@ private func locDE(_ key: UInt32, _ fallback: String) -> String {
 struct ContentView: View {
     @StateObject private var gameDataImporter = GameDataImportModel()
     @StateObject private var input = PlayableInputModel()
-    @StateObject private var gameAudio = GameAudioPlayer()
+    @StateObject private var gameAudio = GameAudioPlayer.shared
     @State private var isGameDataPanelVisible = false
     @State private var isTextureGalleryVisible = false
     @State private var joystickOffset = CGSize.zero
@@ -119,10 +119,26 @@ struct ContentView: View {
         .task {
             gameDataImporter.startAutomaticallyIfNeeded()
             loadCoreUITextures()
+            gameAudio.attach(
+                folderURL: gameDataImporter.resolveGameFolderURL())
         }
         .onChange(of: gameDataImporter.extractionStats.uiTextureEntryByName.count) { _, _ in
             loadCoreUITextures()
             loadMinimapTiles()
+            // 2.5.0: gameplay audio hooks need the folder attached
+            // before the first punch/footstep, not just on menu taps.
+            gameAudio.attach(
+                folderURL: gameDataImporter.resolveGameFolderURL())
+        }
+        .onChange(of: gameDataImporter.scanStage) { _, _ in
+            // The loading artwork can only decode once UI.big has
+            // been catalogued mid-scan; retry on every stage change
+            // so the loading screen gains the real background as
+            // early as possible instead of staying on the gradient.
+            if uiImages["LOADING_BACKGROUND_01"] == nil ||
+                uiImages["SD_LOGO"] == nil {
+                loadCoreUITextures()
+            }
         }
         .onChange(of: input.districtName) { _, _ in
             regionFlashUntil = Date().addingTimeInterval(3.5)
@@ -211,91 +227,153 @@ struct ContentView: View {
         (0x1F5D45CA, "Erhalten Sie 10 % auf Ihre Gesamtgesundheit für je 5 Schreine, an denen Sie beten."),
     ]
 
+    /// Player-facing loading stage. The raw scanStage/status
+    /// strings are developer diagnostics (English, file names)
+    /// and must never reach the loading screen (2.4 feedback).
+    private var loadingStageText: String {
+        let stage = gameDataImporter.scanStage
+        if !gameDataImporter.isScanning && gameDataImporter.result == nil {
+            return "Spieldaten werden gesucht …"
+        }
+        if stage.contains("complete") { return "Fertig" }
+        if stage.contains("Cancell") { return "Wird abgebrochen …" }
+        if stage.contains("Extracting") {
+            return "Hong Kong wird aufgebaut …"
+        }
+        if stage.contains("Stadt-Katalog") {
+            return "Die Stadt wird geladen …"
+        }
+        if stage.contains("Reading") || stage.contains("Starting") {
+            return "Spieldateien werden gelesen …"
+        }
+        return "Hong Kong wird geladen …"
+    }
+
     private var loadingScreen: some View {
+        // One tip at a time, swapped every 6 s. No animation on
+        // the text itself: animating a Text content change
+        // crossfades old and new strings on top of each other
+        // (the doubled, overlapping tip in Burhan's 2.4 shots).
         TimelineView(.periodic(from: .now, by: 6)) { context in
             let tipIndex = Int(context.date.timeIntervalSince1970 / 6)
                 % Self.loadingTips.count
             let tip = Self.loadingTips[tipIndex]
-            ZStack {
-                Color.black.ignoresSafeArea()
-                if let background = uiImage("LOADING_BACKGROUND_01") {
-                    background
-                        .resizable()
-                        .scaledToFill()
-                        .ignoresSafeArea()
-                        .overlay(Color.black.opacity(0.25).ignoresSafeArea())
-                }
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .top) {
-                        if let logo = uiImage("SD_LOGO") {
-                            logo.resizable().scaledToFit()
-                                .frame(width: 170, height: 170)
-                                .shadow(color: .black.opacity(0.7), radius: 12)
-                        } else {
-                            Text("SLEEPING DOGS")
-                                .font(.system(size: 44, weight: .black))
-                                .foregroundStyle(.white)
+            GeometryReader { geo in
+                let width = geo.size.width
+                let height = geo.size.height
+                let margin = min(48, max(24, width * 0.045))
+                let percent = Int((min(1, max(0,
+                    gameDataImporter.scanProgress)) * 100).rounded())
+                ZStack {
+                    // Real LOADING_BACKGROUND_01 artwork as soon as
+                    // UI.big is decoded; until then a dark Hong
+                    // Kong gradient + logo, never a black screen.
+                    artworkBackground(blur: 0, darken: 0.12)
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(alignment: .top) {
+                            logoView(width: min(320, width * 0.30, height * 0.42),
+                                     alignment: .leading)
+                            Spacer()
+                            if let icon = uiImage("ICON_LOADING") {
+                                icon.resizable().scaledToFit()
+                                    .frame(width: 52, height: 52)
+                                    .rotationEffect(.degrees(
+                                        loadingSpin ? 360 : 0))
+                                    .animation(.linear(duration: 1.2)
+                                        .repeatForever(
+                                            autoreverses: false),
+                                               value: loadingSpin)
+                                    .onAppear { loadingSpin = true }
+                            } else {
+                                ProgressView().tint(.orange)
+                                    .scaleEffect(1.4)
+                            }
                         }
                         Spacer()
-                    }
-                    Spacer()
-                    Text(locDE(0x4A0C6A1D, "TIPPS"))
-                        .font(.headline)
-                        .foregroundStyle(Color.orange)
-                        .shadow(color: .black, radius: 4)
-                    Text(locDE(tip.0, tip.1))
-                        .font(.title3)
-                        .foregroundStyle(.white)
-                        .shadow(color: .black, radius: 4)
-                        .frame(maxWidth: 720, alignment: .leading)
-                        .padding(.top, 6)
-                        .animation(.easeInOut, value: tipIndex)
-                    HStack(alignment: .bottom, spacing: 18) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("\(locDE(0xC8821675, "WIRD GELADEN ..."))  \(Int(gameDataImporter.scanProgress * 100))% · \(gameDataImporter.scanStage)")
+                        Text(locDE(0x4A0C6A1D, "TIPPS"))
+                            .font(.headline)
+                            .foregroundStyle(Color.orange)
+                            .shadow(color: .black, radius: 4)
+                        Text(locDE(tip.0, tip.1))
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .shadow(color: .black, radius: 4)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                            .frame(maxWidth: min(720,
+                                                 width - margin * 2),
+                                   minHeight: 72,
+                                   alignment: .topLeading)
+                            .padding(.top, 6)
+                        HStack(alignment: .firstTextBaseline,
+                               spacing: 14) {
+                            Text(locDE(0xC8821675, "WIRD GELADEN ..."))
                                 .font(.headline)
                                 .foregroundStyle(.white)
                                 .shadow(color: .black, radius: 4)
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(.white.opacity(0.25))
-                                    Capsule().fill(Color.orange)
-                                        .frame(width: geo.size.width *
-                                               max(0.02, gameDataImporter.scanProgress))
-                                }
+                            Text("\(percent) %")
+                                .font(.title2.bold())
+                                .foregroundStyle(Color.orange)
+                                .shadow(color: .black, radius: 4)
+                            Text(loadingStageText)
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.9))
+                                .shadow(color: .black, radius: 4)
+                                .lineLimit(1)
+                        }
+                        .padding(.top, height < 500 ? 10 : 20)
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.25))
+                            Capsule().fill(Color.orange)
+                                .frame(width: max(10,
+                                    (width - margin * 2) *
+                                    min(1, max(0.02,
+                                        gameDataImporter
+                                            .scanProgress))))
+                        }
+                        .frame(width: width - margin * 2, height: 10)
+                        .padding(.top, 10)
+                        if gameDataImporter.isScanning {
+                            Button("Abbrechen und ohne Spieldaten spielen") {
+                                gameDataImporter.cancelScan()
                             }
-                            .frame(height: 8)
-                            Text(gameDataImporter.status)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.85))
-                                .shadow(color: .black, radius: 3)
-                                .lineLimit(2)
-                        }
-                        if let icon = uiImage("ICON_LOADING") {
-                            icon.resizable().scaledToFit()
-                                .frame(width: 56, height: 56)
-                                .rotationEffect(.degrees(loadingSpin ? 360 : 0))
-                                .animation(.linear(duration: 1.2)
-                                    .repeatForever(autoreverses: false),
-                                           value: loadingSpin)
-                                .onAppear { loadingSpin = true }
-                        } else {
-                            ProgressView().tint(.orange)
+                            .font(.subheadline.bold())
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(.red.opacity(0.85),
+                                        in: Capsule())
+                            .foregroundStyle(.white)
+                            .padding(.top, 16)
+                        } else if gameDataImporter.result == nil {
+                            HStack(spacing: 14) {
+                                Text("Keine Spieldaten gefunden. Wähle deinen Sleeping-Dogs-Ordner aus, damit Hong Kong geladen werden kann.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black, radius: 4)
+                                    .fixedSize(horizontal: false,
+                                               vertical: true)
+                                    .frame(maxWidth: 560,
+                                           alignment: .leading)
+                                Button("Spieldaten auswählen") {
+                                    isGameDataPanelVisible = true
+                                }
+                                .font(.headline)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(Color.orange,
+                                            in: Capsule())
+                                .foregroundStyle(.black)
+                            }
+                            .padding(.top, 16)
                         }
                     }
-                    .padding(.top, 22)
-                    if gameDataImporter.isScanning {
-                        Button("Abbrechen — ohne echte Assets spielen") {
-                            gameDataImporter.cancelScan()
-                        }
-                        .font(.headline)
-                        .padding(.horizontal, 18).padding(.vertical, 10)
-                        .background(.red.opacity(0.85), in: Capsule())
-                        .foregroundStyle(.white)
-                        .padding(.top, 16)
-                    }
+                    .padding(.horizontal, margin)
+                    .padding(.vertical, min(36, max(18,
+                                                    height * 0.045)))
+                    .frame(width: width, height: height)
                 }
-                .padding(36)
+                .frame(width: width, height: height)
             }
         }
     }
@@ -305,7 +383,7 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 ProgressView(value: gameDataImporter.scanProgress)
                     .frame(width: 160)
-                Text("\(Int(gameDataImporter.scanProgress * 100))% \(gameDataImporter.scanStage)")
+                Text("\(Int(gameDataImporter.scanProgress * 100)) % · \(loadingStageText)")
                     .font(.caption.bold())
                     .lineLimit(1)
                 Button("Abbrechen") { gameDataImporter.cancelScan() }
@@ -323,167 +401,336 @@ struct ContentView: View {
 
     // MARK: - Menu building blocks (MainMenu/PauseMenu CFX slots)
 
-    private func menuBackground(blur: CGFloat) -> some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if let background = uiImage("LOADING_BACKGROUND_01") {
-                background
-                    .resizable()
-                    .scaledToFill()
-                    .blur(radius: blur)
-                    .ignoresSafeArea()
-                    .overlay(Color.black.opacity(0.55).ignoresSafeArea())
+    /// Full-bleed artwork background that can never push the
+    /// foreground off screen. LOADING_BACKGROUND_01 is 2048x1024
+    /// (2:1); a bare scaledToFill in a ZStack sizes the whole
+    /// stack to the filled image (1640 pt wide on an 1180 pt
+    /// iPad) and centres the menu in that oversized stack, which
+    /// cut the buttons on the left and the logo on the right in
+    /// 2.4. The explicit frame + clipped pins the layout size to
+    /// the screen; the gradient underneath means the screen is
+    /// never plain black before UI.big is decoded.
+    private func artworkBackground(blur: CGFloat,
+                                   darken: Double) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 0.16, green: 0.02, blue: 0.03),
+                             .black,
+                             Color(red: 0.04, green: 0.03, blue: 0.10)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                RadialGradient(
+                    colors: [Color.orange.opacity(0.32), .clear],
+                    center: UnitPoint(x: 0.80, y: 0.20),
+                    startRadius: 20, endRadius: 540)
+                if let background = uiImage("LOADING_BACKGROUND_01") {
+                    background
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width + blur * 4,
+                               height: geo.size.height + blur * 4)
+                        .blur(radius: blur)
+                        .frame(width: geo.size.width,
+                               height: geo.size.height)
+                        .clipped()
+                }
+                Color.black.opacity(darken)
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.55)],
+                    startPoint: .center, endPoint: .bottom)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+        .ignoresSafeArea()
+    }
+
+    /// SD_LOGO from the user's UI.big, or a typeset logo until
+    /// the texture is decoded. Fixed frame: the logo is always
+    /// fully visible and never changes the surrounding layout.
+    private func logoView(width: CGFloat,
+                          alignment: HorizontalAlignment) -> some View {
+        Group {
+            if let logo = uiImage("SD_LOGO") {
+                logo.resizable().scaledToFit()
+                    .frame(width: width, height: width * 0.72)
+                    .shadow(color: .black.opacity(0.7), radius: 14)
+            } else {
+                VStack(alignment: alignment, spacing: 4) {
+                    Text("SLEEPING DOGS")
+                        .font(.system(size: width * 0.155,
+                                      weight: .black))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black, radius: 8)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                    Rectangle()
+                        .fill(Color(red: 0.85, green: 0.10,
+                                    blue: 0.12))
+                        .frame(width: width * 0.92, height: 5)
+                    Text("HONG KONG")
+                        .font(.system(size: width * 0.075,
+                                      weight: .bold))
+                        .tracking(width * 0.03)
+                        .foregroundStyle(Color.orange)
+                        .shadow(color: .black, radius: 6)
+                }
+                .frame(width: width, height: width * 0.72,
+                       alignment: alignment == .leading
+                           ? .leading : .trailing)
             }
         }
     }
 
-    private func menuSlot(_ title: String, highlighted: Bool = false,
+    /// Responsive menu metrics (iPad landscape first, smaller
+    /// landscape heights still fit): every width derives from
+    /// the GeometryReader size, so left column + right column +
+    /// margins always add up to less than the screen width.
+    private struct MenuMetrics {
+        let width: CGFloat
+        let height: CGFloat
+        var margin: CGFloat { min(44, max(20, width * 0.04)) }
+        var columnGap: CGFloat { 36 }
+        var slotWidth: CGFloat {
+            min(440, max(250, width * 0.40))
+        }
+        var slotHeight: CGFloat {
+            min(54, max(36, height * 0.068))
+        }
+        var slotSpacing: CGFloat { height < 500 ? 8 : 12 }
+        var logoWidth: CGFloat {
+            min(300, max(150, min(width * 0.26, height * 0.38)))
+        }
+        var panelWidth: CGFloat {
+            min(470, max(260, width - slotWidth - columnGap
+                         - margin * 2))
+        }
+        var ccharHeight: CGFloat {
+            height < 500 ? 36 : min(124, height * 0.16)
+        }
+        var titleSize: CGFloat { height < 500 ? 27 : 36 }
+    }
+
+    private func menuSlot(_ title: String, metrics: MenuMetrics,
+                          highlighted: Bool = false,
                           action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button(action: {
+            gameAudio.playUiAccept()
+            action()
+        }) {
             ZStack(alignment: .leading) {
                 if let slot = uiImage(highlighted
                     ? "BACKING_9SLICE_SLOTEXTRAWIDE"
                     : "BACKING_9SLICE_SLOTWIDE") {
                     slot.resizable()
-                        .frame(width: 440, height: 54)
+                        .frame(width: metrics.slotWidth,
+                               height: metrics.slotHeight)
                 } else {
                     RoundedRectangle(cornerRadius: 10)
                         .fill(.black.opacity(0.55))
                         .overlay(RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color.orange.opacity(0.8), lineWidth: 1.5))
-                        .frame(width: 440, height: 54)
+                            .stroke(Color.orange.opacity(0.8),
+                                    lineWidth: 1.5))
+                        .frame(width: metrics.slotWidth,
+                               height: metrics.slotHeight)
                 }
                 Text(title)
                     .font(.title3.bold())
                     .foregroundStyle(highlighted
-                        ? Color(red: 1, green: 0.75, blue: 0.35) : .white)
+                        ? Color(red: 1, green: 0.75, blue: 0.35)
+                        : .white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .padding(.leading, 30)
+                    .padding(.trailing, 16)
                     .shadow(color: .black, radius: 3)
             }
+            .frame(width: metrics.slotWidth,
+                   height: metrics.slotHeight,
+                   alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
     private var mainMenu: some View {
-        ZStack {
-            menuBackground(blur: 7)
-            HStack(alignment: .top, spacing: 30) {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let cchar = uiImage("CCHAR_MAINMENU") {
-                        cchar.resizable().scaledToFit()
-                            .frame(width: 290, height: 145)
-                    }
-                    Text(locDE(0xE3DD3AEA, "HAUPTMENÜ"))
-                        .font(.system(size: 36, weight: .black))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black, radius: 5)
-                    menuSlot(locDE(0x4DC3D370, "WEITERSPIELEN"),
-                             highlighted: true) {
-                        showMainMenu = false
-                        menuPanel = ""
-                    }
-                    menuSlot(locDE(0xD1D8801D, "Neues Spiel")) {
-                        showMainMenu = false
-                        menuPanel = ""
-                        input.storyPressed = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            input.storyPressed = false
+        GeometryReader { geo in
+            let metrics = MenuMetrics(width: geo.size.width,
+                                      height: geo.size.height)
+            ZStack {
+                artworkBackground(blur: 7, darken: 0.45)
+                HStack(alignment: .top, spacing: metrics.columnGap) {
+                    // Original layout: menu slots down the left,
+                    // logo top-right over the Hong Kong artwork.
+                    VStack(alignment: .leading,
+                           spacing: metrics.slotSpacing) {
+                        if let cchar = uiImage("CCHAR_MAINMENU") {
+                            cchar.resizable().scaledToFit()
+                                .frame(width: metrics.slotWidth * 0.66,
+                                       height: metrics.ccharHeight,
+                                       alignment: .leading)
+                        }
+                        Text(locDE(0xE3DD3AEA, "HAUPTMENÜ"))
+                            .font(.system(size: metrics.titleSize,
+                                          weight: .black))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black, radius: 5)
+                            .padding(.bottom, 4)
+                        menuSlot(locDE(0x4DC3D370, "WEITERSPIELEN"),
+                                 metrics: metrics,
+                                 highlighted: true) {
+                            showMainMenu = false
+                            menuPanel = ""
+                        }
+                        menuSlot(locDE(0xD1D8801D, "Neues Spiel"),
+                                 metrics: metrics) {
+                            showMainMenu = false
+                            menuPanel = ""
+                            input.storyPressed = true
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.15) {
+                                input.storyPressed = false
+                            }
+                        }
+                        menuSlot(locDE(0x73C6A835, "SPIEL LADEN"),
+                                 metrics: metrics) {
+                            isGameDataPanelVisible = true
+                        }
+                        menuSlot(locDE(0x57C6E5E0, "OPTIONEN"),
+                                 metrics: metrics) {
+                            menuPanel = menuPanel == "options"
+                                ? "" : "options"
+                        }
+                        menuSlot(locDE(0x02C2D888, "STATISTIK"),
+                                 metrics: metrics) {
+                            menuPanel = menuPanel == "stats"
+                                ? "" : "stats"
+                        }
+                        Spacer(minLength: 0)
+                        if geo.size.height >= 500 {
+                            Text("Version \(engineVersion) · Build \(buildNumber)")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.65))
                         }
                     }
-                    menuSlot(locDE(0x73C6A835, "SPIEL LADEN")) {
-                        isGameDataPanelVisible = true
+                    .frame(width: metrics.slotWidth,
+                           alignment: .leading)
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 18) {
+                        logoView(width: metrics.logoWidth,
+                                 alignment: .trailing)
+                        if menuPanel == "options" {
+                            optionsPanel(metrics: metrics)
+                        } else if menuPanel == "stats" {
+                            statsPanel(metrics: metrics)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    menuSlot(locDE(0x57C6E5E0, "OPTIONEN")) {
-                        menuPanel = menuPanel == "options" ? "" : "options"
-                    }
-                    menuSlot(locDE(0x02C2D888, "STATISTIK")) {
-                        menuPanel = menuPanel == "stats" ? "" : "stats"
-                    }
-                    Spacer()
-                    Text("Version \(engineVersion) · Build \(buildNumber) · \(milestoneName)")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
-                    Text("Echte Assets aus deinen Spieldateien · Hong Kong")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.65))
+                    .frame(width: metrics.panelWidth,
+                           alignment: .trailing)
                 }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 18) {
-                    if let logo = uiImage("SD_LOGO") {
-                        logo.resizable().scaledToFit()
-                            .frame(width: 260, height: 260)
-                            .shadow(color: .black.opacity(0.7), radius: 14)
-                    }
-                    if menuPanel == "options" {
-                        optionsPanel
-                    } else if menuPanel == "stats" {
-                        statsPanel
-                    }
-                    Spacer()
-                }
+                .padding(.horizontal, metrics.margin)
+                .padding(.vertical, min(36, max(16,
+                                                geo.size.height * 0.045)))
+                .frame(width: geo.size.width,
+                       height: geo.size.height)
             }
-            .padding(36)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
     }
 
-    private var optionsPanel: some View {
+    private func optionsPanel(metrics: MenuMetrics) -> some View {
+        // Two-column grid inside the panel width: the old
+        // four-button HStacks were wider than the right column
+        // and helped push the whole menu off screen.
         VStack(alignment: .leading, spacing: 10) {
             Text(locDE(0xE818D71D, "AUDIO-OPTIONEN"))
                 .font(.headline).foregroundStyle(Color.orange)
-            HStack(spacing: 10) {
-                smallMenuButton("Musik (echt)") {
+            LazyVGrid(columns: [GridItem(.flexible()),
+                                GridItem(.flexible())],
+                      spacing: 10) {
+                smallMenuButton("Musik", fill: true) {
                     gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
                     gameAudio.playMusic()
                 }
-                smallMenuButton("Wei-Stimme (echt)") {
+                smallMenuButton("Stimme", fill: true) {
                     gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
                     gameAudio.playVoice()
                 }
-                smallMenuButton("SFX (echt)") {
+                smallMenuButton("SFX", fill: true) {
                     gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
                     gameAudio.playSfx()
                 }
-                smallMenuButton("Audio stoppen") { gameAudio.stopAll() }
+                smallMenuButton("Audio aus", fill: true) { gameAudio.stopAll() }
             }
             Text(locDE(0x38F26389, "ANZEIGE-OPTIONEN"))
                 .font(.headline).foregroundStyle(Color.orange)
-            HStack(spacing: 10) {
-                smallMenuButton(input.isNight ? "Tag" : "Nacht") {
+            LazyVGrid(columns: [GridItem(.flexible()),
+                                GridItem(.flexible())],
+                      spacing: 10) {
+                smallMenuButton(input.isNight ? "Tag" : "Nacht", fill: true) {
                     input.isNight.toggle()
                 }
-                smallMenuButton("Texturen") { isTextureGalleryVisible = true }
-                smallMenuButton("Game Data") { isGameDataPanelVisible = true }
-                smallMenuButton("Diagnose") { showDebug.toggle() }
+                smallMenuButton("Spieldaten", fill: true) {
+                    isGameDataPanelVisible = true
+                }
+                smallMenuButton("Diagnose", fill: true) { showDebug.toggle() }
             }
         }
         .padding(18)
-        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 16))
+        .frame(width: metrics.panelWidth, alignment: .leading)
+        .background(.black.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private var statsPanel: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func statsPanel(metrics: MenuMetrics) -> some View {
+        // Player-facing stats only; mesh/texture/FPS counters
+        // live in the Diagnose overlay, not in the menu.
+        VStack(alignment: .leading, spacing: 8) {
             Text(locDE(0x02C2D888, "STATISTIK"))
                 .font(.headline).foregroundStyle(Color.orange)
-            Text("Echte Meshes: \(gameDataImporter.extractionStats.realMeshes.count)")
-            Text("Echte Texturen: \(gameDataImporter.realTextures.count) (validiert \(gameDataImporter.realTextures.filter { $0.isValidated }.count))")
-            Text("Diffuse zugeordnet: \(gameDataImporter.extractionStats.diffuseMapped)")
-            Text("Stadt-Zellen: \(gameDataImporter.extractionStats.cityCatalog.scenes.count)")
-            Text("HK$ \(input.money) · Wei HP \(Int(input.playerHealth))")
-            Text(String(format: "FPS %.0f · Scale %.0f%%",
-                        input.framesPerSecond, input.renderScale * 100))
+            statsRow("Geld", "HK$ \(input.money)")
+            statsRow("Gesundheit", "\(Int(input.playerHealth))")
+            statsRow("Ansehen",
+                     "\(Int(input.faceProgress * 100)) %")
+            statsRow("Stadtteil", input.districtName)
+            statsRow("Mission", input.missionText)
         }
         .font(.callout)
         .foregroundStyle(.white)
         .padding(18)
-        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 16))
+        .frame(width: metrics.panelWidth, alignment: .leading)
+        .background(.black.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func statsRow(_ label: String,
+                          _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .foregroundStyle(.white.opacity(0.75))
+            Spacer(minLength: 8)
+            Text(value)
+                .bold()
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func smallMenuButton(_ title: String,
+                                 sound: GameAudioCue = .uiClick,
+                                 fill: Bool = false,
                                  action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button(action: {
+            gameAudio.playCue(sound)
+            action()
+        }) {
             Text(title)
                 .font(.callout.bold())
                 .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: fill ? CGFloat.infinity : nil)
                 .padding(.horizontal, 14).padding(.vertical, 9)
                 .background(.black.opacity(0.55), in: Capsule())
                 .overlay(Capsule().stroke(Color.orange.opacity(0.7),
@@ -493,104 +740,152 @@ struct ContentView: View {
     }
 
     private var pauseMenu: some View {
-        ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea()
-            HStack(alignment: .top, spacing: 30) {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let cchar = uiImage("CCHAR_PAUSED") {
-                        cchar.resizable().scaledToFit()
-                            .frame(width: 290, height: 145)
-                    }
-                    Text(locDE(0x7BF0A7FA, "PAUSE"))
-                        .font(.system(size: 36, weight: .black))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black, radius: 5)
-                    // PauseMenu info row: mc_money / mc_face /
-                    // mc_police / mc_triad in the original CFX.
-                    HStack(spacing: 22) {
-                        pauseInfo("ICON_GLOBAL_MONEY", "HK$ \(input.money)")
-                        pauseInfo("ICON_PAUSE_FACE",
-                                  "Ansehen \(Int(input.faceProgress * 100))%")
-                        pauseInfo("ICON_PAUSE_POLICE",
-                                  "HP \(Int(input.playerHealth))")
-                        pauseInfo("ICON_PAUSE_TRIAD",
-                                  String(format: "%.0f FPS",
-                                         input.framesPerSecond))
-                    }
-                    .padding(.vertical, 4)
-                    menuSlot(locDE(0x4DC3D370, "WEITERSPIELEN"),
-                             highlighted: true) {
-                        input.isPaused = false
-                        menuPanel = ""
-                    }
-                    menuSlot(locDE(0x14BC6459, "KARTE")) {
-                        showMap = true
-                    }
-                    menuSlot(locDE(0x52370A41, "MISSIONEN")) {
-                        menuPanel = menuPanel == "missions" ? "" : "missions"
-                    }
-                    menuSlot(locDE(0x596BEACE, "UPGRADES")) {
-                        menuPanel = menuPanel == "upgrades" ? "" : "upgrades"
-                    }
-                    menuSlot(locDE(0x57C6E5E0, "OPTIONEN")) {
-                        menuPanel = menuPanel == "options" ? "" : "options"
-                    }
-                    menuSlot(locDE(0xE3DD3AEA, "HAUPTMENÜ")) {
-                        input.isPaused = false
-                        showMainMenu = true
-                        menuPanel = ""
-                    }
-                    Spacer()
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 18) {
-                    if let crest = uiImage("PAUSE_LOGO_POLICE_BLUR") {
-                        crest.resizable().scaledToFit()
-                            .frame(width: 300, height: 300)
-                            .opacity(0.85)
-                    }
-                    if menuPanel == "options" {
-                        optionsPanel
-                    } else if menuPanel == "missions" {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(locDE(0x52370A41, "MISSIONEN"))
-                                .font(.headline).foregroundStyle(Color.orange)
-                            Text(input.missionText)
-                                .foregroundStyle(.white)
-                            Text("Ziel \(Int(simdLength(input.playerPosition, input.targetPosition))) m · \(input.districtName)")
-                                .foregroundStyle(.white.opacity(0.85))
+        GeometryReader { geo in
+            let metrics = MenuMetrics(width: geo.size.width,
+                                      height: geo.size.height)
+            ZStack {
+                Color.black.opacity(0.55).ignoresSafeArea()
+                HStack(alignment: .top, spacing: metrics.columnGap) {
+                    VStack(alignment: .leading,
+                           spacing: metrics.slotSpacing) {
+                        if geo.size.height >= 500,
+                           let cchar = uiImage("CCHAR_PAUSED") {
+                            cchar.resizable().scaledToFit()
+                                .frame(width: metrics.slotWidth * 0.66,
+                                       height: metrics.ccharHeight,
+                                       alignment: .leading)
                         }
-                        .padding(18)
-                        .background(.black.opacity(0.6),
-                                    in: RoundedRectangle(cornerRadius: 16))
-                    } else if menuPanel == "upgrades" {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(locDE(0x596BEACE, "UPGRADES"))
-                                .font(.headline).foregroundStyle(Color.orange)
-                            Text(locDE(0xF46A5CA2, "Triaden-Upgrades erhalten Sie durch die Erhöhung Ihrer Triadenstufe. Upgrades enthalten neue Angriffe und Boni."))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: 420, alignment: .leading)
-                            Text("Ansehen: \(Int(input.faceProgress * 100))% · HP \(Int(input.playerHealth))")
-                                .foregroundStyle(.white.opacity(0.85))
+                        Text(locDE(0x7BF0A7FA, "PAUSE"))
+                            .font(.system(size: metrics.titleSize,
+                                          weight: .black))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black, radius: 5)
+                        // PauseMenu info row: mc_money / mc_face /
+                        // mc_police in the original CFX. Short
+                        // values, pinned to the slot width so the
+                        // row can never widen the left column.
+                        HStack(spacing: 16) {
+                            pauseInfo("ICON_GLOBAL_MONEY",
+                                      "HK$ \(input.money)")
+                            pauseInfo("ICON_PAUSE_FACE",
+                                      "\(Int(input.faceProgress * 100)) %")
+                            pauseInfo("ICON_PAUSE_POLICE",
+                                      "HP \(Int(input.playerHealth))")
+                            Spacer(minLength: 0)
                         }
-                        .padding(18)
-                        .background(.black.opacity(0.6),
-                                    in: RoundedRectangle(cornerRadius: 16))
+                        .frame(width: metrics.slotWidth,
+                               alignment: .leading)
+                        .padding(.vertical, 2)
+                        menuSlot(locDE(0x4DC3D370, "WEITERSPIELEN"),
+                                 metrics: metrics,
+                                 highlighted: true) {
+                            input.isPaused = false
+                            menuPanel = ""
+                        }
+                        menuSlot(locDE(0x14BC6459, "KARTE"),
+                                 metrics: metrics) {
+                            showMap = true
+                        }
+                        menuSlot(locDE(0x52370A41, "MISSIONEN"),
+                                 metrics: metrics) {
+                            menuPanel = menuPanel == "missions"
+                                ? "" : "missions"
+                        }
+                        menuSlot(locDE(0x596BEACE, "UPGRADES"),
+                                 metrics: metrics) {
+                            menuPanel = menuPanel == "upgrades"
+                                ? "" : "upgrades"
+                        }
+                        menuSlot(locDE(0x57C6E5E0, "OPTIONEN"),
+                                 metrics: metrics) {
+                            menuPanel = menuPanel == "options"
+                                ? "" : "options"
+                        }
+                        menuSlot(locDE(0xE3DD3AEA, "HAUPTMENÜ"),
+                                 metrics: metrics) {
+                            input.isPaused = false
+                            showMainMenu = true
+                            menuPanel = ""
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer()
+                    .frame(width: metrics.slotWidth,
+                           alignment: .leading)
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 18) {
+                        if let crest = uiImage("PAUSE_LOGO_POLICE_BLUR") {
+                            crest.resizable().scaledToFit()
+                                .frame(width: metrics.logoWidth,
+                                       height: metrics.logoWidth * 0.72)
+                                .opacity(0.85)
+                        }
+                        if menuPanel == "options" {
+                            optionsPanel(metrics: metrics)
+                        } else if menuPanel == "missions" {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(locDE(0x52370A41, "MISSIONEN"))
+                                    .font(.headline)
+                                    .foregroundStyle(Color.orange)
+                                Text(input.missionText)
+                                    .foregroundStyle(.white)
+                                    .fixedSize(horizontal: false,
+                                               vertical: true)
+                                Text("Ziel \(Int(simdLength(input.playerPosition, input.targetPosition))) m · \(input.districtName)")
+                                    .foregroundStyle(
+                                        .white.opacity(0.85))
+                            }
+                            .padding(18)
+                            .frame(width: metrics.panelWidth,
+                                   alignment: .leading)
+                            .background(
+                                .black.opacity(0.6),
+                                in: RoundedRectangle(
+                                    cornerRadius: 16))
+                        } else if menuPanel == "upgrades" {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(locDE(0x596BEACE, "UPGRADES"))
+                                    .font(.headline)
+                                    .foregroundStyle(Color.orange)
+                                Text(locDE(0xF46A5CA2, "Triaden-Upgrades erhalten Sie durch die Erhöhung Ihrer Triadenstufe. Upgrades enthalten neue Angriffe und Boni."))
+                                    .foregroundStyle(.white)
+                                    .fixedSize(horizontal: false,
+                                               vertical: true)
+                                Text("Ansehen: \(Int(input.faceProgress * 100))% · HP \(Int(input.playerHealth))")
+                                    .foregroundStyle(
+                                        .white.opacity(0.85))
+                            }
+                            .padding(18)
+                            .frame(width: metrics.panelWidth,
+                                   alignment: .leading)
+                            .background(
+                                .black.opacity(0.6),
+                                in: RoundedRectangle(
+                                    cornerRadius: 16))
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: metrics.panelWidth,
+                           alignment: .trailing)
                 }
+                .padding(.horizontal, metrics.margin)
+                .padding(.vertical, min(36, max(16,
+                                                geo.size.height * 0.045)))
+                .frame(width: geo.size.width,
+                       height: geo.size.height)
             }
-            .padding(36)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
     }
 
     private func pauseInfo(_ icon: String, _ value: String) -> some View {
         HStack(spacing: 8) {
             if let image = uiImage(icon) {
-                image.resizable().scaledToFit().frame(width: 40, height: 40)
+                image.resizable().scaledToFit().frame(width: 34, height: 34)
             }
             Text(value)
                 .font(.headline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
                 .foregroundStyle(.white)
                 .shadow(color: .black, radius: 3)
         }
@@ -673,15 +968,6 @@ struct ContentView: View {
                             .overlay(Circle().stroke(
                                 Color.orange.opacity(0.8), lineWidth: 1.5))
                     }
-                    Button {
-                        showDebug.toggle()
-                    } label: {
-                        Image(systemName: "info.circle")
-                            .font(.title3)
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(width: 48, height: 48)
-                            .background(.black.opacity(0.4), in: Circle())
-                    }
                 }
             }
             .padding(.horizontal, 20)
@@ -714,14 +1000,16 @@ struct ContentView: View {
                                         in: RoundedRectangle(cornerRadius: 12))
                             .foregroundStyle(.white)
                     }
-                    Text(input.infoText)
-                        .font(.caption)
-                        .multilineTextAlignment(.trailing)
-                        .frame(maxWidth: 380, alignment: .trailing)
-                        .padding(10)
-                        .background(.black.opacity(0.55),
-                                    in: RoundedRectangle(cornerRadius: 12))
-                        .foregroundStyle(.white)
+                    if !input.infoText.isEmpty {
+                        Text(input.infoText)
+                            .font(.caption)
+                            .multilineTextAlignment(.trailing)
+                            .frame(maxWidth: 380, alignment: .trailing)
+                            .padding(10)
+                            .background(.black.opacity(0.55),
+                                        in: RoundedRectangle(cornerRadius: 12))
+                            .foregroundStyle(.white)
+                    }
                     actionButtons
                 }
             }
@@ -858,14 +1146,20 @@ struct ContentView: View {
                                                        center.y + dy)) {
                             tile.resizable()
                                 .interpolation(.medium)
-                                .brightness(0.16)
-                                .contrast(1.3)
+                                .brightness(0.28)
+                                .contrast(1.15)
                                 .frame(width: size, height: size)
+                                // ZStack centres the tile, so the
+                                // offset is tile centre minus Wei's
+                                // pixel. The old "- size / 2" shifted
+                                // every tile half a window up-left:
+                                // the ring showed background and the
+                                // centre arrow was not on Wei (2.4).
                                 .offset(
-                                    x: (CGFloat(center.x + dx) -
-                                        (CGFloat(pixel.x) - 128)) * scale - size / 2,
-                                    y: (CGFloat(center.y + dy) -
-                                        (CGFloat(pixel.y) - 128)) * scale - size / 2)
+                                    x: (CGFloat(center.x + dx) + 128 -
+                                        CGFloat(pixel.x)) * scale,
+                                    y: (CGFloat(center.y + dy) + 128 -
+                                        CGFloat(pixel.y)) * scale)
                         }
                     }
                 }
@@ -953,7 +1247,8 @@ struct ContentView: View {
                         .font(.system(size: 32, weight: .black))
                         .foregroundStyle(.white)
                     Spacer()
-                    smallMenuButton(locDE(0x75D554FE, "ZURÜCK")) {
+                    smallMenuButton(locDE(0x75D554FE, "ZURÜCK"),
+                                    sound: .uiBack) {
                         showMap = false
                     }
                 }
@@ -967,15 +1262,18 @@ struct ContentView: View {
                             if let tile = uiImage(chipName(center.x + dx,
                                                            center.y + dy)) {
                                 tile.resizable()
-                                    .brightness(0.16)
-                                    .contrast(1.3)
+                                    .brightness(0.28)
+                                    .contrast(1.15)
                                     .frame(width: 256 * scale,
                                            height: 256 * scale)
+                                    // Same centre-relative offset
+                                    // as the minimap (tile centre
+                                    // minus Wei's pixel).
                                     .offset(
-                                        x: (CGFloat(center.x + dx) -
-                                            (CGFloat(pixel.x) - 384)) * scale - size / 2 + 128 * scale,
-                                        y: (CGFloat(center.y + dy) -
-                                            (CGFloat(pixel.y) - 384)) * scale - size / 2 + 128 * scale)
+                                        x: (CGFloat(center.x + dx) + 128 -
+                                            CGFloat(pixel.x)) * scale,
+                                        y: (CGFloat(center.y + dy) + 128 -
+                                            CGFloat(pixel.y)) * scale)
                             }
                         }
                     }

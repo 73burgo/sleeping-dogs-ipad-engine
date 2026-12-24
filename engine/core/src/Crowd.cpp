@@ -157,6 +157,34 @@ void Crowd::clearSegments() {
     }
 }
 
+void Crowd::beginSegmentReplace() {
+    segments_.clear();
+    segmentLength_.clear();
+    for (Ped& ped : peds_) {
+        if (!ped.active) {
+            continue;
+        }
+        ped.segment = -1;
+        if (ped.state == PedState::Walk ||
+            ped.state == PedState::Idle) {
+            // Rejoin picks the closest replacement segment on the
+            // next step; fleeing peds finish their panic first.
+            ped.state = PedState::Rejoin;
+            ped.stateTime = 0.0F;
+            ped.speed = 0.0F;
+        }
+    }
+}
+
+void Crowd::configure(float densityPer100m, float marketDensityBoost,
+                      float minSpawnDistance) {
+    config_.densityPer100m = std::clamp(densityPer100m, 0.0F, 30.0F);
+    config_.marketDensityBoost =
+        std::clamp(marketDensityBoost, 1.0F, 6.0F);
+    config_.minSpawnDistance =
+        std::clamp(minSpawnDistance, 4.0F, config_.spawnRadius);
+}
+
 int Crowd::addSegment(const Segment& segment) {
     const float len = dist(segment.a, segment.b);
     if (len < 1.0F) {
@@ -629,6 +657,17 @@ void sdie_crowd_reset(unsigned int seed, int maxPeds) {
     config.seed = seed;
     config.maxPeds = maxPeds;
     bridgeCrowd() = sdie::crowd::Crowd(config);
+}
+
+void sdie_crowd_configure(float densityPer100m,
+                          float marketDensityBoost,
+                          float minSpawnDistance) {
+    bridgeCrowd().configure(densityPer100m, marketDensityBoost,
+                            minSpawnDistance);
+}
+
+void sdie_crowd_begin_segments() {
+    bridgeCrowd().beginSegmentReplace();
 }
 
 int sdie_crowd_add_segment(float ax, float ay, float bx, float by,

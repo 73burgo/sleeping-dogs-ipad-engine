@@ -222,6 +222,101 @@ int main() {
                         "C bridge collision stops car");
     }
 
+    // Handling table (2.5.0, decoded from Global.big entry 421
+    // Vehicles-*Properties): class ordering must match the data
+    // (sports fastest/grippiest, truck slowest/heaviest, sedan
+    // near the 2.4.0 defaults), names map to classes, unknown
+    // names fall back to sedan.
+    {
+        const auto sedan = paramsForClass(VehicleClass::Sedan);
+        const auto sports = paramsForClass(VehicleClass::Sports);
+        const auto truck = paramsForClass(VehicleClass::Truck);
+        const auto limo = paramsForClass(VehicleClass::Limo);
+        const auto bike = paramsForClass(VehicleClass::Bike);
+        const auto scooter = paramsForClass(VehicleClass::Scooter);
+        passed &= check(sedan.massKg == 2000.0f &&
+                            truck.massKg == 8000.0f &&
+                            scooter.massKg == 450.0f,
+                        "decoded masses");
+        passed &= check(sports.topSpeed > sedan.topSpeed &&
+                            sedan.topSpeed > truck.topSpeed &&
+                            truck.topSpeed > 24.0f &&
+                            truck.topSpeed < 26.0f,
+                        "decoded top speeds (135/130/90 km/h)");
+        passed &= check(sports.engineAccel > sedan.engineAccel &&
+                            sedan.engineAccel > truck.engineAccel,
+                        "power index accel ordering");
+        passed &= check(sports.gripNormal > sedan.gripNormal &&
+                            sedan.gripNormal > 8.5f &&
+                            sedan.gripNormal < 9.5f,
+                        "friction grip, sedan = 2.4 feel");
+        passed &= check(sedan.brakeDecel > 13.0f &&
+                            sedan.brakeDecel < 17.0f &&
+                            truck.brakeDecel < sedan.brakeDecel,
+                        "brake torque ordering");
+        passed &= check(limo.massKg == 2800.0f &&
+                            limo.engineAccel < sedan.engineAccel,
+                        "limo heavier and slower than sedan");
+        passed &= check(bike.topSpeed > scooter.topSpeed &&
+                            bike.wheelBase < sedan.wheelBase,
+                        "bike vs scooter");
+        passed &= check(
+            classForVehicleName("LIMO01_MT00_BODY_A") ==
+                    VehicleClass::Limo &&
+                classForVehicleName("CUNGSAU01") ==
+                    VehicleClass::Truck &&
+                classForVehicleName("Blast") ==
+                    VehicleClass::Sports &&
+                classForVehicleName("CS750R01") ==
+                    VehicleClass::Bike &&
+                classForVehicleName("CopSUV") ==
+                    VehicleClass::Suv &&
+                classForVehicleName("625MHC01") ==
+                    VehicleClass::Sedan &&
+                classForVehicleName("unknown-thing") ==
+                    VehicleClass::Sedan,
+            "name to class mapping with sedan fallback");
+        // Every class drives sanely: reaches near its decoded top
+        // speed, never far beyond boost top speed.
+        for (int id = 0;
+             id < static_cast<int>(VehicleClass::Count); ++id) {
+            const auto p = paramsForClass(
+                static_cast<VehicleClass>(id));
+            State s;
+            Input in;
+            in.throttle = 1.0f;
+            const float dt = 1.0f / 60.0f;
+            StepResult r{};
+            for (int i = 0; i < 60 * 30; ++i) {
+                r = step(s, p, in, dt);
+                s.x += r.deltaX;
+                s.z += r.deltaZ;
+            }
+            passed &= check(r.speed > p.topSpeed - 3.0f &&
+                                r.speed <= p.topSpeed + 0.5f,
+                            "class settles near decoded top speed");
+        }
+        // C bridge class variants + name lookup.
+        passed &= check(sdie_vehicle_class_for_name("LIMO01") == 6 &&
+                            sdie_vehicle_class_for_name(nullptr) == 0,
+                        "C bridge class lookup");
+        passed &= check(sdie_vehicle_top_speed(4) > 24.0f &&
+                            sdie_vehicle_top_speed(4) < 26.0f &&
+                            sdie_vehicle_top_speed(99) ==
+                                sedan.topSpeed,
+                        "C bridge top speed, invalid = sedan");
+        float state[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float out[7] = {};
+        for (int i = 0; i < 60 * 20; ++i) {
+            sdie_vehicle_step_class(state, 1.0f / 60.0f, 1.0f,
+                                    0.0f, 0, 0, 4, out);
+            state[0] += out[0];
+            state[1] += out[1];
+        }
+        passed &= check(out[2] > 20.0f && out[2] < 26.0f,
+                        "C bridge truck capped at 90 km/h");
+    }
+
     if (passed) {
         std::cout << "VehiclePhysics tests passed\n";
         return 0;

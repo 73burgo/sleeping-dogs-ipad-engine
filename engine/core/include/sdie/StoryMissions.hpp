@@ -1,25 +1,50 @@
 #pragma once
 
-// StoryMissions 2.4.0: Act-1 mission chain after the first NIS
-// (VENDOR_EXTORTION) as a data structure: Vendor Extortion -> Amanda
-// -> Popstar lead (police case) -> Night Market Chase -> Mrs. Chu's
-// Revenge -> Club Bam Bam -> Meet the New Boss -> Uncle Po ->
-// Hotshot lead (police case). Every entry index, clip name, duration and frame count was
-// verified offline against the user's real AnimationNIS.big/.bix
-// (433 entries decoded, 0 errors; animation header = type 3, f32
-// duration, u32 tracks, frames ~= duration*30, blocks of <=256
-// frames) and every localization key against the real UI.big
-// (419 german_* tables, 18,615 UTF-8 strings, all chunks parse
-// exactly to their end). Scene markers (chunk 0xC762C801, entry 404)
-// give the world-space bounding-box center and camera-cut frames.
+// StoryMissions: twelve real Sleeping Dogs missions as data.
+// NO invented story: every mission, NIS scene, objective key and
+// unlock dependency below was verified 24.12.2026 offline against
+// the user's own files (full audit: docs/STORY-MISSIONS.md):
+//  - AnimationNIS.big/.bix (433 entries): NIS scene names, entry
+//    indices, clip names, durations/frames, light-rig/face
+//    entries, scene markers (entry 404, chunk 0xC762C801).
+//  - UI.big/.bix (419 german_* tables, 18,615 strings): title,
+//    description, objective and dialogue-table keys. Objectives
+//    here are a playable subset of each mission's real objective
+//    list (see below); every key resolves to the German string
+//    its comment claims.
+//  - Global.big entry 406 (283 QCMP-compressed metagame XML
+//    chunks): mission definitions (gameslice children in play
+//    order), objectives XML (real objective names/captions in
+//    order) and the dependency graph that defines the unlock
+//    order. The shipped graph (36 KB, incl. DLC/ambient items)
+//    gives, for these twelve: M_VE -> M_NMC -> C_PS (Popstar,
+//    interleaved: C_PS3 needs M_AM) -> M_AM -> M_BBC -> M_PB
+//    (Not Ping / Pendrew's Bugs) and C_R (Hotshot, interleaved:
+//    C_R4 needs M_WED) -> M_UP -> M_BTB -> M_WED -> M_MCR and
+//    M_TNB (both after C_R4, parallel to each other). Earlier
+//    chain orders in this file (Mrs. Chu / Meet the New Boss in
+//    Act 1, Amanda before Popstar) were inferred and WRONG.
+//    Alternate graphs in the same entry (demo chain, all-
+//    DISABLED graph, an older partial graph) were not used.
+//  - missions() storage order is stable (save-game mask bits)
+//    and is NOT play order; Mission::chainRank is a linear
+//    extension of the dependency graph and
+//    Mission::prerequisiteMask holds the in-set prerequisites.
+//    Prerequisites outside this table (M_GU, M_MB, M_CK1..3,
+//    M_SS, ...) are named in externalPrerequisites and are not
+//    enforced until those missions are added.
 //
 // No proprietary text or assets are stored here: objectives and
-// titles are u32 localization keys plus the german_* table name and
-// must be resolved at runtime from the user's own UI.big through
-// sdie::loc (Localization.hpp). The exact unlock order and the
-// objective order inside a mission live in the game's mission
-// scripts, which are not decoded yet; the chain order below follows
-// scene/table naming and story logic and is marked as inferred.
+// titles are u32 localization keys plus the german_* table name
+// and must be resolved at runtime from the user's own UI.big
+// through sdie::loc (Localization.hpp).
+//
+// ENGINE PLACEHOLDERS (invented, clearly marked, not original):
+// script-step radii, Defeat target counts, marker positions
+// (NIS marker centres reused as objective markers) and reward
+// amounts (kRewardsArePlaceholders). Real values live in the
+// undecoded Skookum gameslice bytecode / rewards-progression
+// property sets in Global.big.
 
 #include <cstddef>
 #include <cstdint>
@@ -39,9 +64,10 @@ struct NisScene {
     int faceEntry;           // entry of *_F / *_FACE clips, -1 if none
     float durationSeconds;   // verified clip duration (30 fps)
     int frames;              // verified frame count
-    int animClipCount;       // anim chunks in entryIndex with a
-                             // parseable animation header (incl.
-                             // camera/light; static props excluded)
+    int animClipCount;       // ALL anim chunks in entryIndex with
+                             // a parseable animation header (incl.
+                             // camera/light/props; re-verified
+                             // 24.12.2026, 19 counts corrected)
     const char* weiClip;     // full chunk name or nullptr (no Wei)
     const char* cameraClip;  // full chunk name or nullptr
     bool hasMarker;          // scene marker in entry 404
@@ -74,28 +100,40 @@ struct Mission {
     std::size_t objectiveCount;
     const DialogueTable* dialogueTables;
     std::size_t dialogueTableCount;
+    const char* gamesliceId; // metagame mission id, e.g. "M_VE",
+                             // "C_PS" (Popstar case), "C_R"
+    std::uint32_t prerequisiteMask; // bits over missions()
+                             // indices that must be completed
+                             // first (dependency graph, in-set)
+    const char* externalPrerequisites; // full dependency text,
+                             // incl. missions not in this table
+    int chainRank;           // 0-based rank in a linear extension
+                             // of the dependency graph (play
+                             // order; parallel missions such as
+                             // M_MCR/M_TNB rank arbitrarily)
 };
 
-// The full chain in inferred play order (see header note).
+// All missions in stable storage order (NOT play order; use
+// chainRank / prerequisiteMask for order).
 const Mission* missions(std::size_t& count);
 const Mission* findMission(const char* id);
-// Next mission in the chain, nullptr for the last / unknown id.
+// Next mission by chainRank, nullptr for the last / unknown id.
 const Mission* nextMission(const char* id);
 // Sum of NIS durations of a mission in seconds.
 float totalNisSeconds(const Mission& mission);
 // Structural self-check: unique ids, NIS_ scene names, positive
-// durations, frames ~= duration*30, nonzero objective keys.
+// durations, frames ~= duration*30, nonzero objective keys,
+// chainRank permutation, prerequisites ranked before dependents.
 bool validateChain();
 
 // ------------------------------------------------------------------
 // Mission scripting runtime (2.4.0). The data above says what the
 // missions are; this layer says how they play: an ordered objective
 // chain per mission with a HUD/minimap marker, a completion reward
-// and a versioned save state. Objective kinds/markers are derived
-// from the verified NIS scene markers and objective keys; exact
-// trigger volumes and reward amounts live in the game's undecoded
-// mission scripts, so radii/rewards here are engine design values
-// (marked as such), not claimed originals.
+// and a versioned save state. ENGINE PLACEHOLDERS: objective kinds,
+// step subset/order, marker positions (NIS centres reused), radii,
+// target counts and rewards are engine design values, not original
+// data (see top comment).
 
 enum class ObjectiveKind {
     Reach,   // go to the marker (follow / drive / enter)
@@ -123,6 +161,9 @@ struct Reward {
     int copXp = 0;
     int faceXp = 0;
 };
+// Reward amounts are invented placeholders until the rewards-
+// progression property sets in Global.big are decoded.
+inline constexpr bool kRewardsArePlaceholders = true;
 
 // Script steps for a mission (nullptr/0 for unknown id). Steps are
 // in play order and reference the mission's objective keys.
@@ -170,9 +211,10 @@ bool serializeSave(const SaveState& save, std::uint8_t* out,
 bool deserializeSave(const std::uint8_t* data, std::size_t size,
                      SaveState& out);
 
-// A mission is available when every earlier chain mission is
-// completed (police cases sit in the chain at their unlock point
-// and do not block the next triad mission once available).
+// A mission is available when its in-set prerequisites
+// (Mission::prerequisiteMask, from the real dependency graph)
+// are completed and it is not completed itself. External
+// prerequisites are documented but not enforced yet.
 bool isAvailable(const SaveState& save, int missionIndex);
 MissionState missionState(const SaveState& save, int missionIndex);
 // Starts a mission if available; fills progress. False otherwise.
