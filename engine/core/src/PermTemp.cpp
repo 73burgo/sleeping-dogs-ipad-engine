@@ -166,6 +166,7 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
     std::map<std::uint32_t, StreamInfo> streams;
     std::map<std::uint32_t, std::uint32_t> materialDiffuse; // material -> texture id
     std::map<std::uint32_t, std::vector<MaterialSlotInfo>> slotsByMaterial;
+    std::map<std::string, std::vector<std::string>> palettes;
     std::set<std::uint32_t> loadedTextureIds;
 
     std::size_t offset = 0;
@@ -275,6 +276,28 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
             }
         } else if (chunk.type == kSkeletonType) {
             ++result.skeletonChunks;
+            // BonePalette: fields [1, boneCount, 184, ...], bone
+            // names in 64-byte slots at dataOffset+192 (verified on
+            // WEI_HEAD / 18K_BRAWLERA01_SKIN_BODY palettes).
+            const auto v = fields(chunk, 2);
+            if (v.size() >= 2 && v[1] > 0 && v[1] <= 256) {
+                std::vector<std::string> names;
+                bool ok = true;
+                for (std::int32_t i = 0; i < v[1]; ++i) {
+                    const std::size_t slot =
+                        chunk.dataOffset + 192 + std::size_t(i) * 64;
+                    if (!rangeOk(slot, 64, chunk.offset + chunk.totalSize)) {
+                        ok = false;
+                        break;
+                    }
+                    const char* ptr =
+                        reinterpret_cast<const char*>(perm + slot);
+                    std::size_t len = 0;
+                    while (len < 64 && ptr[len] != '\0') ++len;
+                    names.emplace_back(ptr, len);
+                }
+                if (ok) palettes[chunk.name] = std::move(names);
+            }
         } else if (chunk.type == kMeshInfoType) {
             ++result.meshInfoChunks;
         } else if (chunk.type == kTextureType) {
@@ -720,6 +743,43 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                 result.errors.push_back("mesh index out of vertex range");
                 continue;
             }
+            // Skinning: skinned meshes carry UVs in field 23 and the
+            // bone stream in field 19 (stride 8: 4 u8 palette bone
+            // indices + 4 u8 weights summing to 255).
+            if (streams.count(uvStreamId23)) {
+                const auto boneIt = streams.find(uvStreamId19);
+                if (boneIt != streams.end() && boneIt->second.stride == 8 &&
+                    boneIt->second.count == vertexStream.count) {
+                    const auto paletteIt =
+                        palettes.find(chunk.name + ".BonePalette");
+                    const std::vector<std::string>* palette = nullptr;
+                    if (paletteIt != palettes.end()) {
+                        palette = &paletteIt->second;
+                    } else if (palettes.size() == 1) {
+                        palette = &palettes.begin()->second;
+                    }
+                    if (palette) {
+                        const std::uint8_t* src =
+                            perm + boneIt->second.dataOffset;
+                        bool skinOk = true;
+                        for (std::size_t i = 0; i < vertexCount && skinOk;
+                             ++i) {
+                            int weightSum = 0;
+                            for (int c = 0; c < 4; ++c) {
+                                if (src[i * 8 + c] >= palette->size())
+                                    skinOk = false;
+                                weightSum += src[i * 8 + 4 + c];
+                            }
+                            if (weightSum < 200 || weightSum > 255)
+                                skinOk = false;
+                        }
+                        if (skinOk) {
+                            mesh.paletteBoneNames = *palette;
+                            mesh.skinData.assign(src, src + vertexCount * 8);
+                        }
+                    }
+                }
+            }
             // Bounds + smooth-ish normals from triangles.
             mesh.boundsMin = mesh.vertices[0].position;
             mesh.boundsMax = mesh.vertices[0].position;
@@ -826,7 +886,7 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
 }
 
 // Blob layout (little-endian):
-//   char[4] "SDPT", u32 version=5 (separate perm/temp entries)
+//   char[4] "SDPT", u32 version=7 (v6 scenes, v7 skinning tail)
 //   u32 textureCount, u32 meshCount
 //   u32 textureDescriptors, u32 materialChunks, u32 streamChunks,
 //   u32 meshInfoChunks, u32 skeletonChunks, u32 chunkCount
@@ -857,7 +917,7 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
         out.insert(out.end(), bytes, bytes + n);
     };
     putBytes("SDPT", 4);
-    put32(6);
+    put32(7);
     put32(static_cast<std::uint32_t>(result.textures.size()));
     put32(static_cast<std::uint32_t>(result.meshes.size()));
     put32(static_cast<std::uint32_t>(result.textureDescriptors));
@@ -939,6 +999,18 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
             for (float v : instance.matrix) putFloat(v);
             for (float v : instance.box) putFloat(v);
         }
+    }
+    // v7: skinning tail, one record per mesh in mesh order:
+    // u32 paletteCount, per name u32 length + bytes,
+    // u32 skinByteCount, skin bytes (8 per vertex when present).
+    for (const auto& mesh : result.meshes) {
+        put32(static_cast<std::uint32_t>(mesh.paletteBoneNames.size()));
+        for (const auto& name : mesh.paletteBoneNames) {
+            put32(static_cast<std::uint32_t>(name.size()));
+            putBytes(name.data(), name.size());
+        }
+        put32(static_cast<std::uint32_t>(mesh.skinData.size()));
+        putBytes(mesh.skinData.data(), mesh.skinData.size());
     }
     return out;
 }

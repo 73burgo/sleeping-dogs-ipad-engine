@@ -4,6 +4,22 @@ import MetalKit
 import SwiftUI
 import simd
 
+// Havok animation bridge (engine/core/src/HavokAnim.cpp, 1.7.0).
+@_silgen_name("sdie_skeleton_bone_names")
+private func sdieSkeletonBoneNames(
+    _ chunk: UnsafePointer<UInt8>?, _ chunkSize: Int,
+    _ buffer: UnsafeMutablePointer<CChar>?, _ bufferCapacity: Int) -> Int32
+
+@_silgen_name("sdie_sample_skin_matrices")
+private func sdieSampleSkinMatrices(
+    _ skeletonChunk: UnsafePointer<UInt8>?, _ skeletonChunkSize: Int,
+    _ clipA: UnsafePointer<UInt8>?, _ clipASize: Int,
+    _ timeA: Float, _ loopA: Int32,
+    _ clipB: UnsafePointer<UInt8>?, _ clipBSize: Int,
+    _ timeB: Float, _ loopB: Int32, _ weightB: Float,
+    _ outMatrices: UnsafeMutablePointer<Float>?, _ maxBones: Int,
+    _ outRootDuration: UnsafeMutablePointer<Float>?) -> Int32
+
 /// Shared touch/controller input and HUD state for the playable test zone.
 final class PlayableInputModel: ObservableObject {
     @Published var joystick = CGVector.zero
@@ -38,6 +54,8 @@ struct PlayableGameView: UIViewRepresentable {
     let textures: [RealTexturePreview]
     var meshes: [RealMesh] = []
     var scenes: [SceneData] = []
+    var skeletonChunk: Data? = nil
+    var animationChunks: [String: Data] = [:]
     let input: PlayableInputModel
 
     func makeCoordinator() -> Coordinator { Coordinator(input: input) }
@@ -56,6 +74,8 @@ struct PlayableGameView: UIViewRepresentable {
         context.coordinator.setTextures(textures)
         context.coordinator.setMeshes(meshes)
         context.coordinator.setScenes(scenes)
+        context.coordinator.setAnimation(skeleton: skeletonChunk,
+                                         clips: animationChunks)
         return view
     }
 
@@ -63,6 +83,8 @@ struct PlayableGameView: UIViewRepresentable {
         context.coordinator.setTextures(textures)
         context.coordinator.setMeshes(meshes)
         context.coordinator.setScenes(scenes)
+        context.coordinator.setAnimation(skeleton: skeletonChunk,
+                                         clips: animationChunks)
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -118,6 +140,23 @@ struct PlayableGameView: UIViewRepresentable {
         private var grounded = true
         private var walkPhase: Float = 0
         private var moveSpeed: Float = 0
+        // Havok animation state (1.7.0): current clip + crossfade
+        // from the previous clip. Clips are in-place cycles (root
+        // stays at the origin, verified offline), so playback rate
+        // is matched to the player's ground speed instead of
+        // root-motion displacement.
+        private var skeletonChunk: Data?
+        private var animationChunks: [String: Data] = [:]
+        private var boneIndexByName: [String: Int] = [:]
+        private var paletteBoneCache: [String: [Int]] = [:]
+        private var animClip = "LOC_Stand_Idle"
+        private var animTime: Float = 0
+        private var animPrevClip: String?
+        private var animPrevTime: Float = 0
+        private var animBlend: Float = 1 // 0 = prev, 1 = current
+        private var hasHavokAnimation: Bool {
+            skeletonChunk != nil && animationChunks[animClip] != nil
+        }
         private var npcFlee: [Float] = [0, 0, 0, 0]
         private var npcFleeDir: [SIMD2<Float>] = Array(repeating: SIMD2(1, 0), count: 4)
         private var npcFleeOffset: [SIMD2<Float>] = Array(repeating: SIMD2(0, 0), count: 4)
@@ -709,6 +748,107 @@ struct PlayableGameView: UIViewRepresentable {
             return boxes
         }
 
+        func setAnimation(skeleton: Data?, clips: [String: Data]) {
+            guard skeleton != skeletonChunk || clips != animationChunks
+            else { return }
+            skeletonChunk = skeleton
+            animationChunks = clips
+            boneIndexByName = [:]
+            paletteBoneCache = [:]
+            guard let skeleton else { return }
+            var buffer = [CChar](repeating: 0, count: 16384)
+            let count = skeleton.withUnsafeBytes { bytes in
+                sdieSkeletonBoneNames(
+                    bytes.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                    bytes.count, &buffer, buffer.count)
+            }
+            guard count > 0 else { return }
+            let names = String(cString: buffer)
+                .split(separator: "\n").map(String.init)
+            for (index, name) in names.enumerated() {
+                boneIndexByName[name] = index
+            }
+        }
+
+        /// Nominal ground speed of each locomotion cycle; playback
+        /// rate scales so feet roughly match the player's speed.
+        private func clipRate(_ clip: String) -> Float {
+            switch clip {
+            case "LOC_Walk_FRT_CYC": return max(moveSpeed, 0.1) / 1.7
+            case "LOC_Jog_CYC": return max(moveSpeed, 0.1) / 3.6
+            case "LOC_Run_CYC": return max(moveSpeed, 0.1) / 6.5
+            default: return 1
+            }
+        }
+
+        private func advanceAnimation(dt: Float) {
+            guard skeletonChunk != nil else { return }
+            let punchAge = elapsed - punchTime
+            let desired: String
+            if punchAge >= 0 && punchAge < 0.8 &&
+                animationChunks["STR_LCombo01_L_Jab_Hi"] != nil {
+                desired = "STR_LCombo01_L_Jab_Hi"
+            } else if driving || moveSpeed < 0.15 {
+                desired = "LOC_Stand_Idle"
+            } else if moveSpeed < 2.6 {
+                desired = "LOC_Walk_FRT_CYC"
+            } else if moveSpeed < 5.6 {
+                desired = "LOC_Jog_CYC"
+            } else {
+                desired = "LOC_Run_CYC"
+            }
+            if desired != animClip && animationChunks[desired] != nil {
+                animPrevClip = animClip
+                animPrevTime = animTime
+                animClip = desired
+                // Jab starts at its first frame; locomotion keeps
+                // phase continuity through the crossfade.
+                animTime = desired == "STR_LCombo01_L_Jab_Hi" ? 0 : animTime
+                animBlend = 0
+            }
+            animTime += dt * clipRate(animClip)
+            animPrevTime += dt * clipRate(animPrevClip ?? animClip)
+            if animBlend < 1 {
+                animBlend = min(1, animBlend + dt / 0.22)
+                if animBlend >= 1 { animPrevClip = nil }
+            }
+        }
+
+        /// Per-bone skinning matrices (12 floats each) for the
+        /// current blended pose, or nil when animation data is
+        /// missing (procedural fallback then applies).
+        private func currentSkinMatrices() -> [Float]? {
+            guard let skeletonChunk,
+                  let clip = animationChunks[animClip] else { return nil }
+            let prevClip = animBlend < 1 ? animPrevClip : nil
+            let prevData = prevClip.flatMap { animationChunks[$0] }
+            var matrices = [Float](repeating: 0, count: 256 * 12)
+            var rootDuration = [Float](repeating: 0, count: 4)
+            let jab = animClip == "STR_LCombo01_L_Jab_Hi"
+            let count = skeletonChunk.withUnsafeBytes { skeletonBytes in
+                clip.withUnsafeBytes { clipBytes in
+                    (prevData ?? Data()).withUnsafeBytes { prevBytes in
+                        sdieSampleSkinMatrices(
+                            skeletonBytes.baseAddress?
+                                .assumingMemoryBound(to: UInt8.self),
+                            skeletonBytes.count,
+                            clipBytes.baseAddress?
+                                .assumingMemoryBound(to: UInt8.self),
+                            clipBytes.count,
+                            animTime, jab ? 0 : 1,
+                            prevData == nil ? nil : prevBytes.baseAddress?
+                                .assumingMemoryBound(to: UInt8.self),
+                            prevData?.count ?? 0,
+                            animPrevTime, 1,
+                            prevData == nil ? 0 : 1 - animBlend,
+                            &matrices, 256, &rootDuration)
+                    }
+                }
+            }
+            guard count > 0 else { return nil }
+            return Array(matrices.prefix(Int(count) * 12))
+        }
+
         private func npcPosition(_ index: Int) -> SIMD3<Float> {
             // Deterministic sidewalk loops.
             let speed: Float = 1.1 + Float(index) * 0.23
@@ -931,6 +1071,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
             wasInteractPressed = interact
             doorAngle += ((doorOpen ? Float.pi / 2 : 0) - doorAngle) * min(1, dt * 6)
+            advanceAnimation(dt: dt)
             input.playerPosition = player
         }
 
@@ -1022,7 +1163,8 @@ struct PlayableGameView: UIViewRepresentable {
         private func appendCharacter(
             groups: [[RealMesh]], groupIndex: Int, origin: SIMD3<Float>,
             facing: Float, phase: Float, amount: Float, punch: Float,
-            shirt: SIMD4<Float>, into batches: inout [Int: [Vertex]])
+            shirt: SIMD4<Float>, animated: Bool = false,
+            into batches: inout [Int: [Vertex]])
         {
             // Contact shadow.
             appendBox(Box(center: origin + SIMD3(0, 0.03, 0),
@@ -1087,6 +1229,29 @@ struct PlayableGameView: UIViewRepresentable {
                     let bodyGroup = bodyGroup(matching: "18K_BRAWLERA01")
                         ?? bodyGroup(matching: "18K_")
                         ?? bodyGroup(matching: "STREETWORKER")
+                    // Havok-animated Wei (1.7.0): body + head skinned
+                    // in one skeleton space, no T-pose, no procedural
+                    // swing/punch deformation.
+                    if animated, let bodyGroup,
+                       let matrices = currentSkinMatrices() {
+                        let bodyMeshes = singleVariant(bodyGroup).filter {
+                            $0.name.uppercased().contains("SKIN_BODY") &&
+                            !$0.skinData.isEmpty
+                        }
+                        let headMeshes = group.filter { !$0.skinData.isEmpty }
+                        if !bodyMeshes.isEmpty && !headMeshes.isEmpty {
+                            for mesh in bodyMeshes + headMeshes {
+                                appendSkinnedMesh(
+                                    mesh, matrices: matrices,
+                                    origin: origin, facing: facing,
+                                    tint: mesh.textureIndex >= 0
+                                        ? SIMD4(1.15, 1.15, 1.15, 1)
+                                        : shirt * 1.2,
+                                    into: &batches)
+                            }
+                            return
+                        }
+                    }
                     if let bodyGroup {
                         for mesh in singleVariant(bodyGroup) where
                             mesh.name.uppercased().contains("SKIN_BODY") {
@@ -1237,7 +1402,8 @@ struct PlayableGameView: UIViewRepresentable {
                                 facing: facing, phase: walkPhase,
                                 amount: min(1, moveSpeed / 5),
                                 punch: elapsed - punchTime,
-                                shirt: SIMD4(0.92, 0.9, 0.86, 1), into: &batches)
+                                shirt: SIMD4(0.92, 0.9, 0.86, 1),
+                                animated: true, into: &batches)
             }
             // NPCs: other real character groups, fleeing when scared.
             let npcShirts: [SIMD4<Float>] = [
@@ -1263,9 +1429,10 @@ struct PlayableGameView: UIViewRepresentable {
                 appendCar(center: driveCar, yaw: driveYaw,
                           color: SIMD4(0.3, 0.4, 0.55, 1), into: &batches)
             }
-            // Punch arm swing.
+            // Punch arm swing (fallback only; with Havok animation
+            // the real jab clip moves Wei's arm).
             let punchPhase = elapsed - punchTime
-            if punchPhase >= 0 && punchPhase < 0.35 {
+            if !hasHavokAnimation && punchPhase >= 0 && punchPhase < 0.35 {
                 let reach = sin(punchPhase / 0.35 * Float.pi) * 0.9
                 let forward = SIMD3<Float>(sin(facing), 0, cos(facing))
                 appendBox(Box(center: player + SIMD3(0, 1.35, 0) + forward * (0.5 + reach),
@@ -1591,6 +1758,130 @@ struct PlayableGameView: UIViewRepresentable {
                 }
                 if triangle.count == 3 {
                     batches[textureIndex, default: []].append(contentsOf: triangle)
+                    triangle.removeAll(keepingCapacity: true)
+                }
+            }
+        }
+
+        /// CPU skinning for the Havok-animated player (1.7.0).
+        /// Mesh authoring space is skeleton reference space / 4
+        /// (verified offline); matrices map skeleton meters to
+        /// animated world (x forward, y left, z up), which remaps
+        /// to render space as (y, z, x) - left +x, up +y, forward
+        /// +z, matching appendRealMesh - before facing rotation.
+        private func appendSkinnedMesh(
+            _ mesh: RealMesh, matrices: [Float], origin: SIMD3<Float>,
+            facing: Float, tint: SIMD4<Float>,
+            into batches: inout [Int: [Vertex]])
+        {
+            let vertexCount = mesh.vertexCount
+            guard vertexCount > 0,
+                  mesh.skinData.count >= vertexCount * 8,
+                  !mesh.paletteBoneNames.isEmpty else { return }
+            let cacheKey = "\(mesh.archivePath)#\(mesh.entryIndex)#\(mesh.name)"
+            let paletteBones: [Int]
+            if let cached = paletteBoneCache[cacheKey] {
+                paletteBones = cached
+            } else {
+                paletteBones = mesh.paletteBoneNames.map {
+                    boneIndexByName[$0] ?? -1
+                }
+                paletteBoneCache[cacheKey] = paletteBones
+            }
+            let boneCount = matrices.count / 12
+            let textureIndex = mappedTextureValid(mesh.textureIndex)
+                ? mesh.textureIndex
+                : namedTexture(["WEI_ARMS_D", "T_TSHIRT_UFG_D", "WEI_HEAD_D"],
+                               procedural: "plaster")
+            var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
+            _ = floats.withUnsafeMutableBytes { destination in
+                mesh.vertexData.copyBytes(to: destination)
+            }
+            guard floats.count >= vertexCount * 8 else { return }
+            let skin = [UInt8](mesh.skinData)
+            let cosF = cos(facing)
+            let sinF = sin(facing)
+            var positions: [SIMD3<Float>] = []
+            var normals: [SIMD3<Float>] = []
+            positions.reserveCapacity(vertexCount)
+            normals.reserveCapacity(vertexCount)
+            for vertex in 0..<vertexCount {
+                let base = vertex * 8
+                let point = SIMD3<Float>(floats[base], floats[base + 1],
+                                         floats[base + 2]) * 4
+                let normal = SIMD3<Float>(floats[base + 5], floats[base + 6],
+                                          floats[base + 7])
+                var skinned = SIMD3<Float>(0, 0, 0)
+                var skinnedNormal = SIMD3<Float>(0, 0, 0)
+                var weightSum: Float = 0
+                for influence in 0..<4 {
+                    let paletteIndex = Int(skin[vertex * 8 + influence])
+                    let weight = Float(skin[vertex * 8 + 4 + influence]) / 255
+                    guard weight > 0, paletteIndex < paletteBones.count
+                    else { continue }
+                    let bone = paletteBones[paletteIndex]
+                    guard bone >= 0, bone < boneCount else { continue }
+                    let m = bone * 12
+                    skinned += weight * SIMD3<Float>(
+                        matrices[m] * point.x + matrices[m + 1] * point.y +
+                            matrices[m + 2] * point.z + matrices[m + 3],
+                        matrices[m + 4] * point.x + matrices[m + 5] * point.y +
+                            matrices[m + 6] * point.z + matrices[m + 7],
+                        matrices[m + 8] * point.x + matrices[m + 9] * point.y +
+                            matrices[m + 10] * point.z + matrices[m + 11])
+                    skinnedNormal += weight * SIMD3<Float>(
+                        matrices[m] * normal.x + matrices[m + 1] * normal.y +
+                            matrices[m + 2] * normal.z,
+                        matrices[m + 4] * normal.x + matrices[m + 5] * normal.y +
+                            matrices[m + 6] * normal.z,
+                        matrices[m + 8] * normal.x + matrices[m + 9] * normal.y +
+                            matrices[m + 10] * normal.z)
+                    weightSum += weight
+                }
+                if weightSum > 0.001 {
+                    skinned /= weightSum
+                    skinnedNormal /= weightSum
+                } else {
+                    skinned = point
+                    skinnedNormal = normal
+                }
+                // Animated world (x fwd, y left, z up) -> render
+                // (x right, y up, z fwd), then facing rotation.
+                let local = SIMD3<Float>(skinned.y, skinned.z, skinned.x)
+                let rotated = SIMD3<Float>(
+                    local.x * cosF + local.z * sinF, local.y,
+                    -local.x * sinF + local.z * cosF)
+                positions.append(origin + rotated)
+                let localNormal = SIMD3<Float>(skinnedNormal.y,
+                                               skinnedNormal.z,
+                                               skinnedNormal.x)
+                let rotatedNormal = SIMD3<Float>(
+                    localNormal.x * cosF + localNormal.z * sinF,
+                    localNormal.y,
+                    -localNormal.x * sinF + localNormal.z * cosF)
+                let length = simd_length(rotatedNormal)
+                normals.append(length > 0.001
+                    ? rotatedNormal / length : SIMD3(0, 1, 0))
+            }
+            var triangle: [Vertex] = []
+            triangle.reserveCapacity(3)
+            for index in mesh.indices {
+                let vertex = Int(index)
+                guard vertex >= 0, vertex < vertexCount else {
+                    triangle.removeAll()
+                    continue
+                }
+                let position = positions[vertex]
+                let normal = normals[vertex]
+                triangle.append(Vertex(
+                    px: position.x, py: position.y, pz: position.z,
+                    nx: normal.x, ny: normal.y, nz: normal.z,
+                    u: floats[vertex * 8 + 3],
+                    v: 1 - floats[vertex * 8 + 4],
+                    r: tint.x, g: tint.y, b: tint.z, a: 1))
+                if triangle.count == 3 {
+                    batches[textureIndex, default: []]
+                        .append(contentsOf: triangle)
                     triangle.removeAll(keepingCapacity: true)
                 }
             }

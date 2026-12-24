@@ -51,6 +51,13 @@ struct PermMesh {
     std::int32_t textureIndex = -1; // index into PermTempResult::textures
     std::vector<PermVertex> vertices;
     std::vector<std::uint32_t> indices;
+    // Skinning (verified 24.12.2026 on WEI_HEAD / 18K body): the
+    // field-19 stream is stride 8 = 4 u8 palette bone indices + 4 u8
+    // weights (sum 255); palette bone names come from the entry's
+    // BonePalette chunk (0x982456DB, 64-byte name slots). Empty for
+    // rigid meshes. skinData holds 8 bytes per vertex when present.
+    std::vector<std::string> paletteBoneNames;
+    std::vector<std::uint8_t> skinData;
     std::array<float, 3> boundsMin{};
     std::array<float, 3> boundsMax{};
 };

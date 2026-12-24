@@ -35,6 +35,8 @@ struct ContentView: View {
             PlayableGameView(textures: gameDataImporter.realTextures,
                              meshes: gameDataImporter.extractionStats.realMeshes,
                              scenes: gameDataImporter.extractionStats.scenes,
+                             skeletonChunk: gameDataImporter.extractionStats.skeletonChunk,
+                             animationChunks: gameDataImporter.extractionStats.animationChunks,
                              input: input)
                 .ignoresSafeArea()
                 .gesture(cameraDragGesture)

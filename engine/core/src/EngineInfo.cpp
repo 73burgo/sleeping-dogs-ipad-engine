@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "1.6.1";
+    return "1.7.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 15: Night Market slice, original scene placement";
+    return "Milestone 16: Havok animation, Wei idle/walk/jog/run/jab";
 }
 
 } // namespace sdie

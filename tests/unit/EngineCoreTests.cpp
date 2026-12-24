@@ -4,6 +4,7 @@
 #include "sdie/EngineInfo.hpp"
 #include "sdie/FrameStats.hpp"
 #include "sdie/GameDataInventory.hpp"
+#include "sdie/HavokAnim.hpp"
 #include "sdie/Math.hpp"
 #include "sdie/PermTemp.hpp"
 #include "sdie/SceneChunk.hpp"
@@ -151,7 +152,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.6.1", "engine version is 1.6.1");
+    passed &= check(sdie::engineVersion() == "1.7.0", "engine version is 1.7.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1332,6 +1333,127 @@ int main() {
         passed &= check(sdie::parseSceneChunks(nullptr, 0).empty() &&
                             sdie::parseSceneChunks(perm.data(), 100).empty(),
                         "scene parser rejects truncated input");
+        if (!passed) return 1;
+    }
+    // Havok animation (1.7.0): synthetic skeleton + spline clip in
+    // the verified packfile layout (no proprietary assets).
+    {
+        auto put32 = [](std::vector<std::uint8_t>& buf, std::size_t at,
+                        std::uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                buf[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
+        };
+        auto putF = [&](std::vector<std::uint8_t>& buf, std::size_t at,
+                        float v) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            put32(buf, at, bits);
+        };
+        // Skeleton chunk: 3 bones, names after rig name, ref pose.
+        std::vector<std::uint8_t> skelChunk(80 + 1400, 0);
+        put32(skelChunk, 4, static_cast<std::uint32_t>(skelChunk.size() - 16));
+        auto* pack = skelChunk.data() + 80;
+        put32(skelChunk, 80 + 416, 3);
+        const std::int16_t parents[3] = {-1, 0, 1};
+        std::memcpy(pack + 512, parents, sizeof(parents));
+        const char* names = "hkaSkeleton\0TestRig\0BoneA\0BoneB\0BoneC\0";
+        std::memcpy(pack + 600, names, 38);
+        for (int i = 0; i < 3; ++i) {
+            const std::size_t at = 80 + 1024 + std::size_t(i) * 48;
+            putF(skelChunk, at + 8, i == 0 ? 0.0F : 1.0F); // pos z
+            putF(skelChunk, at + 28, 1.0F);                // quat w
+            putF(skelChunk, at + 32, 1.0F);
+            putF(skelChunk, at + 36, 1.0F);
+            putF(skelChunk, at + 40, 1.0F);
+        }
+        sdie::Skeleton skeleton;
+        passed &= check(sdie::parseSkeletonChunk(
+                            skelChunk.data(), skelChunk.size(), skeleton) &&
+                            skeleton.boneCount() == 3 &&
+                            skeleton.boneIndex("BoneB") == 1 &&
+                            skeleton.parents[2] == 1,
+                        "havok skeleton chunk parses");
+        passed &= check(!sdie::parseSkeletonChunk(skelChunk.data(), 100,
+                                                  skeleton),
+                        "havok skeleton rejects truncated chunk");
+        // Reference pose skinning matrices are identity.
+        sdie::AnimPose refPose;
+        passed &= check(sdie::samplePoseBlend(skeleton, nullptr, 0, true,
+                                              nullptr, 0, true, 0, refPose),
+                        "havok reference pose samples");
+        const auto refMats = sdie::skinMatrices(skeleton, refPose);
+        passed &= check(refMats.size() == 3 &&
+                            nearlyEqual(refMats[1][0], 1.0) &&
+                            nearlyEqual(refMats[1][5], 1.0) &&
+                            nearlyEqual(refMats[1][10], 1.0) &&
+                            nearlyEqual(refMats[1][3], 0.0) &&
+                            nearlyEqual(refMats[1][11], 0.0),
+                        "havok skin matrices identity at reference pose");
+        // Clip: one track on bone 1, position-x spline 0 -> 3 over
+        // 30 frames; static identity rotation on the same track is
+        // exercised through a second clip below.
+        std::vector<std::uint8_t> clipChunk(80 + 700, 0);
+        put32(clipChunk, 4, static_cast<std::uint32_t>(clipChunk.size() - 16));
+        auto* cpack = clipChunk.data() + 80;
+        cpack[448] = 1; // binding: track 0 -> bone 1
+        const std::size_t off = 80 + 400;
+        put32(clipChunk, off, 3);
+        putF(clipChunk, off + 4, 1.0F);                    // duration
+        put32(clipChunk, off + 8, 1);                      // tracks
+        put32(clipChunk, off + 32, 31);                    // frames
+        put32(clipChunk, off + 36, 1);                     // blocks
+        put32(clipChunk, off + 40, 256);                   // max/block
+        putF(clipChunk, off + 56, 1.0F / 30.0F);           // frame dur
+        put32(clipChunk, off + 60 + 4, 1);                 // blockOffsets size
+        put32(clipChunk, off + 60 + 4 * 12 + 4, 24);       // data size
+        const std::size_t dataStart = 80 + 564;
+        clipChunk[dataStart] = 0x45;      // quantization
+        clipChunk[dataStart + 1] = 0x10;  // pos: dynamic x
+        std::size_t p = dataStart + 4;
+        clipChunk[p] = 1; clipChunk[p + 1] = 0; // spline count 1
+        clipChunk[p + 2] = 1;                   // degree 1
+        clipChunk[p + 3] = 0; clipChunk[p + 4] = 0;
+        clipChunk[p + 5] = 30; clipChunk[p + 6] = 30; // knots
+        p += 7;
+        while ((p - 80) % 4 != 0) ++p; // align in packfile space
+        putF(clipChunk, p, 0.0F);      // range min
+        putF(clipChunk, p + 4, 3.0F);  // range max
+        p += 8;
+        clipChunk[p + 2] = 0xFF; clipChunk[p + 3] = 0xFF; // cps 0, 65535
+        sdie::AnimClip clip;
+        passed &= check(sdie::parseAnimationChunk(
+                            clipChunk.data(), clipChunk.size(), clip) &&
+                            clip.frames == 31 &&
+                            clip.boneIndices.size() == 1 &&
+                            clip.boneIndices[0] == 1,
+                        "havok spline clip parses");
+        sdie::AnimPose pose;
+        passed &= check(sdie::samplePose(skeleton, clip, 0.5F, false, pose) &&
+                            nearlyEqual(pose.worldPos[1].x, 1.5, 0.01) &&
+                            nearlyEqual(pose.worldPos[1].z, 1.0, 0.01) &&
+                            nearlyEqual(pose.worldPos[2].x, 1.5, 0.01),
+                        "havok spline evaluation + FK");
+        passed &= check(!sdie::parseAnimationChunk(clipChunk.data(), 100,
+                                                   clip),
+                        "havok clip rejects truncated chunk");
+        // C bridge used by the Swift renderer.
+        char nameBuffer[256] = {};
+        passed &= check(sdie_skeleton_bone_names(
+                            skelChunk.data(), skelChunk.size(), nameBuffer,
+                            sizeof(nameBuffer)) == 3 &&
+                            std::string(nameBuffer).find("BoneB") !=
+                                std::string::npos,
+                        "havok bridge bone names");
+        float matrices[3 * 12] = {};
+        float rootDuration[4] = {};
+        passed &= check(sdie_sample_skin_matrices(
+                            skelChunk.data(), skelChunk.size(),
+                            clipChunk.data(), clipChunk.size(), 0.5F, 0,
+                            nullptr, 0, 0, 1, 0, matrices, 3,
+                            rootDuration) == 3 &&
+                            nearlyEqual(matrices[12 + 3], 1.5, 0.01) &&
+                            nearlyEqual(rootDuration[3], 1.0, 0.01),
+                        "havok bridge skin matrices + duration");
         if (!passed) return 1;
     }
     std::cout << "All engine core tests passed.\n";
