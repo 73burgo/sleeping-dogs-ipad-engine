@@ -50,10 +50,10 @@ struct CatalogEntry {
 
 struct EntryStreamingBudget {
     StreamingBudget scenes{};       // active-cell planner (1.8.0)
-    float prefetchRadius = 340.0F;  // decode entries ahead of arrival
-    float evictRadius = 520.0F;     // keep resident until this far
-    int maxResidentEntries = 176;   // decoded-entry residency cap
-    int maxLoadsPerPlan = 28;       // decode queue slice per replan
+    float prefetchRadius = 470.0F;  // decode entries ahead of arrival
+    float evictRadius = 660.0F;     // keep resident until this far
+    int maxResidentEntries = 280;   // decoded-entry residency cap
+    int maxLoadsPerPlan = 44;       // decode queue slice per replan
 };
 struct EntryStreamingPlan {
     // LOD per catalog scene (0 near, 1 medium, 2 far, 3 culled).

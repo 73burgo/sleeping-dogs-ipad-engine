@@ -156,7 +156,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "2.2.0", "engine version is 2.2.0");
+    passed &= check(sdie::engineVersion() == "2.3.0", "engine version is 2.3.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -264,19 +264,21 @@ int main() {
                         atMarket.entries[2].lod == sdie::LevelOfDetail::Culled &&
                         atMarket.entries[3].lod == sdie::LevelOfDetail::Culled,
                         "far districts culled at Night Market");
-        // Hysteresis: 250 m outside the bbox keeps a loaded scene,
-        // but does not load a fresh one (load 220 < 250 < unload 300).
+        // Hysteresis: 390 m outside the bbox keeps a loaded scene,
+        // but does not load a fresh one (load 340 < 390 < unload 440;
+        // radii raised in 2.3.0 when instancing replaced the
+        // density-killing render budget).
         const std::vector<sdie::SceneCell> one = {city[0]};
-        const auto kept = sdie::planSceneStreaming(one, {true}, 1039, 123);
+        const auto kept = sdie::planSceneStreaming(one, {true}, 1039, 263);
         passed &= check(kept.entries[0].lod == sdie::LevelOfDetail::Far &&
                         !kept.entries[0].unload,
-                        "hysteresis keeps loaded scene at 250 m");
-        const auto fresh = sdie::planSceneStreaming(one, {false}, 1039, 123);
+                        "hysteresis keeps loaded scene at 390 m");
+        const auto fresh = sdie::planSceneStreaming(one, {false}, 1039, 263);
         passed &= check(fresh.entries[0].lod == sdie::LevelOfDetail::Culled,
-                        "fresh scene does not load at 250 m");
-        const auto dropped = sdie::planSceneStreaming(one, {true}, 1039, 300);
+                        "fresh scene does not load at 390 m");
+        const auto dropped = sdie::planSceneStreaming(one, {true}, 1039, 400);
         passed &= check(dropped.entries[0].unload,
-                        "scene unloads beyond 300 m");
+                        "scene unloads beyond 440 m");
         // Budget: nearest scenes win, the rest stay culled.
         sdie::StreamingBudget tight;
         tight.maxActiveInstances = 3000;
@@ -437,10 +439,11 @@ int main() {
                                   atKennedy.loadEntries.end(),
                                   4317) != atKennedy.loadEntries.end(),
                         "entry plan swaps districts across the city");
-        // Prefetch: 300 m outside Central loads its entries before
-        // the cell itself activates (load radius 220 m).
+        // Prefetch: 400 m outside Central loads its entries before
+        // the cell itself activates (load radius 340 m, prefetch
+        // radius 470 m).
         const auto approaching = sdie::planEntryStreaming(
-            catalog, meshEntry, none, {}, 76, 63);
+            catalog, meshEntry, none, {}, 76, -37);
         passed &= check(approaching.lod[1] ==
                             sdie::LevelOfDetail::Culled &&
                         std::find(approaching.loadEntries.begin(),
@@ -454,6 +457,36 @@ int main() {
             catalog, meshEntry, none, {}, 1039, -240, cappedBudget);
         passed &= check(cappedPlan.loadEntries.size() == 2,
                         "entry plan caps loads per plan");
+        // __NIGHT/__FESTIVAL variants of an existing base scene
+        // never activate or prefetch (they double-place props and
+        // starved real cells at the Night Market spawn); a
+        // variant without a base scene still streams.
+        const std::vector<sdie::CatalogScene> variantCatalog = {
+            catalogScene("NP_NIGHTMARKET_04", 1496, 959, -342, 1170,
+                         -127, 2508, {11}),
+            catalogScene("NP_NIGHTMARKET_04__NIGHT", 1052, 959, -342,
+                         1170, -127, 2508, {11}),
+            catalogScene("NP_NIGHTMARKET_04__FESTIVAL", 3147, 959,
+                         -342, 1170, -127, 2622, {11}),
+            catalogScene("CELL_999__NIGHT", 777, 959, -342, 1170,
+                         -127, 100, {11}),
+        };
+        const auto variantPlan = sdie::planEntryStreaming(
+            variantCatalog, meshEntry,
+            std::vector<bool>(variantCatalog.size(), false), {},
+            1039, -240);
+        passed &= check(
+            variantPlan.lod[0] == sdie::LevelOfDetail::Near &&
+            variantPlan.lod[1] == sdie::LevelOfDetail::Culled &&
+            variantPlan.lod[2] == sdie::LevelOfDetail::Culled &&
+            variantPlan.lod[3] == sdie::LevelOfDetail::Near &&
+            std::find(variantPlan.loadEntries.begin(),
+                      variantPlan.loadEntries.end(),
+                      1052) == variantPlan.loadEntries.end() &&
+            std::find(variantPlan.loadEntries.begin(),
+                      variantPlan.loadEntries.end(),
+                      3147) == variantPlan.loadEntries.end(),
+            "entry plan excludes night/festival variants");
     }
 
     passed &= check(sdie::classifyGameDataPath("sdhdship.exe") == sdie::GameDataCategory::ExecutableOrLibrary,
@@ -1712,7 +1745,7 @@ int main() {
                         "ground height from AABB top");
     }
 
-    // Combat AI (2.2.0): approach -> circle -> telegraph (counter
+    // Combat AI (2.3.0): approach -> circle -> telegraph (counter
     // window) -> strike damages Wei -> recover; hits stun; KO ends.
     {
         using namespace sdie::combat;

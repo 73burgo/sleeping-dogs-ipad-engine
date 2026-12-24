@@ -139,6 +139,35 @@ EntryStreamingPlan planEntryStreaming(
     float playerX, float playerY, const EntryStreamingBudget& budget) {
     EntryStreamingPlan plan;
     plan.lod.assign(catalog.size(), LevelOfDetail::Culled);
+    // Day/night/festival variants of one placement set
+    // (NP_NIGHTMARKET_04 + __NIGHT + __FESTIVAL, verified offline
+    // on Game.big): streaming all of them double-places props and
+    // ate 12 of 28 active-scene slots / 14,674 instances at the
+    // Night Market spawn, starving real neighbouring cells. A
+    // variant whose base scene exists never activates or
+    // prefetches; night lighting comes from the emissive-sign
+    // shader path on the base placement.
+    std::unordered_set<std::string> baseNames;
+    for (const auto& scene : catalog) {
+        const std::string& name = scene.name;
+        auto endsWith = [&name](const char* suffix) {
+            const std::size_t n = std::strlen(suffix);
+            return name.size() >= n &&
+                   name.compare(name.size() - n, n, suffix) == 0;
+        };
+        if (!endsWith("__NIGHT") && !endsWith("__FESTIVAL"))
+            baseNames.insert(name);
+    }
+    auto isVariant = [&baseNames](const std::string& name) {
+        for (const char* suffix : {"__NIGHT", "__FESTIVAL"}) {
+            const std::size_t n = std::strlen(suffix);
+            if (name.size() > n &&
+                name.compare(name.size() - n, n, suffix) == 0 &&
+                baseNames.count(name.substr(0, name.size() - n)))
+                return true;
+        }
+        return false;
+    };
     std::vector<SceneCell> cells(catalog.size());
     std::vector<float> distances(catalog.size(), 0.0F);
     for (std::size_t i = 0; i < catalog.size(); ++i) {
@@ -147,9 +176,16 @@ EntryStreamingPlan planEntryStreaming(
             cells[i].bbox[k] = catalog[i].worldBBox[std::size_t(k)];
         cells[i].instanceCount =
             static_cast<int>(catalog[i].instanceCount);
-        distances[i] = sentinelBBox(catalog[i].worldBBox)
-            ? std::numeric_limits<float>::max()
-            : bboxDistance(catalog[i].worldBBox, playerX, playerY);
+        if (isVariant(catalog[i].name)) {
+            // Park the bbox far away: planner culls it, prefetch
+            // skips it, residency evicts its entries.
+            for (int k = 0; k < 6; ++k) cells[i].bbox[k] = 1.0e7F;
+            distances[i] = std::numeric_limits<float>::max();
+        } else {
+            distances[i] = sentinelBBox(catalog[i].worldBBox)
+                ? std::numeric_limits<float>::max()
+                : bboxDistance(catalog[i].worldBBox, playerX, playerY);
+        }
     }
     const StreamingPlan scenePlan =
         planSceneStreaming(cells, wasActive, playerX, playerY,

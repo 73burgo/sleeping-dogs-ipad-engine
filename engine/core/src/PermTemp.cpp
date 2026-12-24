@@ -698,13 +698,33 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                 const auto boneIt = streams.find(uvStreamId19);
                 if (boneIt != streams.end() && boneIt->second.stride == 8 &&
                     boneIt->second.count == vertexStream.count) {
-                    const auto paletteIt =
-                        palettes.find(chunk.name + ".BonePalette");
+                    const std::string expectedPalette =
+                        chunk.name + ".BonePalette";
+                    const auto paletteIt = palettes.find(expectedPalette);
                     const std::vector<std::string>* palette = nullptr;
                     if (paletteIt != palettes.end()) {
                         palette = &paletteIt->second;
-                    } else if (palettes.size() == 1) {
-                        palette = &palettes.begin()->second;
+                    } else {
+                        // Resource names are truncated to the 36-byte
+                        // name field, so long mesh names lose the tail
+                        // of ".BonePalette" (AS_SECURITYGUARD_..._MT00.B,
+                        // AM_B_014_..._MT00.BonePalet). Exact lookup
+                        // dropped skinning for every long-named NPC
+                        // body/head (2.3.0 offline-verified: skinned
+                        // character meshes 110 -> 173). The truncated
+                        // palette name is a prefix of the expected name
+                        // and still contains the full mesh name + '.',
+                        // so MT00/A/B/C variants stay unambiguous.
+                        for (const auto& [paletteName, names] : palettes) {
+                            if (paletteName.rfind(chunk.name + ".", 0) == 0 ||
+                                expectedPalette.rfind(paletteName, 0) == 0) {
+                                palette = &names;
+                                break;
+                            }
+                        }
+                        if (!palette && palettes.size() == 1) {
+                            palette = &palettes.begin()->second;
+                        }
                     }
                     if (palette) {
                         const std::uint8_t* src =

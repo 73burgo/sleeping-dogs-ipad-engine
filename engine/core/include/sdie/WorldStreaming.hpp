@@ -60,12 +60,20 @@ struct SceneCell {
 };
 
 struct StreamingBudget {
-    float loadRadius = 220.0F;    // bbox distance: start loading
-    float unloadRadius = 300.0F;  // hysteresis: unload beyond this
-    float nearRadius = 110.0F;    // full detail
-    float mediumRadius = 200.0F;  // skip small props
-    int maxActiveScenes = 10;
-    int maxActiveInstances = 14000;
+    // 2.3.0 density restore: the 2.2 caps (10 scenes / 14k
+    // instances / 220 m) plus the renderer's 480k-index budget
+    // kept only ~5% of the placed city (offline simulation at all
+    // six district spawns: 370-568 of 4.8-10.6k instances), which
+    // Burhan saw as empty grey slabs and lines. The renderer now
+    // GPU-instances every placed instance with distance-ring LOD
+    // and sector frustum culling (~0.8-1.3M tris in frustum at the
+    // spawns), so the planner only bounds residency, not density.
+    float loadRadius = 340.0F;    // bbox distance: start loading
+    float unloadRadius = 440.0F;  // hysteresis: unload beyond this
+    float nearRadius = 180.0F;    // full detail
+    float mediumRadius = 300.0F;  // skip small props
+    int maxActiveScenes = 28;
+    int maxActiveInstances = 70000;
 };
 
 struct ScenePlanEntry {

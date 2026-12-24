@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SleepingDogsIPadEngine
-    VERSION 2.2.0
+    VERSION 2.3.0
     DESCRIPTION "Native iPadOS C++ and Metal engine research project"
     LANGUAGES C CXX
 )
@@ -20,6 +20,7 @@ endif()
 include(cmake/compiler-warnings.cmake)
 
 add_library(sdie_core STATIC
+    engine/core/src/AudioPlayback.cpp
     engine/core/src/ChunkTree.cpp
     engine/core/src/Collision.cpp
     engine/core/src/CityCatalog.cpp
@@ -37,6 +38,8 @@ add_library(sdie_core STATIC
     engine/core/src/ResourceSignature.cpp
     engine/core/src/RoadNetwork.cpp
     engine/core/src/SceneChunk.cpp
+    engine/core/src/StoryMissions.cpp
+    engine/core/src/WwiseAudio.cpp
     engine/core/src/WorldStreaming.cpp
 )
 
@@ -46,6 +49,7 @@ target_include_directories(sdie_core
 )
 
 target_compile_features(sdie_core PUBLIC cxx_std_20)
+set_source_files_properties(engine/core/src/AudioPlayback.cpp PROPERTIES COMPILE_OPTIONS "-Wno-unused-function;-Wno-sign-conversion;-Wno-conversion")
 sdie_enable_warnings(sdie_core)
 
 if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -54,11 +58,19 @@ if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     add_executable(sdie_core_tests
         tests/unit/EngineCoreTests.cpp
     )
-
     target_link_libraries(sdie_core_tests PRIVATE sdie_core)
     sdie_enable_warnings(sdie_core_tests)
-
     add_test(NAME sdie_core_tests COMMAND sdie_core_tests)
+
+    add_executable(sdie_story_tests tests/unit/StoryMissionsTests.cpp)
+    target_link_libraries(sdie_story_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_story_tests)
+    add_test(NAME sdie_story_tests COMMAND sdie_story_tests)
+
+    add_executable(sdie_wwise_tests tests/unit/WwiseAudioTests.cpp)
+    target_link_libraries(sdie_wwise_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_wwise_tests)
+    add_test(NAME sdie_wwise_tests COMMAND sdie_wwise_tests)
 endif()
 
 if(SDIE_BUILD_IPAD_APP)
@@ -71,11 +83,12 @@ if(SDIE_BUILD_IPAD_APP)
 
     set(SDIE_BUNDLE_IDENTIFIER "com.burhan.sleepingdogsengine" CACHE STRING "iPad app bundle identifier")
     set(SDIE_DEVELOPMENT_TEAM "" CACHE STRING "Apple Developer Team ID")
-    set(SDIE_BUILD_NUMBER "28" CACHE STRING "CFBundleVersion")
+    set(SDIE_BUILD_NUMBER "30" CACHE STRING "CFBundleVersion")
 
     add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
         apps/ipad/SleepingDogsIPadApp.swift
         apps/ipad/ContentView.swift
+        apps/ipad/GameAudio.swift
         apps/ipad/GameDataImport.swift
         apps/ipad/MetalTestView.swift
         apps/ipad/PlayableGameView.swift

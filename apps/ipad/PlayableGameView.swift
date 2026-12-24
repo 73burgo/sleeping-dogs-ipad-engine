@@ -88,10 +88,12 @@ final class PlayableInputModel: ObservableObject {
     @Published var punchPressed = false
     @Published var blockPressed = false
     @Published var dodgePressed = false
-    /// Free-look offset (2.2.0): drag orbits a full 360 degrees
-    /// around Wei and pitches up/down; it stays where the player
-    /// leaves it and only eases back behind Wei after seconds of
-    /// moving without touching the camera, like the original.
+    /// Free-look offset (2.2.0, freed while moving in 2.3.0):
+    /// drag orbits a full 360 degrees around Wei and pitches
+    /// up/down at any time - standing, running, driving. It
+    /// stays where the player leaves it; only after 8 s without
+    /// touching the camera does it ease back behind Wei while
+    /// moving, and never while standing still.
     @Published var cameraLookYaw: Float = 0
     @Published var cameraLookPitch: Float = 0
     @Published var cameraLookActive = false
@@ -123,6 +125,12 @@ final class PlayableInputModel: ObservableObject {
     @Published var districtName = "Night Market"
     /// Player position in original game coordinates (x, y ground).
     @Published var playerGamePosition = SIMD2<Float>(1039, -240)
+    /// Pause menu open (2.3 UI): coordinator skips update(),
+    /// the frozen frame stays visible behind the menu.
+    @Published var isPaused = false
+    /// Face meter 0...1 (right minimap arc, original HUD):
+    /// fills on KOs and completed missions.
+    @Published var faceProgress: Float = 0.25
 }
 
 /// Playable third-person test zone rendered with native Metal. Buildings,
@@ -134,6 +142,7 @@ struct PlayableGameView: UIViewRepresentable {
     var meshes: [RealMesh] = []
     var scenes: [SceneData] = []
     var skeletonChunk: Data? = nil
+    var femaleSkeletonChunk: Data? = nil
     var animationChunks: [String: Data] = [:]
     var roadChunk: Data? = nil
     var localizedChunks: [String: Data] = [:]
@@ -158,6 +167,7 @@ struct PlayableGameView: UIViewRepresentable {
         context.coordinator.setMeshes(meshes)
         context.coordinator.setScenes(scenes)
         context.coordinator.setAnimation(skeleton: skeletonChunk,
+                                         femaleSkeleton: femaleSkeletonChunk,
                                          clips: animationChunks)
         context.coordinator.setCatalog(catalog, streamer: cityStreamer)
         context.coordinator.setRoadNetwork(roadChunk)
@@ -170,6 +180,7 @@ struct PlayableGameView: UIViewRepresentable {
         context.coordinator.setMeshes(meshes)
         context.coordinator.setScenes(scenes)
         context.coordinator.setAnimation(skeleton: skeletonChunk,
+                                         femaleSkeleton: femaleSkeletonChunk,
                                          clips: animationChunks)
         context.coordinator.setCatalog(catalog, streamer: cityStreamer)
         context.coordinator.setRoadNetwork(roadChunk)
@@ -233,10 +244,38 @@ struct PlayableGameView: UIViewRepresentable {
             ("Victoria Park", SIMD3(-52, 1175, 8)),
         ]
         private var sceneKey = ""
-        private var staticBatches: [Int: [Vertex]] = [:]
-        private var staticBuffer: MTLBuffer?
-        private var staticDraws: [(texture: Int, start: Int, count: Int)] = []
         private var staticDirty = true
+        // GPU-instanced static city (2.3.0 density restore): each
+        // unique submesh is uploaded once (indexed), every placed
+        // instance contributes one 80-byte InstanceData. Draws are
+        // grouped per submesh with contiguous sector ranges so the
+        // frame can frustum-cull whole octants; sector -1 is the
+        // near ring (< 35 m, always drawn).
+        private struct InstancedMesh {
+            var vertexBuffer: MTLBuffer
+            var indexBuffer: MTLBuffer
+            var indexCount: Int
+        }
+        private struct InstanceRange {
+            var sector: Int
+            var start: Int
+            var count: Int
+            var minDistance: Float
+        }
+        private struct InstanceDraw {
+            var mesh: InstancedMesh
+            var texture: Int
+            var ranges: [InstanceRange]
+        }
+        private struct InstanceData {
+            var model: simd_float4x4
+            var color: SIMD4<Float>
+        }
+        private var instancedPipeline: MTLRenderPipelineState?
+        private var instancedShadowPipeline: MTLRenderPipelineState?
+        private var instancedMeshCache: [String: InstancedMesh] = [:]
+        private var instanceBuffer: MTLBuffer?
+        private var instanceDraws: [InstanceDraw] = []
         // Real collision (2.0.0): instance AABBs (all sizes, incl.
         // buildings) + steep/flat triangles from the placed scene
         // geometry itself, spatial-hashed. Ground height comes
@@ -253,6 +292,16 @@ struct PlayableGameView: UIViewRepresentable {
         private var groundGrid: [Int: [Int]] = [:]
         private var shadowPipeline: MTLRenderPipelineState?
         private var shadowDepthState: MTLDepthStencilState?
+        // Directional shadow map + normal mapping (2.3.0 graphics):
+        // depth-only pass over dynamic + static batches, PCF in the
+        // main fragment shader; normal maps paired by name
+        // (_D -> _N, material slot 0xADBE1A5A verified offline
+        // against Characters.big/Game.big) with a flat fallback.
+        private var shadowMapPipeline: MTLRenderPipelineState?
+        private var shadowMapTexture: MTLTexture?
+        private var shadowSamplerState: MTLSamplerState?
+        private var flatNormalTexture: MTLTexture?
+        private var normalSlotCache: [Int: Int] = [:]
         private var cameraYawSmooth: Float = 0.12
         private var cameraPitchSmooth: Float = 0.17
         private var cameraDistanceSmooth: Float = 4.3
@@ -260,6 +309,9 @@ struct PlayableGameView: UIViewRepresentable {
         private var lastLookYaw: Float = 0
         private var lastLookPitch: Float = 0
         private var lastLookChangeAt: Float = -100
+        /// Camera distance after wall pull-in (smoothed out,
+        /// snapped in); equals cameraDistanceSmooth when clear.
+        private var cameraCollisionDistance: Float = 4.3
         private var lastGroundY: Float = 0
         private var blockClipName = "DEF_Block_HI_Center"
         private var counterIndex = 0
@@ -334,12 +386,19 @@ struct PlayableGameView: UIViewRepresentable {
         private var grounded = true
         private var walkPhase: Float = 0
         private var moveSpeed: Float = 0
+        /// Smoothed ground velocity (2.3.0 light movement):
+        /// acceleration/deceleration instead of instant speed
+        /// changes, so direction changes curve like the original
+        /// instead of snapping Wei (and the camera) around.
+        private var moveVelocity = SIMD2<Float>(0, 0)
+        private var driveSpeedSmooth: Float = 0
         // Havok animation state (1.7.0): current clip + crossfade
         // from the previous clip. Clips are in-place cycles (root
         // stays at the origin, verified offline), so playback rate
         // is matched to the player's ground speed instead of
         // root-motion displacement.
         private var skeletonChunk: Data?
+        private var femaleSkeletonChunk: Data?
         private var animationChunks: [String: Data] = [:]
         private var boneIndexByName: [String: Int] = [:]
         private var paletteBoneCache: [String: [Int]] = [:]
@@ -396,8 +455,127 @@ struct PlayableGameView: UIViewRepresentable {
             struct Uniforms {
                 float4x4 mvp; float3 lightDirection; float night;
                 float3 cameraPosition; float fogDensity;
-                float2 viewport; float time; float pad;
+                float2 viewport; float time; float normalStrength;
+                float4x4 shadowMVP;
+                // strength, texel size (uv), normal offset (m), bias
+                float4 shadowParams;
             };
+            struct ShadowVertexOut {
+                float4 position [[position]];
+                float2 uv;
+                float colorAlpha;
+            };
+            // Depth-only shadow pass; alpha-test materials (foliage,
+            // fences, hair: color.a < 0.5) punch through so their
+            // shadows are not solid quads.
+            vertex ShadowVertexOut shadowVertex(
+                VertexIn in [[stage_in]],
+                constant Uniforms& uniforms [[buffer(1)]]) {
+                ShadowVertexOut out;
+                out.position = uniforms.shadowMVP *
+                    float4(in.position, 1.0);
+                out.uv = in.uv;
+                out.colorAlpha = in.color.a;
+                return out;
+            }
+            fragment void shadowFragment(
+                ShadowVertexOut in [[stage_in]],
+                texture2d<float> image [[texture(0)]]) {
+                constexpr sampler linearSampler(
+                    mag_filter::linear, min_filter::linear,
+                    address::repeat);
+                if (in.colorAlpha < 0.5 &&
+                    image.sample(linearSampler, in.uv).a < 0.3) {
+                    discard_fragment();
+                }
+            }
+            // Tangent-space normal decode. Real _N textures come in
+            // two packings (verified offline on Burhan's files):
+            // DXT1 = plain RGB, DXT5 = DXT5nm (X in alpha, Y in
+            // green, R/B constant 255). Procedural normal maps are
+            // RGB. The cotangent frame is built from screen-space
+            // derivatives of world position and UV, so no tangent
+            // attribute is needed and skinning/static/box geometry
+            // all share the path.
+            static float3 perturbNormal(
+                float3 geometricNormal, float3 world, float2 uv,
+                float4 normalTexel, float strength) {
+                float3 tsn;
+                if (normalTexel.r > 0.98 && normalTexel.b > 0.98) {
+                    float2 xy = normalTexel.ag * 2.0 - 1.0;
+                    tsn = float3(xy, sqrt(max(
+                        1.0 - dot(xy, xy), 0.0)));
+                } else {
+                    tsn = normalTexel.rgb * 2.0 - 1.0;
+                }
+                tsn.xy *= strength;
+                tsn = normalize(tsn);
+                // Derivatives first, in uniform control flow:
+                // dfdx/dfdy after a data-dependent early return
+                // are undefined for the rest of the quad.
+                float3 dp1 = dfdx(world);
+                float3 dp2 = dfdy(world);
+                float2 duv1 = dfdx(uv);
+                float2 duv2 = dfdy(uv);
+                if ((abs(tsn.x) < 0.001 && abs(tsn.y) < 0.001) ||
+                    dot(duv1, duv1) + dot(duv2, duv2) < 1e-12) {
+                    return geometricNormal;
+                }
+                float3 dp2perp = cross(dp2, geometricNormal);
+                float3 dp1perp = cross(geometricNormal, dp1);
+                float3 tangent = dp2perp * duv1.x +
+                    dp1perp * duv2.x;
+                float3 bitangent = dp2perp * duv1.y +
+                    dp1perp * duv2.y;
+                float invMax = rsqrt(max(dot(tangent, tangent),
+                                         dot(bitangent, bitangent)));
+                return normalize(tangent * (tsn.x * invMax) +
+                                 bitangent * (tsn.y * invMax) +
+                                 geometricNormal * tsn.z);
+            }
+            // 3x3 PCF directional shadow visibility (1 = lit).
+            // Normal-offset + slope-scaled bias against acne;
+            // fades to lit at the frustum edge so the 110 m shadow
+            // box around Wei has no hard border.
+            static float shadowVisibility(
+                float3 world, float3 geometricNormal,
+                float3 lightDirection,
+                constant Uniforms& uniforms,
+                depth2d<float> shadowMap, sampler shadowSampler) {
+                float ndotl = max(dot(geometricNormal,
+                                      lightDirection), 0.0);
+                float3 offsetWorld = world + geometricNormal *
+                    uniforms.shadowParams.z * (0.4 + 0.6 *
+                        (1.0 - ndotl));
+                float4 clip = uniforms.shadowMVP *
+                    float4(offsetWorld, 1.0);
+                float3 ndc = clip.xyz / clip.w;
+                float2 uv = ndc.xy * 0.5 + 0.5;
+                uv.y = 1.0 - uv.y;
+                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 ||
+                    uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+                    return 1.0;
+                }
+                float bias = uniforms.shadowParams.w *
+                    (1.0 + 2.0 * (1.0 - ndotl));
+                float referenceDepth = ndc.z - bias;
+                float texel = uniforms.shadowParams.y;
+                float visibility = 0.0;
+                for (int y = -1; y <= 1; ++y) {
+                    for (int x = -1; x <= 1; ++x) {
+                        visibility += shadowMap.sample_compare(
+                            shadowSampler,
+                            uv + float2(float(x), float(y)) * texel,
+                            referenceDepth);
+                    }
+                }
+                visibility /= 9.0;
+                float edge = smoothstep(0.0, 0.07, uv.x) *
+                    smoothstep(1.0, 0.93, uv.x) *
+                    smoothstep(0.0, 0.07, uv.y) *
+                    smoothstep(1.0, 0.93, uv.y);
+                return mix(1.0, visibility, edge);
+            }
             vertex VertexOut gameVertex(VertexIn in [[stage_in]],
                                         constant Uniforms& uniforms [[buffer(1)]]) {
                 VertexOut out;
@@ -408,16 +586,68 @@ struct PlayableGameView: UIViewRepresentable {
                 out.world = in.position;
                 return out;
             }
+            // GPU instancing for the static city (2.3.0 density
+            // restore): every placed scene instance is drawn, the
+            // submesh geometry is uploaded once. This replaces the
+            // baked static batches whose 480k-index budget kept
+            // only ~5% of the city (empty grey slabs in 2.2).
+            struct InstanceData {
+                float4x4 model;
+                float4 color;
+            };
+            vertex VertexOut instancedVertex(
+                VertexIn in [[stage_in]],
+                constant Uniforms& uniforms [[buffer(1)]],
+                const device InstanceData* instances [[buffer(2)]],
+                uint instanceId [[instance_id]]) {
+                InstanceData instance = instances[instanceId];
+                float4 world = instance.model *
+                    float4(in.position, 1.0);
+                VertexOut out;
+                out.position = uniforms.mvp * world;
+                float3 n = (instance.model *
+                    float4(in.normal, 0.0)).xyz;
+                out.normal = normalize(n);
+                out.uv = in.uv;
+                out.color = instance.color;
+                out.world = world.xyz;
+                return out;
+            }
+            vertex ShadowVertexOut instancedShadowVertex(
+                VertexIn in [[stage_in]],
+                constant Uniforms& uniforms [[buffer(1)]],
+                const device InstanceData* instances [[buffer(2)]],
+                uint instanceId [[instance_id]]) {
+                InstanceData instance = instances[instanceId];
+                ShadowVertexOut out;
+                out.position = uniforms.shadowMVP * instance.model *
+                    float4(in.position, 1.0);
+                out.uv = in.uv;
+                out.colorAlpha = instance.color.a;
+                return out;
+            }
             fragment float4 gameFragment(VertexOut in [[stage_in]],
                                          constant Uniforms& uniforms [[buffer(1)]],
-                                         texture2d<float> image [[texture(0)]]) {
+                                         texture2d<float> image [[texture(0)]],
+                                         texture2d<float> normalMap [[texture(1)]],
+                                         depth2d<float> shadowMap [[texture(2)]],
+                                         sampler shadowSampler [[sampler(0)]]) {
                 constexpr sampler linearSampler(
                     mag_filter::linear, min_filter::linear,
-                    mip_filter::linear, max_anisotropy(4),
+                    mip_filter::linear, max_anisotropy(8),
                     address::repeat);
-                float3 n = normalize(in.normal);
-                float diffuse = max(dot(n, normalize(uniforms.lightDirection)), 0.0);
+                float3 geometricNormal = normalize(in.normal);
+                float3 lightDir = normalize(uniforms.lightDirection);
                 float4 tex = image.sample(linearSampler, in.uv);
+                float3 n = perturbNormal(
+                    geometricNormal, in.world, in.uv,
+                    normalMap.sample(linearSampler, in.uv),
+                    uniforms.normalStrength);
+                float diffuse = max(dot(n, lightDir), 0.0);
+                float shadowFactor = mix(1.0, shadowVisibility(
+                    in.world, geometricNormal, lightDir, uniforms,
+                    shadowMap, shadowSampler),
+                    uniforms.shadowParams.x);
                 // Punch-through alpha (foliage, signs, chain-link):
                 // fully transparent texels must not render as quads.
                 // Alpha is a specular mask on most diffuse maps;
@@ -425,7 +655,7 @@ struct PlayableGameView: UIViewRepresentable {
                 // jacket (stripes in the 1.6.1 preview). Only
                 // flagged alpha-test materials (color.a < 0.5:
                 // foliage/fence/hair) punch through.
-                if (in.color.a < 0.5 && tex.a < 0.08) discard_fragment();
+                if (in.color.a < 0.5 && tex.a < 0.3) discard_fragment();
                 float ambient = mix(0.46, 0.34, uniforms.night);
                 // Warm market lights along the street (night):
                 // three soft point lights, no shadow cost.
@@ -444,12 +674,13 @@ struct PlayableGameView: UIViewRepresentable {
                 }
                 // Soft ambient occlusion near the ground on vertical faces.
                 float ao = mix(0.55, 1.0, clamp(in.world.y / 3.5, 0.0, 1.0));
-                if (abs(n.y) > 0.7) ao = 1.0;
+                if (abs(geometricNormal.y) > 0.7) ao = 1.0;
                 float3 hemi = mix(float3(0.85, 0.9, 1.0),
                                   float3(0.55, 0.65, 0.95),
-                                  clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+                                  clamp(geometricNormal.y * 0.5 + 0.5, 0.0, 1.0));
                 float3 rgb = tex.rgb * in.color.rgb *
-                    (ambient * hemi + 0.9 * diffuse + warm) * ao;
+                    (ambient * hemi +
+                     0.9 * diffuse * shadowFactor + warm) * ao;
                 // Specular (2.2.0): diffuse alpha is the original
                 // specular mask; Blinn-Phong from the key light
                 // plus neon rim at night gives wet Hong Kong
@@ -459,7 +690,7 @@ struct PlayableGameView: UIViewRepresentable {
                 float3 halfDir = normalize(
                     normalize(uniforms.lightDirection) + viewDir0);
                 float spec = pow(max(dot(n, halfDir), 0.0), 42.0) *
-                    tex.a * 0.22;
+                    tex.a * 0.22 * shadowFactor;
                 rgb += spec * mix(float3(1.0, 0.95, 0.85),
                                   float3(0.65, 0.8, 1.0),
                                   uniforms.night);
@@ -472,7 +703,7 @@ struct PlayableGameView: UIViewRepresentable {
                 // Wet-street sheen: grazing view on upward faces.
                 float3 viewDir = normalize(uniforms.cameraPosition - in.world);
                 float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
-                if (n.y > 0.7 && in.world.y < 0.4) {
+                if (geometricNormal.y > 0.7 && in.world.y < 0.4) {
                     rgb += float3(0.10, 0.14, 0.22) * fresnel *
                         (0.7 + 0.3 * sin(uniforms.time * 2.0 + in.world.z));
                 }
@@ -569,6 +800,78 @@ struct PlayableGameView: UIViewRepresentable {
             }
             metalTextures = [makeSolidTexture(red: 255, green: 255, blue: 255)]
                 .compactMap { $0 }
+
+            // Shadow map (2.3.0): 2048 depth texture over a 110 m
+            // ortho box around Wei, comparison sampler for PCF,
+            // depth-only pipeline sharing the vertex layout.
+            flatNormalTexture = makeSolidTexture(
+                red: 128, green: 128, blue: 255)
+            let shadowMapDescriptor = MTLTextureDescriptor
+                .texture2DDescriptor(
+                    pixelFormat: .depth32Float, width: 2048,
+                    height: 2048, mipmapped: false)
+            shadowMapDescriptor.usage = [.renderTarget, .shaderRead]
+            shadowMapDescriptor.storageMode = .private
+            shadowMapTexture = device.makeTexture(
+                descriptor: shadowMapDescriptor)
+            let shadowSamplerDescriptor = MTLSamplerDescriptor()
+            shadowSamplerDescriptor.compareFunction = .lessEqual
+            shadowSamplerDescriptor.minFilter = .linear
+            shadowSamplerDescriptor.magFilter = .linear
+            shadowSamplerDescriptor.sAddressMode = .clampToEdge
+            shadowSamplerDescriptor.tAddressMode = .clampToEdge
+            shadowSamplerState = device.makeSamplerState(
+                descriptor: shadowSamplerDescriptor)
+            if let shadowVertexFunction = library.makeFunction(
+                    name: "shadowVertex"),
+               let shadowFragmentFunction = library.makeFunction(
+                    name: "shadowFragment") {
+                let shadowMapPipelineDescriptor =
+                    MTLRenderPipelineDescriptor()
+                shadowMapPipelineDescriptor.vertexFunction =
+                    shadowVertexFunction
+                shadowMapPipelineDescriptor.fragmentFunction =
+                    shadowFragmentFunction
+                shadowMapPipelineDescriptor.vertexDescriptor =
+                    vertexDescriptor
+                shadowMapPipelineDescriptor
+                    .depthAttachmentPixelFormat = .depth32Float
+                shadowMapPipelineDescriptor.rasterSampleCount = 1
+                shadowMapPipeline = try? device
+                    .makeRenderPipelineState(
+                        descriptor: shadowMapPipelineDescriptor)
+            }
+            // Instanced city pipelines (2.3.0): same fragment and
+            // vertex layout as the dynamic path, per-instance model
+            // matrix + tint from buffer 2.
+            if let instancedVertex = library.makeFunction(
+                name: "instancedVertex") {
+                let instancedDescriptor = MTLRenderPipelineDescriptor()
+                instancedDescriptor.vertexFunction = instancedVertex
+                instancedDescriptor.fragmentFunction = fragment
+                instancedDescriptor.vertexDescriptor = vertexDescriptor
+                instancedDescriptor.colorAttachments[0].pixelFormat =
+                    .bgra8Unorm
+                instancedDescriptor.depthAttachmentPixelFormat =
+                    .depth32Float
+                instancedDescriptor.rasterSampleCount = 2
+                instancedPipeline = try? device
+                    .makeRenderPipelineState(
+                        descriptor: instancedDescriptor)
+            }
+            if let instancedShadowVertex = library.makeFunction(
+                    name: "instancedShadowVertex"),
+               let shadowFragmentFunction = library.makeFunction(
+                    name: "shadowFragment") {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = instancedShadowVertex
+                descriptor.fragmentFunction = shadowFragmentFunction
+                descriptor.vertexDescriptor = vertexDescriptor
+                descriptor.depthAttachmentPixelFormat = .depth32Float
+                descriptor.rasterSampleCount = 1
+                instancedShadowPipeline = try? device
+                    .makeRenderPipelineState(descriptor: descriptor)
+            }
         }
 
         func setTextures(_ previews: [RealTexturePreview]) {
@@ -618,8 +921,14 @@ struct PlayableGameView: UIViewRepresentable {
                                      "FENCE", "EYELASH", "HAIR", "GRASS",
                                      "PALM", "ROOTS", "BARBWIRE"]
                         .contains { upperName.contains($0) }
+                    // Normal maps (material slot 0xADBE1A5A):
+                    // DXT5 _N stores the X component in alpha
+                    // (DXT5nm, verified offline) - forcing alpha
+                    // opaque would flatten every normal.
+                    let isNormalMap = upperName.hasSuffix("_N") ||
+                        upperName.contains("_N_")
                     var rgba = rgba
-                    if !alphaTest {
+                    if !alphaTest && !isNormalMap {
                         rgba.withUnsafeMutableBytes { buffer in
                             guard let base = buffer.baseAddress else { return }
                             let pixels = base.assumingMemoryBound(to: UInt8.self)
@@ -668,6 +977,16 @@ struct PlayableGameView: UIViewRepresentable {
                     uploaded.append(texture)
                     uploadedNames.append("PROCEDURAL_" + kind.uppercased())
                     uploadedScores.append(100)
+                    // Matching height-derived normal map so
+                    // procedural surfaces get real relief until
+                    // validated _N textures cover them.
+                    if let normal = makeProceduralTexture(
+                        kind: kind, normalMap: true) {
+                        uploaded.append(normal)
+                        uploadedNames.append(
+                            "PROCEDURAL_" + kind.uppercased() + "_N")
+                        uploadedScores.append(100)
+                    }
                 }
             }
             metalTextures = uploaded
@@ -682,7 +1001,52 @@ struct PlayableGameView: UIViewRepresentable {
             }
             streamedTextureSlots = [:]
             freeTextureSlots = []
+            normalSlotCache = [:]
             generateMipmaps(for: uploaded)
+        }
+
+        /// Normal-map slot paired with a diffuse slot by name
+        /// (TF_B_024_D -> TF_B_024_N). RealMesh carries only the
+        /// diffuse texture id (material slot 0xDCE06689); the
+        /// normal slot 0xADBE1A5A texture shares the diffuse stem
+        /// in the census of Characters.big/Game.big, so name
+        /// pairing recovers it whenever _N textures are in the
+        /// pool. -1 = no normal map (flat fallback is bound).
+        private func normalSlot(forDiffuseSlot slot: Int) -> Int {
+            if let cached = normalSlotCache[slot] { return cached }
+            var result = -1
+            if slot >= 0, slot < textureNames.count {
+                let name = textureNames[slot]
+                var candidates: [String] = []
+                for suffix in ["_D_HD", "_DC", "_DD", "_D", "_CT",
+                               "_T", "_M", "_B"]
+                where name.hasSuffix(suffix) {
+                    candidates.append(
+                        String(name.dropLast(suffix.count)) + "_N")
+                }
+                candidates.append(name + "_N")
+                for candidate in candidates {
+                    if let index = textureNames.firstIndex(
+                        of: candidate) {
+                        result = index
+                        break
+                    }
+                }
+            }
+            normalSlotCache[slot] = result
+            return result
+        }
+
+        private func normalTexture(
+            forDiffuseSlot slot: Int) -> MTLTexture
+        {
+            let normal = normalSlot(forDiffuseSlot: slot)
+            if normal >= 0, normal < metalTextures.count {
+                return metalTextures[normal]
+            }
+            // Flat tangent-space normal; never the white texture
+            // (1,1,1) would decode as a strong DXT5nm tilt.
+            return flatNormalTexture ?? metalTextures[0]
         }
 
         private func proceduralIndex(_ kind: String) -> Int {
@@ -735,7 +1099,8 @@ struct PlayableGameView: UIViewRepresentable {
         /// Deterministic 256x256 procedural materials: wet asphalt,
         /// concrete, brick, plaster, window facade, neon signs, shutter,
         /// wood, tile and car paint.
-        private func makeProceduralTexture(kind: String) -> MTLTexture? {
+        private func makeProceduralTexture(
+            kind: String, normalMap: Bool = false) -> MTLTexture? {
             guard let device else { return nil }
             let size = 256
             var pixels = [UInt8](repeating: 255, count: size * size * 4)
@@ -817,6 +1182,52 @@ struct PlayableGameView: UIViewRepresentable {
                         setPixel(x, y, 30 + grain, 34 + grain, 44 + grain)
                     }
                 }
+            }
+            if normalMap {
+                // Height (smoothed luminance) -> tangent-space
+                // normal. Brick mortar is brighter than brick, so
+                // its height is inverted to recess the joints.
+                let strength: Float = kind == "brick" ||
+                    kind == "tile" ? 2.2
+                    : kind == "paintDark" || kind == "facade" ||
+                      kind == "asphalt" ? 0.6 : 1.2
+                let sign: Float = kind == "brick" ? -1 : 1
+                func height(_ x: Int, _ y: Int) -> Float {
+                    var sum: Float = 0
+                    for dy in -1...1 {
+                        for dx in -1...1 {
+                            let wrappedX = (x + dx + size) % size
+                            let wrappedY = (y + dy + size) % size
+                            let offset = (wrappedY * size +
+                                          wrappedX) * 4
+                            sum += (Float(pixels[offset]) +
+                                    Float(pixels[offset + 1]) +
+                                    Float(pixels[offset + 2])) / 765
+                        }
+                    }
+                    return sign * sum / 9
+                }
+                var normalPixels = pixels
+                for y in 0..<size {
+                    for x in 0..<size {
+                        let gradientX = (height(x + 1, y) -
+                                         height(x - 1, y)) * strength
+                        let gradientY = (height(x, y + 1) -
+                                         height(x, y - 1)) * strength
+                        var normal = SIMD3<Float>(
+                            -gradientX, gradientY, 1)
+                        normal /= simd_length(normal)
+                        let offset = (y * size + x) * 4
+                        normalPixels[offset] = UInt8(max(0, min(255,
+                            (normal.x * 0.5 + 0.5) * 255)))
+                        normalPixels[offset + 1] = UInt8(max(0, min(255,
+                            (normal.y * 0.5 + 0.5) * 255)))
+                        normalPixels[offset + 2] = UInt8(max(0, min(255,
+                            (normal.z * 0.5 + 0.5) * 255)))
+                        normalPixels[offset + 3] = 255
+                    }
+                }
+                pixels = normalPixels
             }
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .rgba8Unorm, width: size, height: size,
@@ -1051,7 +1462,7 @@ struct PlayableGameView: UIViewRepresentable {
             var wanted = Set<UInt32>()
             for (index, scene) in catalog.scenes.enumerated() {
                 guard catalogLod[index] < 3 ||
-                        catalogDistance(scene, gamePos) <= 340
+                        catalogDistance(scene, gamePos) <= 470
                 else { continue }
                 for refId in scene.refModelIds
                 where catalog.meshEntryById[String(refId)] == entryIndex {
@@ -1117,6 +1528,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
             syncSceneLodFromCatalog()
             staticDirty = true
+            normalSlotCache = [:]
         }
 
         /// Evicts one far-away entry: its scenes, game meshes and
@@ -1147,6 +1559,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
             syncSceneLodFromCatalog()
             staticDirty = true
+            normalSlotCache = [:]
         }
 
         private func uploadStreamedTexture(
@@ -1180,7 +1593,10 @@ struct PlayableGameView: UIViewRepresentable {
                                  "FENCE", "EYELASH", "HAIR", "GRASS",
                                  "PALM", "ROOTS", "BARBWIRE"]
                     .contains { upperName.contains($0) }
-                if !alphaTest {
+                // DXT5nm _N: alpha is the normal X component.
+                let isNormalMap = upperName.hasSuffix("_N") ||
+                    upperName.contains("_N_")
+                if !alphaTest && !isNormalMap {
                     rgba.withUnsafeMutableBytes { buffer in
                         guard let base = buffer.baseAddress else { return }
                         let pixels = base.assumingMemoryBound(
@@ -1213,7 +1629,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
             // Slot pool cap: streamed textures beyond this reuse the
             // diffuse fallback instead of growing GPU memory forever.
-            guard metalTextures.count < 900 else { return nil }
+            guard metalTextures.count < 1100 else { return nil }
             metalTextures.append(texture)
             textureNames.append(preview.name.uppercased())
             textureScores.append(preview.validationScore)
@@ -1237,19 +1653,22 @@ struct PlayableGameView: UIViewRepresentable {
 
         private func sceneBoxes() -> [Box] {
             if sceneActive {
-                // Stage floor under the original geo; everything else
-                // is placed by the scene chunk.
+                // Safety floor only, well under the original geo
+                // ground: the old 320 m slab at groundY-0.3 was
+                // the empty grey surface of the 2.2 test whenever
+                // a geo cell had not streamed in yet. Small, dark
+                // and 0.55 m down it only plugs streaming holes.
                 let roadTex = namedTexture(
                     ["TRN_STREETGRND004_D", "TRN_STREETGRND003_D",
                      "MARKETROAD001_D", "ASPHALTROUGH002_D"],
                     procedural: "asphalt")
                 let floorCenter = SIMD3(
-                    (player.x / 20).rounded() * 20, groundY - 0.3,
+                    (player.x / 20).rounded() * 20, groundY - 0.55,
                     (player.z / 20).rounded() * 20)
                 return [Box(center: floorCenter,
-                            size: SIMD3(320, 0.5, 320), texture: roadTex,
-                            color: SIMD4(0.32, 0.32, 0.38, 1), solid: false,
-                            uvScale: 65)]
+                            size: SIMD3(140, 0.5, 140), texture: roadTex,
+                            color: SIMD4(0.20, 0.20, 0.24, 1), solid: false,
+                            uvScale: 30)]
             }
             let proceduralCycle = ["brick", "plaster", "concrete", "tile",
                                    "shutter", "wood", "facade"]
@@ -1344,13 +1763,16 @@ struct PlayableGameView: UIViewRepresentable {
             return boxes
         }
 
-        func setAnimation(skeleton: Data?, clips: [String: Data]) {
+        func setAnimation(skeleton: Data?, femaleSkeleton: Data?,
+                          clips: [String: Data]) {
             let animKey = (skeleton?.count ?? 0) * 100000 +
+                (femaleSkeleton?.count ?? 0) +
                 clips.count * 1000 +
                 clips.values.reduce(0) { $0 + $1.count } % 997
             guard animKey != animationKey else { return }
             animationKey = animKey
             skeletonChunk = skeleton
+            femaleSkeletonChunk = femaleSkeleton
             animationChunks = clips
             boneIndexByName = [:]
             paletteBoneCache = [:]
@@ -1507,12 +1929,30 @@ struct PlayableGameView: UIViewRepresentable {
             return Array(matrices.prefix(Int(count) * 12))
         }
 
+        /// Identity skin matrices (bind pose) for 256 bones.
+        private static let identitySkinMatrices: [Float] = {
+            var matrices = [Float](repeating: 0, count: 256 * 12)
+            for bone in 0..<256 {
+                matrices[bone * 12] = 1
+                matrices[bone * 12 + 5] = 1
+                matrices[bone * 12 + 10] = 1
+            }
+            return matrices
+        }()
+
         /// Skin matrices for one named clip at a time (NPC PED
         /// walk/idle, 1.9.0), no crossfade.
         private func clipSkinMatrices(
-            _ clipName: String, time: Float, loop: Bool = true) -> [Float]?
+            _ clipName: String, time: Float, loop: Bool = true,
+            female: Bool = false) -> [Float]?
         {
-            guard let skeletonChunk,
+            // Female NPC meshes are authored against BasicFemale
+            // (same bone names/order, female proportions); the male
+            // rig stretched their fingers/arms into spikes (2.3.0
+            // offline-verified with real meshes + PED clips).
+            guard let skeletonChunk = female
+                    ? (femaleSkeletonChunk ?? skeletonChunk)
+                    : skeletonChunk,
                   let clip = animationChunks[clipName] else { return nil }
             var matrices = [Float](repeating: 0, count: 256 * 12)
             var rootDuration = [Float](repeating: 0, count: 4)
@@ -1766,6 +2206,9 @@ struct PlayableGameView: UIViewRepresentable {
                 collisionTriangles = []
                 rebuildCollisionGrids()
                 velocityY = 0
+                moveVelocity = SIMD2(0, 0)
+                driveSpeedSmooth = 0
+                cameraTargetSmooth = SIMD3(0, 1.55, 0)
                 driving = false
                 input.isDriving = false
                 input.districtName = spawn.name
@@ -2142,6 +2585,7 @@ struct PlayableGameView: UIViewRepresentable {
                 if out[12] > 0.5 {
                     input.infoText = "Gegner K.O.!"
                     input.money += 250
+                    input.faceProgress = min(1, input.faceProgress + 0.15)
                 }
                 // Movement from the state machine, collision-checked.
                 let forward = dist > 0.01 ? toPlayer / dist
@@ -2195,6 +2639,7 @@ struct PlayableGameView: UIViewRepresentable {
             if !enemies.isEmpty && alive.isEmpty && !fightRewarded {
                 fightRewarded = true
                 input.money += 1000
+                input.faceProgress = min(1, input.faceProgress + 0.25)
                 input.infoText = "Kampf gewonnen! +HK$ 1000"
             }
             // Mission chain with marker + reward.
@@ -2215,6 +2660,7 @@ struct PlayableGameView: UIViewRepresentable {
                 if simd_length(SIMD2(player.x - input.targetPosition.x,
                                      player.z - input.targetPosition.z)) < 2.4 {
                     input.money += missionTargets[missionStage].2
+                    input.faceProgress = min(1, input.faceProgress + 0.2)
                     input.infoText = loc(0x08333E74, "MISSION ABGESCHLOSSEN") + " +HK$ \(missionTargets[missionStage].2)"
                     missionStage += 1
                     if missionStage >= missionTargets.count {
@@ -2233,14 +2679,23 @@ struct PlayableGameView: UIViewRepresentable {
                 if abs(stick.xAxis.value) > 0.12 || abs(stick.yAxis.value) > 0.12 {
                     move = SIMD2(stick.xAxis.value, -stick.yAxis.value)
                 }
+                // Right stick = free look, same convention as the
+                // touch drag (stick up = look up = pitch down).
+                // Deadzone + write only while deflected: resting
+                // drift used to rewrite the look every frame, which
+                // kept resetting the auto-return timer forever.
                 let look = pad.rightThumbstick
-                var lookYaw = input.cameraLookYaw -
-                    look.xAxis.value * dt * 2.6
-                while lookYaw > Float.pi { lookYaw -= 2 * Float.pi }
-                while lookYaw < -Float.pi { lookYaw += 2 * Float.pi }
-                input.cameraLookYaw = lookYaw
-                input.cameraLookPitch = min(0.85, max(-0.55,
-                    input.cameraLookPitch + look.yAxis.value * dt * 1.6))
+                if abs(look.xAxis.value) > 0.15 ||
+                    abs(look.yAxis.value) > 0.15 {
+                    var lookYaw = input.cameraLookYaw -
+                        look.xAxis.value * dt * 2.6
+                    while lookYaw > Float.pi { lookYaw -= 2 * Float.pi }
+                    while lookYaw < -Float.pi { lookYaw += 2 * Float.pi }
+                    input.cameraLookYaw = lookYaw
+                    input.cameraLookPitch = min(0.85, max(-0.55,
+                        input.cameraLookPitch -
+                        look.yAxis.value * dt * 1.6))
+                }
                 running = running || pad.leftShoulder.isPressed
                 jump = jump || pad.buttonA.isPressed
                 interact = interact || pad.buttonB.isPressed
@@ -2248,12 +2703,21 @@ struct PlayableGameView: UIViewRepresentable {
             let magnitude = min(simd_length(move), 1)
             moveSpeed = 0
             if driving {
-                // Joystick Y = throttle, X = steering.
+                // Joystick Y = throttle, X = steering. Speed eases
+                // in/out (2.3.0) and steering scales with speed, so
+                // the car neither jumps to full throttle nor spins
+                // on the spot; the camera stays free meanwhile.
                 let throttle = -move.y
-                driveYaw -= move.x * dt * 1.7 * (throttle >= 0 ? 1 : -1)
-                let speed = throttle * (running ? 22 : 13)
+                let targetSpeed = throttle * (running ? 22 : 13)
+                driveSpeedSmooth += (targetSpeed - driveSpeedSmooth) *
+                    min(1, dt * (abs(throttle) > 0.08 ? 1.6 : 2.2))
+                let speed = driveSpeedSmooth
+                let steerFactor = min(1, abs(speed) / 7 + 0.15)
+                driveYaw -= move.x * dt * 1.7 * steerFactor *
+                    (speed >= 0 ? 1 : -1)
                 let carDelta = SIMD2(sin(driveYaw), cos(driveYaw)) *
                     speed * dt
+                moveVelocity = SIMD2(0, 0)
                 driveCar = moveWithCollision(
                     from: driveCar, delta: carDelta, radius: 1.15)
                 if sceneActive {
@@ -2269,34 +2733,61 @@ struct PlayableGameView: UIViewRepresentable {
                 player = driveCar
                 facing = driveYaw
                 moveSpeed = abs(speed)
-                input.cameraYaw = driveYaw + Float.pi
             } else if elapsed < dodgeUntil {
                 // Dodge: quick step back, collision-checked.
                 player = moveWithCollision(
                     from: player, delta: dodgeDirection * 6.5 * dt,
                     radius: 0.38)
+                moveVelocity = dodgeDirection * 6.5
                 moveSpeed = 6.5
-            } else if magnitude > 0.08 &&
-                elapsed >= combatUntil && elapsed >= blockUntil {
-                // Original camera-relative movement: stick up is
-                // away from the camera behind Wei.
-                let direction = move / max(simd_length(move), 0.001)
-                let yaw = cameraYawSmooth + input.cameraLookYaw
-                let forward = SIMD2<Float>(-sin(yaw), -cos(yaw))
-                let right = SIMD2<Float>(cos(yaw), -sin(yaw))
-                let world = right * direction.x + forward * -direction.y
-                let speed: Float = running ? 7.6 : 3.4
-                player = moveWithCollision(
-                    from: player,
-                    delta: world * speed * magnitude * dt,
-                    radius: 0.38)
-                // Face movement smoothly like the original.
-                let targetFacing = atan2(world.x, world.y)
-                var turn = targetFacing - facing
-                while turn > Float.pi { turn -= 2 * Float.pi }
-                while turn < -Float.pi { turn += 2 * Float.pi }
-                facing += turn * min(1, dt * 14)
-                moveSpeed = speed * magnitude
+            } else {
+                // Light camera-relative movement (2.3.0): stick
+                // direction is read against the camera yaw the
+                // player chose (base + free-look offset) and the
+                // camera does NOT chase Wei while a look offset is
+                // held, so running toward/across the camera works
+                // and the stick never fights a swinging camera.
+                // Velocity eases toward the stick target
+                // (acceleration/braking + curved turns) instead of
+                // snapping to full speed in the new direction.
+                var desiredVelocity = SIMD2<Float>(0, 0)
+                if magnitude > 0.08 &&
+                    elapsed >= combatUntil && elapsed >= blockUntil {
+                    let direction = move /
+                        max(simd_length(move), 0.001)
+                    let yaw = cameraYawSmooth + input.cameraLookYaw
+                    let forward = SIMD2<Float>(-sin(yaw), -cos(yaw))
+                    let right = SIMD2<Float>(cos(yaw), -sin(yaw))
+                    let world = right * direction.x +
+                        forward * -direction.y
+                    let speed: Float = running ? 7.6 : 3.4
+                    // Rescale past the deadzone for a fine slow
+                    // walk at small stick deflection.
+                    let analog = min(1, (magnitude - 0.08) / 0.92)
+                    desiredVelocity = world * speed * analog
+                }
+                let easing: Float = magnitude > 0.08 ? 7 : 10
+                moveVelocity += (desiredVelocity - moveVelocity) *
+                    min(1, dt * easing)
+                if simd_length(moveVelocity) > 0.02 {
+                    player = moveWithCollision(
+                        from: player, delta: moveVelocity * dt,
+                        radius: 0.38)
+                }
+                if magnitude > 0.08 &&
+                    elapsed >= combatUntil && elapsed >= blockUntil &&
+                    simd_length(moveVelocity) > 0.4 {
+                    // Face the actual velocity, turning smoothly.
+                    // Not during combat/block: Wei keeps facing the
+                    // enemy while the residual velocity decays.
+                    let targetFacing = atan2(moveVelocity.x,
+                                             moveVelocity.y)
+                    var turn = targetFacing - facing
+                    while turn > Float.pi { turn -= 2 * Float.pi }
+                    while turn < -Float.pi { turn += 2 * Float.pi }
+                    facing += turn * min(1, dt * 10)
+                }
+                moveSpeed = simd_length(moveVelocity)
             }
             walkPhase += dt * (2 + moveSpeed * 1.55)
             if jump && !wasJumpPressed && grounded && !driving {
@@ -2391,11 +2882,14 @@ struct PlayableGameView: UIViewRepresentable {
                 if driving {
                     driving = false
                     input.isDriving = false
+                    driveSpeedSmooth = 0
+                    moveVelocity = SIMD2(0, 0)
                     player.x += 2.2
                     input.infoText = "Ausgestiegen. Einsteigen am Auto = wieder fahren."
                 } else if carDistance < 3.2 {
                     driving = true
                     input.isDriving = true
+                    driveSpeedSmooth = 0
                     player = driveCar
                     input.infoText = "Du fährst! Stick hoch/runter = Gas/Bremse, Laufen = Turbo, Aussteigen = raus."
                 } else if simd_length(SIMD2(player.x - 9.7, player.z - 4)) < 3 {
@@ -2411,44 +2905,72 @@ struct PlayableGameView: UIViewRepresentable {
             }
             wasInteractPressed = interact
             doorAngle += ((doorOpen ? Float.pi / 2 : 0) - doorAngle) * min(1, dt * 6)
-            // Original Sleeping Dogs camera (2.0.0): locked
-            // behind Wei at shoulder height, auto-follows his
-            // facing while moving, pulls back when sprinting /
-            // driving, smooth damped. A drag only adds a
-            // temporary look offset that decays back - no free
-            // camera, no pinch zoom.
+            // Free camera (2.3.0, Burhan feedback): dragging
+            // orbits a full 360 degrees and pitches at ANY time -
+            // standing, running, sprinting, driving. While the
+            // player touches the camera or did so within the last
+            // 8 s, the base yaw does not chase Wei at all and
+            // there is no auto-return, so the chosen angle holds
+            // while running and movement stays light (stick is
+            // read against this fixed camera). The old code chased
+            // facing+pi at 2.4/s while movement was camera-
+            // relative, which fought every drag and spiralled Wei
+            // around (779 degrees of heading travel in 6 s in the
+            // logic simulation, tools/camera_logic_check.py).
             if input.cameraLookYaw != lastLookYaw ||
                 input.cameraLookPitch != lastLookPitch {
                 lastLookYaw = input.cameraLookYaw
                 lastLookPitch = input.cameraLookPitch
                 lastLookChangeAt = elapsed
             }
-            // Original auto-return: only while moving and only
-            // after 3 s without touching the camera; standing
-            // still keeps the free-look angle indefinitely.
-            if !input.cameraLookActive && moveSpeed > 1.2 &&
-                elapsed - lastLookChangeAt > 3 {
-                let decay = max(0, 1 - dt * 0.55)
+            let lookHeld = input.cameraLookActive ||
+                elapsed - lastLookChangeAt < 8
+            // Gentle auto-return only long after releasing the
+            // camera, only while moving; standing still keeps the
+            // free-look angle indefinitely.
+            if !lookHeld && moveSpeed > 1.2 {
+                let decay = max(0, 1 - dt * 0.35)
                 input.cameraLookYaw *= decay
                 input.cameraLookPitch *= decay
+                if abs(input.cameraLookYaw) < 0.001 {
+                    input.cameraLookYaw = 0
+                }
+                if abs(input.cameraLookPitch) < 0.001 {
+                    input.cameraLookPitch = 0
+                }
                 lastLookYaw = input.cameraLookYaw
                 lastLookPitch = input.cameraLookPitch
             }
+            // Desired BASE yaw. In follow mode the total yaw
+            // (base + look offset) eases behind Wei/the car, so
+            // the offset is subtracted here; chasing facing+pi
+            // directly double-counted the offset (the spiral).
             let desiredYaw: Float
-            if driving {
-                desiredYaw = driveYaw + Float.pi
-            } else if let lockTargetIndex, elapsed < combatUntil + 1.2 {
+            var followRate: Float = driving ? 1.4 : 1.0
+            if lookHeld {
+                desiredYaw = cameraYawSmooth
+            } else if driving {
+                desiredYaw = driveYaw + Float.pi - input.cameraLookYaw
+            } else if let lockTargetIndex,
+                      elapsed < combatUntil + 1.2 {
                 let npc = npcPosition(lockTargetIndex)
-                desiredYaw = atan2(player.x - npc.x, player.z - npc.z)
+                desiredYaw = atan2(player.x - npc.x,
+                                   player.z - npc.z) -
+                    input.cameraLookYaw
+                followRate = 2.0
             } else if moveSpeed > 0.4 {
-                desiredYaw = facing + Float.pi
+                desiredYaw = facing + Float.pi - input.cameraLookYaw
             } else {
                 desiredYaw = cameraYawSmooth
             }
             var yawDelta = desiredYaw - cameraYawSmooth
             while yawDelta > Float.pi { yawDelta -= 2 * Float.pi }
             while yawDelta < -Float.pi { yawDelta += 2 * Float.pi }
-            cameraYawSmooth += yawDelta * min(1, dt * (driving ? 3.2 : 2.4))
+            // Small deadband on foot: no constant micro-swing
+            // behind Wei while running roughly straight.
+            if driving || abs(yawDelta) > 0.12 {
+                cameraYawSmooth += yawDelta * min(1, dt * followRate)
+            }
             let desiredPitch: Float = driving ? 0.24
                 : (moveSpeed > 5 ? 0.20 : 0.16)
             cameraPitchSmooth += (desiredPitch - cameraPitchSmooth) *
@@ -2533,7 +3055,8 @@ struct PlayableGameView: UIViewRepresentable {
         // once per mesh set instead of filtered/decoded per frame.
         private var decodedFloatsCache: [String: [Float]] = [:]
         private var decodedFloatsKey = ""
-        private var npcSetsCache: [(body: [RealMesh], head: [RealMesh])] = []
+        private var npcSetsCache: [(body: [RealMesh], head: [RealMesh],
+                                    female: Bool)] = []
         private var npcSetsKey = ""
         private var outfitCache: [RealMesh] = []
         private var outfitCacheKey = ""
@@ -2914,29 +3437,42 @@ struct PlayableGameView: UIViewRepresentable {
                 // Bodies and heads are separate pools in the
                 // original (2.2.0): pair same-gender head pool
                 // by index instead of broken name-prefix matching
-                // that left most NPCs headless.
-                let maleHeads = allMeshes.filter {
-                    let n = $0.name.uppercased()
-                    return n.hasPrefix("AM") &&
-                        n.contains("SKIN_HEAD_A_MT00") &&
-                        !$0.skinData.isEmpty
+                // that left most NPCs headless. Heads are GROUPS of
+                // submeshes (face + EYE material share one mesh
+                // name); pooling single submeshes made the eye-only
+                // submesh a whole head for some NPCs and dropped
+                // the eyes for others (2.3.0 offline-verified).
+                func headGroups(_ prefix: String) -> [[RealMesh]] {
+                    var byName: [String: [RealMesh]] = [:]
+                    var order: [String] = []
+                    for mesh in allMeshes {
+                        let n = mesh.name.uppercased()
+                        guard n.hasPrefix(prefix) &&
+                            n.contains("SKIN_HEAD_A_MT00") &&
+                            !mesh.skinData.isEmpty else { continue }
+                        let key = "\(mesh.entryIndex)#\(n)"
+                        if byName[key] == nil { order.append(key) }
+                        byName[key, default: []].append(mesh)
+                    }
+                    return order.compactMap { byName[$0] }
                 }
-                let femaleHeads = allMeshes.filter {
-                    let n = $0.name.uppercased()
-                    return n.hasPrefix("AF") &&
-                        n.contains("SKIN_HEAD_A_MT00") &&
-                        !$0.skinData.isEmpty
-                }
+                let maleHeads = headGroups("AM")
+                let femaleHeads = headGroups("AF")
                 var maleIndex = 0
                 var femaleIndex = 0
                 npcSetsCache = groups.compactMap { group in
                     let body = group.filter {
                         let n = $0.name.uppercased()
                         return (n.contains("SKIN_BODY_A_MT00") ||
-                                n.contains("SKIN_BOBY_A_MT00")) &&
+                                n.contains("SKIN_BOBY_A_MT00") ||
+                                n.hasSuffix("_BODY_A_MT00")) &&
                             (n.hasPrefix("AM") || n.hasPrefix("AF") ||
                              n.hasPrefix("AS_")) &&
                             !n.contains("SEXY") &&
+                            // AS_026 is the sexygirl body; its mesh
+                            // name carries no SEXY token and it was
+                            // paired with a male head (2.3.0).
+                            !n.hasPrefix("AS_026") &&
                             !$0.skinData.isEmpty
                     }
                     guard let first = body.first else { return nil }
@@ -2947,27 +3483,27 @@ struct PlayableGameView: UIViewRepresentable {
                         upper.contains("WAITRESS")
                     let pool = female ? femaleHeads : maleHeads
                     guard !pool.isEmpty else {
-                        return (body: body, head: [])
+                        return (body: body, head: [], female: female)
                     }
                     // Prefer the same-number head when it exists.
                     let number = upper.split(separator: "_")
                         .first(where: { $0.allSatisfy(\.isNumber) })
                     let matched = number.flatMap { num in
                         pool.first {
-                            $0.name.uppercased().contains("_\(num)_")
+                            $0[0].name.uppercased().contains("_\(num)_")
                         }
                     }
                     let head: [RealMesh]
                     if let matched {
-                        head = [matched]
+                        head = matched
                     } else if female {
-                        head = [pool[femaleIndex % pool.count]]
+                        head = pool[femaleIndex % pool.count]
                         femaleIndex += 1
                     } else {
-                        head = [pool[maleIndex % pool.count]]
+                        head = pool[maleIndex % pool.count]
                         maleIndex += 1
                     }
-                    return (body: body, head: head)
+                    return (body: body, head: head, female: female)
                 }
             }
             let npcBodies = npcSetsCache
@@ -2986,11 +3522,16 @@ struct PlayableGameView: UIViewRepresentable {
                         : index == 2 ? "PED_Stand_CrossArms"
                         : index == 1 ? "PED_Walk_CYC_3"
                         : "PED_Walk_CYC_2"
-                    if let matrices = clipSkinMatrices(
+                    // Bind-pose identity fallback: a missing clip
+                    // must never fall back to the headless
+                    // body-only character group (2.3.0).
+                    let matrices = clipSkinMatrices(
                         clipName,
                         time: elapsed * (fleeing ? 1.4 : 1) +
-                            Float(index) * 0.73),
-                       !bodyMeshes.isEmpty {
+                            Float(index) * 0.73,
+                        female: set.female)
+                        ?? Self.identitySkinMatrices
+                    if !bodyMeshes.isEmpty {
                         let origin = npcPosition(index)
                         appendSoftShadow(origin: origin, radius: 0.5,
                                          into: &batches)
@@ -3021,12 +3562,14 @@ struct PlayableGameView: UIViewRepresentable {
 
             // Winston beside Wei during the story NIS (2.1.0),
             // real NIS clip on a real AM body.
-            if storyActive, !npcBodies.isEmpty,
+            if storyActive,
+               let winstonSet = npcBodies.first(where: { !$0.female })
+                   ?? npcBodies.first,
                let matrices = clipSkinMatrices(
                    "NIS_VENDOR_EXTORTION_INTRO_WINSTON",
                    time: elapsed - storyStart, loop: false) {
-                let bodyMeshes = npcBodies[0].body
-                let headMeshes = npcBodies[0].head
+                let bodyMeshes = winstonSet.body
+                let headMeshes = winstonSet.head
                 let origin = player + SIMD3(1.6, 0, -1.2)
                 appendSoftShadow(origin: origin, radius: 0.5,
                                  into: &batches)
@@ -3039,9 +3582,10 @@ struct PlayableGameView: UIViewRepresentable {
             }
             // Enemies (2.1.0): real AM bodies, real thug clips;
             // telegraph flashes red like the original counter cue.
+            let maleSets = npcBodies.filter { !$0.female }
             for (index, enemy) in enemies.enumerated()
-            where !npcBodies.isEmpty {
-                let set = npcBodies[(index + 1) % npcBodies.count]
+            where !maleSets.isEmpty {
+                let set = maleSets[(index + 1) % maleSets.count]
                 let bodyMeshes = set.body
                 let headMeshes = set.head
                 let looping = enemy.state[1] == 1 || enemy.state[1] == 2
@@ -3203,7 +3747,7 @@ struct PlayableGameView: UIViewRepresentable {
         /// Runs the C++ streaming planner over all extracted scene
         /// cells; marks static batches dirty when the active set or
         /// an LOD tier changes. Hysteresis lives in the planner
-        /// (load < 220 m bbox distance, unload > 300 m).
+        /// (load < 340 m bbox distance, unload > 440 m).
         private func replanStreaming(force: Bool) {
             guard !allScenes.isEmpty || catalogStreamingActive
             else { return }
@@ -3248,54 +3792,105 @@ struct PlayableGameView: UIViewRepresentable {
             }
         }
 
-        /// Builds static batches from scene instances: every instance
-        /// matrix places its ref mesh at the original world position.
-        /// Culled by transformed AABB distance to the spawn, capped by
-        /// vertex budget, geo (w2=15) first.
+        /// Builds the GPU-instanced static city from scene
+        /// instances: every instance matrix places its ref mesh at
+        /// the original world position. 2.3.0 density restore -
+        /// offline simulation at all six district spawns showed
+        /// the old baked path (reach 210 m + 480k-index budget,
+        /// geo first) kept only 370-568 of 4.8-10.6k placed
+        /// instances, which is exactly the empty grey city Burhan
+        /// reported in 2.2. Instancing draws all of them:
+        /// reach 340 m with distance-ring LOD (small props fade
+        /// by ring, geo/buildings always), exact-duplicate
+        /// removal across overlapping cells, sector frustum
+        /// culling per frame. Worst-case in-frustum load at the
+        /// spawns is 0.8-1.3M tris, well inside M4 headroom.
         private func rebuildStaticBatches() {
             staticDirty = false
-            staticBatches = [:]
-            staticDraws = []
+            instanceDraws = []
             collisionBoxes = []
             groundBoxes = []
             collisionTriangles = []
-            guard sceneActive, !realMeshes.isEmpty else { return }
+            guard sceneActive, !realMeshes.isEmpty, let device
+            else { return }
             var meshesById: [UInt32: [RealMesh]] = [:]
             for mesh in realMeshes where mesh.resourceId != 0 {
                 meshesById[mesh.resourceId, default: []].append(mesh)
             }
-            // City streaming (1.8.0): every active scene cell around
-            // the player contributes instances; LOD tier filters by
-            // instance size (near: all, medium: extent > 2 m or geo,
-            // far: extent > 6 m or geo). Merged geo without UVs
-            // (entry 2033 style, DIFFUSE_CELL atlas) is skipped by
-            // the decal/blocking name filter and missing meshes.
             let gamePos = playerGamePosition()
             struct Placed {
                 var instance: SceneInstance
                 var meshes: [RealMesh]
                 var distance: Float
                 var isGeo: Bool
-                var refId: UInt32
+                var center: SIMD3<Float>
             }
             var placed: [Placed] = []
             var activeScenes = 0
+            var seenInstances = Set<String>()
             // Ground height estimate: histogram of instance
             // translation z within 60 m (offline-verified at all
             // district spawns; the mode is the street level).
             var groundBins: [Int: Float] = [:]
+            // First pass only for the ground estimate, so the
+            // floating-foliage filter below can tell a park lawn
+            // (bottom at street level) from a hovering plate.
             for (cellIndex, cell) in allScenes.enumerated() {
                 let lod: UInt8 = cellIndex < sceneLod.count
                     ? sceneLod[cellIndex] : 3
                 guard lod < 3 else { continue }
+                for instance in cell.instances
+                where instance.matrix.count == 16 {
+                    let dx = instance.matrix[12] - gamePos.x
+                    let dy = instance.matrix[13] - gamePos.y
+                    let distance = sqrt(dx * dx + dy * dy)
+                    if distance < 60 {
+                        let bin = Int(instance.matrix[14].rounded())
+                        groundBins[bin, default: 0] +=
+                            1 / (1 + distance * 0.05)
+                    }
+                }
+            }
+            var groundZ = sceneOrigin.z + groundY
+            if let best = groundBins.max(by: { $0.value < $1.value }) {
+                groundZ = Float(best.key)
+                let target = groundZ - sceneOrigin.z
+                if abs(target - groundY) < 14 {
+                    groundY += (target - groundY) * 0.5
+                }
+            }
+            // __NIGHT/__FESTIVAL variants duplicate the base
+            // placement (offline-verified on Game.big; the C++
+            // entry planner already excludes them, this covers
+            // the extracted-cells path). Base + emissive signs
+            // carry the night look.
+            let baseSceneNames = Set(allScenes.map { $0.name }.filter {
+                !$0.hasSuffix("__NIGHT") &&
+                !$0.hasSuffix("__FESTIVAL")
+            })
+            for (cellIndex, cell) in allScenes.enumerated() {
+                let lod: UInt8 = cellIndex < sceneLod.count
+                    ? sceneLod[cellIndex] : 3
+                guard lod < 3 else { continue }
+                if (cell.name.hasSuffix("__NIGHT") ||
+                    cell.name.hasSuffix("__FESTIVAL")),
+                   baseSceneNames.contains(
+                    String(cell.name.dropLast(
+                        cell.name.hasSuffix("__NIGHT") ? 7 : 10))) {
+                    continue
+                }
                 activeScenes += 1
                 for instance in cell.instances where instance.refIndex >= 0
                     && instance.refIndex < cell.refs.count {
                     let ref = cell.refs[instance.refIndex]
                     let name = ref.name.uppercased()
+                    // Invisible helpers: decals, collision/blocking
+                    // volumes and rain-stopper plates (Central:
+                    // 63 m flat RAINSTOPPER at +8.7 m) never render.
                     if name.contains("DECAL") || name.hasPrefix("BLOB") ||
                         name.contains("COLLISION") ||
-                        name.contains("BLOCKING") {
+                        name.contains("BLOCKING") ||
+                        name.contains("RAINSTOPPER") {
                         continue
                     }
                     guard instance.matrix.count == 16,
@@ -3321,32 +3916,54 @@ struct PlayableGameView: UIViewRepresentable {
                         simd_length(SIMD2(extent.x, extent.y)) / 2
                     let isGeo = instance.w2 == 15
                     let diag = simd_length(extent)
-                    // Floating grass/foliage plates (Ferry test):
-                    // huge flat foliage geo hovering above ground.
+                    // Floating foliage plates only: flat, wide and
+                    // clearly above street level. The old blanket
+                    // diag > 14 rule deleted real park/hospital
+                    // lawns (VICPARKGEO013_GRASS 174 m diag at
+                    // ground level) and whole trees, leaving grey
+                    // ground in Victoria Park.
                     if (name.contains("FOL_") || name.contains("GRASS") ||
-                        name.contains("LEAVES")) &&
-                        (diag > 14 || extent.z < 0.35 && diag > 7) {
+                        name.contains("LEAVES") ||
+                        name.contains("FLOWERBED")) &&
+                        extent.z < 0.6 && diag > 7 &&
+                        lo.z > groundZ + 2.5 {
                         continue
                     }
-                    // Per-instance culling + LOD size filter.
-                    if reach > 210 { continue }
-                    if lod == 1 && !isGeo && diag < 2 { continue }
-                    if lod == 2 && !isGeo && diag < 6 { continue }
-                    if reach > 200 && !isGeo && diag < 6 { continue }
+                    // Distance-ring LOD: density near Wei, only
+                    // larger silhouettes far away; geo (merged
+                    // ground/building shells) always survives.
+                    if reach > 340 { continue }
+                    // Merged-cell shell (CELL_xxx geo, DIFFUSE_CELL
+                    // atlas) is the far LOD: near Wei it covers
+                    // detailed roads/facades with flat atlas
+                    // patches (offline-verified). It fills only
+                    // beyond 110 m centre distance; road/building
+                    // geo (the actual ground) always stays.
+                    if isGeo && distance < 110 && diag > 80 &&
+                        name.hasPrefix("CELL_") {
+                        continue
+                    }
+                    if !isGeo {
+                        if reach > 220 && diag < 6 { continue }
+                        if reach > 130 && diag < 2.2 { continue }
+                        if reach > 60 && diag < 0.9 { continue }
+                    }
+                    // Overlapping cells repeat some instances
+                    // verbatim; draw each placement once.
+                    let dedupKey = "\(ref.modelId)|" +
+                        instance.matrix.map {
+                            String(Int(($0 * 50).rounded()))
+                        }.joined(separator: ",")
+                    guard seenInstances.insert(dedupKey).inserted
+                    else { continue }
                     placed.append(Placed(
                         instance: instance, meshes: meshes,
                         distance: max(reach, 0), isGeo: isGeo,
-                        refId: ref.modelId))
-                    if distance < 60, instance.matrix.count == 16 {
-                        let bin = Int(instance.matrix[14].rounded())
-                        groundBins[bin, default: 0] +=
-                            1 / (1 + distance * 0.05)
-                    }
+                        center: center))
                     // Real collision (2.0.0): every solid instance
-                    // near the player, buildings included - the old
-                    // extent<14 filter let Wei walk through every
-                    // large building. Foliage/signs/lamps do not
-                    // block; merged geo becomes ground.
+                    // near the player, buildings included.
+                    // Foliage/signs/lamps do not block; merged geo
+                    // becomes ground.
                     if reach < 95, extent.x < 90, extent.y < 90,
                        extent.z > 0.22 {
                         let a = gameToRender(lo)
@@ -3372,95 +3989,157 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                 }
             }
-            placed.sort {
-                if $0.isGeo != $1.isGeo { return $0.isGeo }
-                return $0.distance < $1.distance
+            // Safety cap only (simulation peak ~15k at the spawns):
+            // nearest first so a pathological cell stack degrades
+            // far detail, never the street Wei stands in.
+            placed.sort { $0.distance < $1.distance }
+            if placed.count > 24000 {
+                placed.removeLast(placed.count - 24000)
             }
-            if let best = groundBins.max(by: { $0.value < $1.value }) {
-                let target = Float(best.key) - sceneOrigin.z
-                // Continuity: ignore roof/bridge modes far from the
-                // current ground; smooth street-level changes.
-                if abs(target - groundY) < 14 {
-                    groundY += (target - groundY) * 0.5
-                }
+            // Group instances per submesh, sector-sorted inside
+            // each group for frustum culling.
+            struct Group {
+                var mesh: RealMesh
+                var key: String
+                var texture: Int
+                var color: SIMD4<Float>
+                var items: [(sector: Int, distance: Float,
+                             data: InstanceData)] = []
             }
-            // M4 budget: Night Market measured 250k tris at 60 fps;
-            // 900k indices across active cells keeps headroom for
-            // dynamic batches, shadows and MSAA.
-            var vertexBudget = 480_000
-            var renderedInstances = 0
-            var resolvedRefs = Set<UInt32>()
+            var groups: [String: Group] = [:]
+            var totalTriangles = 0
             for item in placed {
-                let cost = item.meshes.reduce(0) { $0 + $1.indices.count }
-                if cost > vertexBudget && !item.isGeo { continue }
-                vertexBudget -= cost
-                renderedInstances += 1
-                resolvedRefs.insert(item.refId)
+                let renderCenter = gameToRender(item.center)
+                let dx = renderCenter.x - player.x
+                let dz = renderCenter.z - player.z
+                let centerDistance = sqrt(dx * dx + dz * dz)
+                let sector = centerDistance < 35 ? -1
+                    : Int((atan2(dz, dx) / (Float.pi / 4)).rounded())
+                        & 7
+                let model = instanceModel(matrix: item.instance.matrix)
                 for mesh in item.meshes {
-                    appendSceneMesh(mesh, matrix: item.instance.matrix,
-                                    into: &staticBatches)
+                    let key = "\(mesh.entryIndex)#\(mesh.name)#" +
+                        "\(mesh.materialId)#\(mesh.indices.count)#" +
+                        "\(mesh.indices.first ?? 0)#" +
+                        "\(mesh.diffuseTextureId)"
+                    if groups[key] == nil {
+                        let material = sceneMeshMaterial(mesh)
+                        groups[key] = Group(
+                            mesh: mesh, key: key,
+                            texture: material.texture,
+                            color: SIMD4<Float>(
+                                material.tint, material.tint,
+                                material.tint, material.alphaTest))
+                    }
+                    groups[key]?.items.append((
+                        sector: sector, distance: item.distance,
+                        data: InstanceData(
+                            model: model,
+                            color: groups[key]!.color)))
+                    totalTriangles += mesh.indices.count / 3
                 }
-                if vertexBudget <= 0 { break }
+            }
+            var instanceData: [InstanceData] = []
+            instanceData.reserveCapacity(
+                groups.values.reduce(0) { $0 + $1.items.count })
+            var usedMeshKeys = Set<String>()
+            for group in groups.values.sorted(by: { $0.key < $1.key }) {
+                guard let uploaded = instancedMesh(
+                    for: group.mesh, key: group.key) else { continue }
+                usedMeshKeys.insert(group.key)
+                let sorted = group.items.sorted {
+                    $0.sector != $1.sector
+                        ? $0.sector < $1.sector
+                        : $0.distance < $1.distance
+                }
+                var ranges: [InstanceRange] = []
+                for item in sorted {
+                    if var last = ranges.last,
+                       last.sector == item.sector {
+                        last.count += 1
+                        last.minDistance = min(
+                            last.minDistance, item.distance)
+                        ranges[ranges.count - 1] = last
+                    } else {
+                        ranges.append(InstanceRange(
+                            sector: item.sector,
+                            start: instanceData.count, count: 1,
+                            minDistance: item.distance))
+                    }
+                    instanceData.append(item.data)
+                }
+                instanceDraws.append(InstanceDraw(
+                    mesh: uploaded, texture: group.texture,
+                    ranges: ranges))
+            }
+            // Prune submesh buffers no longer placed (entry
+            // eviction / district change) so GPU memory follows
+            // the streamed city instead of growing forever.
+            instancedMeshCache = instancedMeshCache.filter {
+                usedMeshKeys.contains($0.key)
+            }
+            if !instanceData.isEmpty {
+                instanceBuffer = device.makeBuffer(
+                    bytes: instanceData,
+                    length: instanceData.count *
+                        MemoryLayout<InstanceData>.stride,
+                    options: .storageModeShared)
+            } else {
+                instanceBuffer = nil
             }
             // Collision triangles from the placed geometry itself
-            // (2.0.0): near the player, capped, spatial-hashed.
-            // This is what stops Wei at stall counters, railings,
-            // stairs and sloped walls the AABBs approximate badly,
-            // and what the ground snap raycasts against.
+            // near the player, capped, spatial-hashed. This stops
+            // Wei at stall counters, railings and stairs the AABBs
+            // approximate badly, and the ground snap raycasts it.
             var triCount = 0
-            for vertices in staticBatches.values {
-                var i = 0
-                while i + 2 < vertices.count && triCount < 90_000 {
-                    let a = SIMD3(vertices[i].px, vertices[i].py, vertices[i].pz)
-                    let b = SIMD3(vertices[i + 1].px, vertices[i + 1].py,
-                                  vertices[i + 1].pz)
-                    let c = SIMD3(vertices[i + 2].px, vertices[i + 2].py,
-                                  vertices[i + 2].pz)
-                    i += 3
-                    let center = (a + b + c) / 3
-                    if abs(center.x - player.x) > 55 ||
-                        abs(center.z - player.z) > 55 ||
-                        center.y < player.y - 6 ||
-                        center.y > player.y + 8 { continue }
-                    collisionTriangles.append((a, b, c))
-                    triCount += 1
+            for item in placed where item.distance < 55 &&
+                triCount < 90_000 {
+                for mesh in item.meshes where triCount < 90_000 {
+                    let floats = decodedFloats(mesh)
+                    guard floats.count >= mesh.vertexCount * 8
+                    else { continue }
+                    var i = 0
+                    while i + 2 < mesh.indices.count &&
+                        triCount < 90_000 {
+                        var corners: [SIMD3<Float>] = []
+                        for k in 0..<3 {
+                            let base = Int(mesh.indices[i + k]) * 8
+                            guard base + 2 < floats.count else {
+                                corners = []
+                                break
+                            }
+                            let local = SIMD3<Float>(
+                                floats[base], floats[base + 1],
+                                floats[base + 2])
+                            corners.append(gameToRender(transform(
+                                local, by: item.instance.matrix)))
+                        }
+                        i += 3
+                        guard corners.count == 3 else { continue }
+                        let center = (corners[0] + corners[1] +
+                            corners[2]) / 3
+                        if abs(center.x - player.x) > 55 ||
+                            abs(center.z - player.z) > 55 ||
+                            center.y < player.y - 6 ||
+                            center.y > player.y + 8 { continue }
+                        collisionTriangles.append(
+                            (corners[0], corners[1], corners[2]))
+                        triCount += 1
+                    }
                 }
-                if triCount >= 90_000 { break }
             }
             rebuildCollisionGrids()
-            let triangles = staticBatches.values.reduce(0) { $0 + $1.count } / 3
             let catalogCells = catalogStreamingActive
                 ? catalog.scenes.count : allScenes.count
             let label = "\(input.districtName) · Stadt-Streaming: " +
                 "\(activeScenes)/\(catalogCells) Zellen · " +
                 "\(residentEntries.count) Einträge · " +
-                "\(renderedInstances) Instanzen · \(triangles) Tris"
+                "\(placed.count) Instanzen · \(totalTriangles) Tris"
             if label != input.sceneMeshNames {
                 DispatchQueue.main.async { [input] in
                     input.sceneMeshNames = label
                 }
             }
-            // Upload static buffer once.
-            let totalVertices = staticBatches.values.reduce(0) { $0 + $1.count }
-            guard totalVertices > 0, let device,
-                  let buffer = device.makeBuffer(
-                    length: totalVertices * MemoryLayout<Vertex>.stride,
-                    options: .storageModeShared) else { return }
-            var offset = 0
-            let destination = buffer.contents()
-            for (texture, vertices) in staticBatches.sorted(by: { $0.key < $1.key }) {
-                let byteCount = vertices.count * MemoryLayout<Vertex>.stride
-                vertices.withUnsafeBytes { source in
-                    if let base = source.baseAddress {
-                        memcpy(destination.advanced(by: offset), base, byteCount)
-                    }
-                }
-                staticDraws.append((texture,
-                                    offset / MemoryLayout<Vertex>.stride,
-                                    vertices.count))
-                offset += byteCount
-            }
-            staticBuffer = buffer
         }
 
         /// Row-vector transform: world = local * matrix.
@@ -3471,26 +4150,34 @@ struct PlayableGameView: UIViewRepresentable {
                   local.x * m[2] + local.y * m[6] + local.z * m[10] + m[14])
         }
 
-        private func appendSceneMesh(
-            _ mesh: RealMesh, matrix m: [Float],
-            into batches: inout [Int: [Vertex]])
-        {
-            // Road/ground materials reference shared-default
-            // diffuse ids that exist in no archive; dark asphalt
-            // fallback instead of bright concrete slabs.
+        /// Material resolution for one city submesh: texture slot,
+        /// tint and alpha-test flag. Road/ground materials mostly
+        /// reference _N/_S slots (offline census: RD_* diffuse
+        /// picks were 3736x RDS_ASPHALT001_N, 1348x _S, almost
+        /// never _D); the real diffuse shares the stem
+        /// (RDS_ASPHALT001_D in shared entry 1388), so swap the
+        /// suffix before falling back to a family material. That
+        /// swap is what puts real asphalt/pavers/lines on the
+        /// ground instead of smooth grey.
+        private func sceneMeshMaterial(
+            _ mesh: RealMesh
+        ) -> (texture: Int, tint: Float, alphaTest: Float) {
             let upperName = mesh.name.uppercased()
             let isGround = upperName.hasPrefix("ROAD") ||
-                upperName.hasPrefix("RD_") || upperName.contains("GROUND") ||
-                upperName.contains("MARKETFLOOR")
-            // Unmapped diffuse (2.0.0): fall back to a real
-            // material of the same family instead of flat grey -
-            // stalls get stall canvas, signs sign diffuse, glass
-            // window glass, wood wood, metal metal.
+                upperName.hasPrefix("RD_") ||
+                upperName.hasPrefix("RDD_") ||
+                upperName.contains("GROUND") ||
+                upperName.contains("MARKETFLOOR") ||
+                upperName.contains("SIDEWALK") ||
+                upperName.contains("PAVER") ||
+                upperName.contains("ASPHALT")
             func fallbackTexture() -> Int {
                 if isGround {
                     return namedTexture(
-                        ["MARKETROAD001_D", "ASPHALTROUGH002_D",
-                         "HERRINGBONE001_D", "STREETGRND"],
+                        ["RDS_ASPHALT001_D", "RDS_ASPHALTROUGH001_D",
+                         "SWK_PAVERS002_D", "MARKETROAD001_D",
+                         "ASPHALTROUGH002_D", "HERRINGBONE001_D",
+                         "TRN_STREETGRND003_D", "STREETGRND"],
                         procedural: "asphalt")
                 }
                 let families: [([String], [String], String)] = [
@@ -3519,57 +4206,105 @@ struct PlayableGameView: UIViewRepresentable {
                     ["PLASTER001_D", "CONCRETE001_D", "WALL_D"],
                     procedural: "concrete")
             }
-            let textureIndex = mappedTextureValid(mesh.textureIndex)
-                ? mesh.textureIndex : fallbackTexture()
-            let texName = mappedTextureValid(mesh.textureIndex)
-                ? textureNames[mesh.textureIndex].uppercased() : ""
+            var textureIndex = -1
+            var texName = ""
+            if mappedTextureValid(mesh.textureIndex) {
+                textureIndex = mesh.textureIndex
+                texName = textureNames[mesh.textureIndex].uppercased()
+            } else if mesh.textureIndex >= 0,
+                      mesh.textureIndex < textureNames.count {
+                // _N/_S slot chosen as diffuse: try the _D stem.
+                let slotName = textureNames[mesh.textureIndex]
+                    .uppercased()
+                for suffix in ["_N", "_S"] where slotName.hasSuffix(suffix) {
+                    let diffuseName =
+                        String(slotName.dropLast(suffix.count)) + "_D"
+                    if let index = textureNames.firstIndex(
+                        of: diffuseName),
+                       mappedTextureValid(index) {
+                        textureIndex = index
+                        texName = diffuseName
+                        break
+                    }
+                }
+            }
+            let mapped = textureIndex >= 0
+            if !mapped {
+                textureIndex = fallbackTexture()
+                texName = textureIndex >= 0 &&
+                    textureIndex < textureNames.count
+                    ? textureNames[textureIndex].uppercased() : ""
+            }
             // Illuminated signs (_SI/_ASI/SGN) glow at night.
-            let isSign = texName.contains("_SI") || texName.contains("_ASI")
-                || texName.hasPrefix("SGN_") || upperName.contains("SIGN")
+            let isSign = texName.contains("_SI") ||
+                texName.contains("_ASI") ||
+                texName.hasPrefix("SGN_") ||
+                upperName.contains("SIGN")
             let tint: Float = isSign ? 1.9
-                : mappedTextureValid(mesh.textureIndex)
-                ? 1.15 : (isGround ? 0.55 : 0.8)
+                : mapped ? 1.15 : (isGround ? 0.95 : 0.85)
             let alphaTest: Float = ["FOL_", "LEAV", "IVY", "CHAINLINK",
-                "FENCE", "GRASS", "PALM", "BARBWIRE"].contains {
-                texName.contains($0) } ? 0 : 1
-            let floats = decodedFloats(mesh)
-            guard floats.count >= mesh.vertexCount * 8 else { return }
-            func vertex(_ index: UInt32) -> Vertex? {
-                let base = Int(index) * 8
-                guard base + 7 < floats.count else { return nil }
-                let local = SIMD3<Float>(floats[base], floats[base + 1],
-                                         floats[base + 2])
-                let world = transform(local, by: m)
-                let position = gameToRender(world)
-                let n = SIMD3<Float>(floats[base + 5], floats[base + 6],
-                                     floats[base + 7])
-                let rotated = SIMD3<Float>(
-                    n.x * m[0] + n.y * m[4] + n.z * m[8],
-                    n.x * m[1] + n.y * m[5] + n.z * m[9],
-                    n.x * m[2] + n.y * m[6] + n.z * m[10])
-                var normal = SIMD3(rotated.x, rotated.z, -rotated.y)
-                let length = simd_length(normal)
-                if length > 0.0001 { normal /= length }
-                return Vertex(
-                    px: position.x, py: position.y, pz: position.z,
-                    nx: normal.x, ny: normal.y, nz: normal.z,
-                    u: floats[base + 3], v: 1 - floats[base + 4],
-                    r: tint, g: tint, b: tint, a: alphaTest)
-            }
-            var triangle: [Vertex] = []
-            triangle.reserveCapacity(3)
-            for index in mesh.indices {
-                if let vertex = vertex(index) {
-                    triangle.append(vertex)
-                } else {
-                    triangle.removeAll()
-                }
-                if triangle.count == 3 {
-                    batches[textureIndex, default: []].append(contentsOf: triangle)
-                    triangle.removeAll(keepingCapacity: true)
-                }
-            }
+                "FENCE", "GRASS", "PALM", "BARBWIRE", "FLOWERBED"]
+                .contains { texName.contains($0) ||
+                    upperName.contains($0) } ? 0 : 1
+            return (textureIndex, tint, alphaTest)
         }
+
+        /// Uploads one submesh once for GPU instancing (indexed,
+        /// local space; the instance matrix places it). Cached by
+        /// entry+name+material+index range; pruned to the used set
+        /// on every rebuild.
+        private func instancedMesh(
+            for mesh: RealMesh, key: String) -> InstancedMesh?
+        {
+            if let cached = instancedMeshCache[key] { return cached }
+            guard let device, mesh.vertexCount > 0,
+                  mesh.indices.count >= 3 else { return nil }
+            let floats = decodedFloats(mesh)
+            guard floats.count >= mesh.vertexCount * 8 else { return nil }
+            var vertices: [Vertex] = []
+            vertices.reserveCapacity(mesh.vertexCount)
+            for vertex in 0..<mesh.vertexCount {
+                let base = vertex * 8
+                vertices.append(Vertex(
+                    px: floats[base], py: floats[base + 1],
+                    pz: floats[base + 2],
+                    nx: floats[base + 5], ny: floats[base + 6],
+                    nz: floats[base + 7],
+                    u: floats[base + 3],
+                    v: floats[base + 4], // v=0 top, no flip (2.3.0)
+                    r: 1, g: 1, b: 1, a: 1))
+            }
+            guard let vertexBuffer = device.makeBuffer(
+                    bytes: vertices,
+                    length: vertices.count *
+                        MemoryLayout<Vertex>.stride,
+                    options: .storageModeShared),
+                  let indexBuffer = device.makeBuffer(
+                    bytes: mesh.indices,
+                    length: mesh.indices.count * 4,
+                    options: .storageModeShared)
+            else { return nil }
+            let uploaded = InstancedMesh(
+                vertexBuffer: vertexBuffer, indexBuffer: indexBuffer,
+                indexCount: mesh.indices.count)
+            instancedMeshCache[key] = uploaded
+            return uploaded
+        }
+
+        /// Instance model matrix in render space: gameToRender
+        /// composed with the row-vector instance matrix
+        /// (world = local * m). Render axes: x = game x,
+        /// y = game z (up), z = -game y.
+        private func instanceModel(matrix m: [Float]) -> simd_float4x4 {
+            simd_float4x4(columns: (
+                SIMD4<Float>(m[0], m[2], -m[1], 0),
+                SIMD4<Float>(m[4], m[6], -m[5], 0),
+                SIMD4<Float>(m[8], m[10], -m[9], 0),
+                SIMD4<Float>(m[12] - sceneOrigin.x,
+                             m[14] - sceneOrigin.z,
+                             -(m[13] - sceneOrigin.y), 1)))
+        }
+
 
         /// CPU skinning for the Havok-animated player (1.7.0).
         /// Mesh authoring space is skeleton reference space / 4
@@ -3616,7 +4351,8 @@ struct PlayableGameView: UIViewRepresentable {
                     ? ["WEI_HEAD_D"]
                 : upperMeshName.contains("SKIN_HEAD")
                     ? ["TM_H_020_D", "TM_H_014_D", "TF_H_024_D"]
-                : ["WEI_ARMS_D", "T_TSHIRT_UFG_D", "WEI_HEAD_D"]
+                : ["HANDS_MW_B", "WEI_ARMS_D", "T_TSHIRT_UFG_D",
+                   "WEI_HEAD_D"]
             let textureIndex = mappedTextureValid(mesh.textureIndex)
                 ? mesh.textureIndex
                 : namedTexture(outfitTexture, procedural: "plaster")
@@ -3700,8 +4436,13 @@ struct PlayableGameView: UIViewRepresentable {
                 triangle.append(Vertex(
                     px: position.x, py: position.y, pz: position.z,
                     nx: normal.x, ny: normal.y, nz: normal.z,
+                    // Original UVs: v=0 is the texture top
+                    // (DX/Metal). Flipping v sampled the black
+                    // atlas regions - arms/hands 100% black,
+                    // heads/bodies half black (2.3.0 offline
+                    // render of real NPC meshes/textures).
                     u: floats[vertex * 8 + 3],
-                    v: 1 - floats[vertex * 8 + 4],
+                    v: floats[vertex * 8 + 4],
                     r: tint.x, g: tint.y, b: tint.z, a: 1))
                 if triangle.count == 3 {
                     batches[textureIndex, default: []]
@@ -3801,7 +4542,7 @@ struct PlayableGameView: UIViewRepresentable {
                 return Vertex(
                     px: position.x, py: position.y, pz: position.z,
                     nx: normal.x, ny: normal.y, nz: normal.z,
-                    u: floats[base + 3], v: 1 - floats[base + 4],
+                    u: floats[base + 3], v: floats[base + 4], // v=0 top, no flip (2.3.0)
                     r: tint.x, g: tint.y, b: tint.z, a: 1)
             }
             var triangle: [Vertex] = []
@@ -3841,7 +4582,9 @@ struct PlayableGameView: UIViewRepresentable {
             let dt = lastTime == 0 ? Float(1.0 / 60.0)
                 : Float(min(max(now - lastTime, 0.001), 0.05))
             lastTime = now
-            update(dt: dt)
+            if !input.isPaused {
+                update(dt: dt)
+            }
 
             frameCount += 1
             fpsAccumulator += Double(dt)
@@ -3884,38 +4627,211 @@ struct PlayableGameView: UIViewRepresentable {
             let aspect = Float(max(view.drawableSize.width, 1) /
                                max(view.drawableSize.height, 1))
             let projection = perspective(
-                fovY: 0.98, aspect: aspect, near: 0.3, far: sceneActive ? 300 : 160)
+                fovY: 0.98, aspect: aspect, near: 0.3, far: sceneActive ? 750 : 160)
             // Shoulder-offset target like the original: Wei sits
             // slightly left of centre, camera behind/right.
             let yaw = cameraYawSmooth + input.cameraLookYaw
-            let pitch = min(1.0, max(-0.42,
+            // Full pitch range without dead zone: base pitch
+            // (0.16-0.24) + look pitch (-0.55...+0.85).
+            let pitch = min(1.09, max(-0.42,
                 cameraPitchSmooth + input.cameraLookPitch))
             let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
             let target = cameraTargetSmooth + right * 0.45
-            let cameraOffset = SIMD3<Float>(
+            let orbitDirection = SIMD3<Float>(
                 sin(yaw) * cos(pitch),
                 sin(pitch),
-                cos(yaw) * cos(pitch)) * cameraDistanceSmooth
+                cos(yaw) * cos(pitch))
+            // Wall pull-in (2.3.0): orbiting 360 degrees in the
+            // market used to put the camera inside stalls and
+            // storefronts. Sample the orbit ray against the real
+            // collision AABBs (spatial hash, ~22 samples/frame);
+            // snap in before a wall, ease back out. Boxes that
+            // already contain the target are ignored so Wei
+            // standing close to a prop cannot collapse the camera.
+            var allowedDistance = cameraDistanceSmooth
+            if sceneActive && !collisionBoxes.isEmpty {
+                let steps = max(1, Int(cameraDistanceSmooth / 0.35))
+                for step in 1...steps {
+                    let distance = min(cameraDistanceSmooth,
+                                       Float(step) * 0.35)
+                    let point = target + orbitDirection * distance
+                    var blocked = false
+                    for index in boxGrid[gridKey(point.x, point.z)]
+                        ?? [] {
+                        let box = collisionBoxes[index]
+                        guard point.x >= box.min.x - 0.25,
+                              point.x <= box.max.x + 0.25,
+                              point.z >= box.min.y - 0.25,
+                              point.z <= box.max.y + 0.25,
+                              point.y > box.bottom,
+                              point.y < box.top else { continue }
+                        let targetInside =
+                            target.x >= box.min.x &&
+                            target.x <= box.max.x &&
+                            target.z >= box.min.y &&
+                            target.z <= box.max.y &&
+                            target.y > box.bottom &&
+                            target.y < box.top
+                        if !targetInside { blocked = true; break }
+                    }
+                    if blocked {
+                        allowedDistance = max(0.7, distance - 0.45)
+                        break
+                    }
+                }
+            }
+            cameraCollisionDistance =
+                allowedDistance < cameraCollisionDistance
+                ? allowedDistance
+                : min(allowedDistance,
+                      cameraCollisionDistance + dt * 3)
+            var eye = target +
+                orbitDirection * cameraCollisionDistance
+            // Looking up at the towers must not sink the camera
+            // under the street (min pitch put the eye 0.08 m
+            // below ground at full distance).
+            eye.y = max(eye.y, cameraTargetSmooth.y - 1.2)
+            let cameraOffset = eye - target
             let viewMatrix = lookAt(
-                eye: target + cameraOffset, center: target,
+                eye: eye, center: target,
                 up: SIMD3<Float>(0, 1, 0))
             view.clearColor = input.isNight
                 ? MTLClearColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1)
                 : MTLClearColor(red: 0.35, green: 0.55, blue: 0.75, alpha: 1)
+            // Directional light (sun by day, moon at night) and
+            // its shadow camera: 110 m ortho box centred on Wei,
+            // snapped to shadow texels so edges do not shimmer
+            // while walking. Buildings, Wei, NPCs and cars all
+            // cast; the fragment shader PCF-samples the result.
+            let lightDirection = simd_normalize(input.isNight
+                ? SIMD3<Float>(0.3, 0.9, -0.2)
+                : SIMD3<Float>(-0.4, 0.85, 0.35))
+            let shadowRadius: Float = 55
+            let lightForward = -lightDirection
+            let lightRight = simd_normalize(simd_cross(
+                lightForward, SIMD3<Float>(0, 1, 0)))
+            let lightUp = simd_cross(lightRight, lightForward)
+            let shadowTexelWorld = 2 * shadowRadius / 2048
+            let centerLight = SIMD3<Float>(
+                simd_dot(lightRight, player),
+                simd_dot(lightUp, player),
+                simd_dot(lightDirection, player))
+            let snappedLight = SIMD3<Float>(
+                (centerLight.x / shadowTexelWorld).rounded() *
+                    shadowTexelWorld,
+                (centerLight.y / shadowTexelWorld).rounded() *
+                    shadowTexelWorld,
+                centerLight.z)
+            let snappedCenter = lightRight * snappedLight.x +
+                lightUp * snappedLight.y +
+                lightDirection * snappedLight.z
+            let lightView = lookAt(
+                eye: snappedCenter + lightDirection * 90,
+                center: snappedCenter, up: SIMD3<Float>(0, 1, 0))
+            let shadowMVP = ortho(
+                left: -shadowRadius, right: shadowRadius,
+                bottom: -shadowRadius, top: shadowRadius,
+                near: 5, far: 185) * lightView
             var uniforms = Uniforms(
                 mvp: projection * viewMatrix,
-                lightDirection: simd_normalize(input.isNight
-                    ? SIMD3<Float>(0.3, 0.9, -0.2)
-                    : SIMD3<Float>(-0.4, 0.85, 0.35)),
+                lightDirection: lightDirection,
                 night: input.isNight ? 1 : 0,
                 cameraPosition: target + cameraOffset,
-                fogDensity: input.isNight ? 0.008 : 0.006,
+                // 0.0032 fogged 49% at 210 m / 66% at 340 m and
+                // washed the streamed city grey-blue (2.2 test);
+                // the original keeps facades readable across the
+                // whole 340 m ring, fog only softens the skyline.
+                fogDensity: input.isNight ? 0.0024 : 0.0016,
                 viewport: SIMD2<Float>(Float(view.drawableSize.width),
                                        Float(view.drawableSize.height)),
-                time: elapsed, pad: 0)
+                time: elapsed, normalStrength: 0.9,
+                shadowMVP: shadowMVP,
+                shadowParams: SIMD4<Float>(
+                    input.isNight ? 0.55 : 0.85,
+                    1.0 / 2048, 0.035, 0.0004))
 
-            guard let commandBuffer = queue.makeCommandBuffer(),
-                  let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
+            guard let commandBuffer = queue.makeCommandBuffer()
+            else {
+                semaphore.signal()
+                return
+            }
+            // Shadow depth pass: dynamic batches (Wei/NPCs/cars/
+            // props) and the static city cast into the shadow map.
+            // Contact discs (texture -1) never cast.
+            if let shadowMapPipeline, let shadowMapTexture {
+                let shadowPass = MTLRenderPassDescriptor()
+                shadowPass.depthAttachment.texture = shadowMapTexture
+                shadowPass.depthAttachment.loadAction = .clear
+                shadowPass.depthAttachment.clearDepth = 1
+                shadowPass.depthAttachment.storeAction = .store
+                if let shadowEncoder = commandBuffer
+                    .makeRenderCommandEncoder(descriptor: shadowPass) {
+                    shadowEncoder.setRenderPipelineState(
+                        shadowMapPipeline)
+                    shadowEncoder.setDepthStencilState(depthState)
+                    shadowEncoder.setVertexBuffer(
+                        buffer, offset: 0, index: 0)
+                    shadowEncoder.setVertexBytes(
+                        &uniforms,
+                        length: MemoryLayout<Uniforms>.stride,
+                        index: 1)
+                    shadowEncoder.setFragmentBytes(
+                        &uniforms,
+                        length: MemoryLayout<Uniforms>.stride,
+                        index: 1)
+                    for draw in draws where draw.texture >= 0 {
+                        let texture = metalTextures[min(
+                            draw.texture, metalTextures.count - 1)]
+                        shadowEncoder.setFragmentTexture(
+                            texture, index: 0)
+                        shadowEncoder.drawPrimitives(
+                            type: .triangle,
+                            vertexStart: draw.start,
+                            vertexCount: draw.count)
+                    }
+                    if sceneActive, let instanceBuffer,
+                       let instancedShadowPipeline,
+                       !instanceDraws.isEmpty {
+                        shadowEncoder.setRenderPipelineState(
+                            instancedShadowPipeline)
+                        shadowEncoder.setVertexBuffer(
+                            instanceBuffer, offset: 0, index: 2)
+                        for draw in instanceDraws {
+                            // Shadow box is 110 m around Wei;
+                            // farther ranges cannot cast into it.
+                            let ranges = draw.ranges.filter {
+                                $0.minDistance < 110
+                            }
+                            guard !ranges.isEmpty else { continue }
+                            let texture = metalTextures[min(
+                                max(draw.texture, 0),
+                                metalTextures.count - 1)]
+                            shadowEncoder.setFragmentTexture(
+                                texture, index: 0)
+                            shadowEncoder.setVertexBuffer(
+                                draw.mesh.vertexBuffer,
+                                offset: 0, index: 0)
+                            for range in ranges {
+                                shadowEncoder
+                                    .drawIndexedPrimitives(
+                                        type: .triangle,
+                                        indexCount: draw.mesh
+                                            .indexCount,
+                                        indexType: .uint32,
+                                        indexBuffer: draw.mesh
+                                            .indexBuffer,
+                                        indexBufferOffset: 0,
+                                        instanceCount: range.count,
+                                        baseVertex: 0,
+                                        baseInstance: range.start)
+                            }
+                        }
+                    }
+                    shadowEncoder.endEncoding()
+                }
+            }
+            guard let encoder = commandBuffer
+                .makeRenderCommandEncoder(descriptor: descriptor)
             else {
                 semaphore.signal()
                 return
@@ -3925,23 +4841,67 @@ struct PlayableGameView: UIViewRepresentable {
             encoder.setVertexBuffer(buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+            if let shadowMapTexture {
+                encoder.setFragmentTexture(shadowMapTexture, index: 2)
+            }
+            if let shadowSamplerState {
+                encoder.setFragmentSamplerState(
+                    shadowSamplerState, index: 0)
+            }
             for draw in draws where draw.texture >= 0 {
                 let texture = metalTextures[min(draw.texture, metalTextures.count - 1)]
                 encoder.setFragmentTexture(texture, index: 0)
+                encoder.setFragmentTexture(
+                    normalTexture(forDiffuseSlot: draw.texture),
+                    index: 1)
                 encoder.drawPrimitives(
                     type: .triangle, vertexStart: draw.start,
                     vertexCount: draw.count)
             }
-            if sceneActive, let staticBuffer, !staticDraws.isEmpty {
-                encoder.setVertexBuffer(staticBuffer, offset: 0, index: 0)
-                for draw in staticDraws {
-                    let texture = metalTextures[
-                        min(draw.texture, metalTextures.count - 1)]
-                    encoder.setFragmentTexture(texture, index: 0)
-                    encoder.drawPrimitives(
-                        type: .triangle, vertexStart: draw.start,
-                        vertexCount: draw.count)
+            if sceneActive, let instanceBuffer,
+               let instancedPipeline, !instanceDraws.isEmpty {
+                // Sector frustum culling: octants around Wei,
+                // near ring always drawn. Camera forward in
+                // render xz is -(sin yaw, cos yaw).
+                let forwardAngle = atan2(-cos(yaw), -sin(yaw))
+                func sectorVisible(_ sector: Int) -> Bool {
+                    if sector < 0 { return true }
+                    var diff = Float(sector) * Float.pi / 4 -
+                        forwardAngle
+                    while diff > Float.pi { diff -= 2 * Float.pi }
+                    while diff < -Float.pi { diff += 2 * Float.pi }
+                    return abs(diff) < 1.26 // ~72 degrees
                 }
+                encoder.setRenderPipelineState(instancedPipeline)
+                encoder.setVertexBuffer(
+                    instanceBuffer, offset: 0, index: 2)
+                for draw in instanceDraws {
+                    let ranges = draw.ranges.filter {
+                        sectorVisible($0.sector)
+                    }
+                    guard !ranges.isEmpty else { continue }
+                    let texture = metalTextures[
+                        min(max(draw.texture, 0),
+                            metalTextures.count - 1)]
+                    encoder.setFragmentTexture(texture, index: 0)
+                    encoder.setFragmentTexture(
+                        normalTexture(forDiffuseSlot: draw.texture),
+                        index: 1)
+                    encoder.setVertexBuffer(
+                        draw.mesh.vertexBuffer, offset: 0, index: 0)
+                    for range in ranges {
+                        encoder.drawIndexedPrimitives(
+                            type: .triangle,
+                            indexCount: draw.mesh.indexCount,
+                            indexType: .uint32,
+                            indexBuffer: draw.mesh.indexBuffer,
+                            indexBufferOffset: 0,
+                            instanceCount: range.count,
+                            baseVertex: 0,
+                            baseInstance: range.start)
+                    }
+                }
+                encoder.setRenderPipelineState(pipeline)
             }
             // Soft shadows last: blended, depth-tested, no write.
             if let shadowPipeline, let shadowDepthState,
@@ -3950,6 +4910,8 @@ struct PlayableGameView: UIViewRepresentable {
                 encoder.setDepthStencilState(shadowDepthState)
                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                 encoder.setFragmentTexture(metalTextures[0], index: 0)
+                encoder.setFragmentTexture(
+                    flatNormalTexture ?? metalTextures[0], index: 1)
                 encoder.drawPrimitives(
                     type: .triangle, vertexStart: shadow.start,
                     vertexCount: shadow.count)
@@ -3961,6 +4923,7 @@ struct PlayableGameView: UIViewRepresentable {
             commandBuffer.commit()
         }
 
+        // Layout must mirror the MSL Uniforms struct exactly.
         private struct Uniforms {
             var mvp: simd_float4x4
             var lightDirection: SIMD3<Float>
@@ -3969,7 +4932,24 @@ struct PlayableGameView: UIViewRepresentable {
             var fogDensity: Float
             var viewport: SIMD2<Float>
             var time: Float
-            var pad: Float
+            var normalStrength: Float
+            var shadowMVP: simd_float4x4
+            var shadowParams: SIMD4<Float>
+        }
+
+        /// Metal-convention orthographic projection (clip z 0...1)
+        /// for the directional shadow camera.
+        private func ortho(
+            left: Float, right: Float, bottom: Float, top: Float,
+            near: Float, far: Float) -> simd_float4x4
+        {
+            simd_float4x4(columns: (
+                SIMD4<Float>(2 / (right - left), 0, 0, 0),
+                SIMD4<Float>(0, 2 / (top - bottom), 0, 0),
+                SIMD4<Float>(0, 0, -1 / (far - near), 0),
+                SIMD4<Float>(-(right + left) / (right - left),
+                             -(top + bottom) / (top - bottom),
+                             -near / (far - near), 1)))
         }
 
         private func perspective(
