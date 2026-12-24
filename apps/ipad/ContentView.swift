@@ -312,6 +312,10 @@ struct ContentView: View {
             $0.name.uppercased().contains("SKIN")
         }
         if let character {
+            let name = character.name.uppercased()
+            if name.contains("WEI") || name.contains("SHEN") {
+                return "Charakter: Wei Shen (\(character.name), echtes Mesh)"
+            }
             return "Charakter: \(character.name) (echtes Mesh)"
         }
         return gameDataImporter.isScanning
@@ -325,11 +329,35 @@ struct ContentView: View {
         return sqrt(dx * dx + dz * dz)
     }
 
+    private var minimapTexture: RealTexturePreview? {
+        gameDataImporter.realTextures.first {
+            let name = $0.name.uppercased()
+            return name.contains("MINIMAP_CELL") ||
+                name.contains("HUD_MINIMAP") ||
+                name.contains("ICON_MINIMAP_TEXTURESHEET") ||
+                name.contains("MMAP_CHIP") || name.contains("WORLDMAP")
+        } ?? gameDataImporter.realTextures.first {
+            $0.name.uppercased().contains("MINIMAP")
+        }
+    }
+
     private var minimap: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 12)
                 .fill(.black.opacity(0.55))
                 .frame(width: 150, height: 150)
+            if let texture = minimapTexture,
+               let variant = texture.variants.first,
+               let image = uiImage(rgba: variant.rgbaData,
+                                   width: variant.width,
+                                   height: variant.height) {
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.none)
+                    .frame(width: 150, height: 150)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .opacity(0.9)
+            }
             // Roads
             Rectangle().fill(.white.opacity(0.35)).frame(width: 14, height: 140)
             Rectangle().fill(.white.opacity(0.35)).frame(width: 140, height: 12)

@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "1.3.0";
+    return "1.4.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 12: Real perm/temp pairs, real textures on real meshes";
+    return "Milestone 13: Wei Shen, real Hong Kong street, vehicle and minimap";
 }
 
 } // namespace sdie

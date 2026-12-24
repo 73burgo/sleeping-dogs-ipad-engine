@@ -840,6 +840,42 @@ struct PlayableGameView: UIViewRepresentable {
             }
             func rank(_ group: [RealMesh]) -> Int {
                 var score = group.reduce(0) { $0 + $1.indices.count }
+                // Wei Shen ships as separate head/hair/arms entries;
+                // composite the real WEI_HEAD on a real skin body so
+                // the player is Wei, not a giant head or a generic ped.
+                let isWeiGroup = group.contains {
+                    let name = $0.name.uppercased()
+                    return name.contains("WEI_HEAD") || name.contains("WEI_HAIR")
+                }
+                if isWeiGroup {
+                    if let bodyGroup = groups.first(where: { candidate in
+                        candidate.contains {
+                            $0.name.uppercased().contains("SKIN_BODY")
+                        }
+                    }) {
+                        for mesh in bodyGroup where
+                            mesh.name.uppercased().contains("SKIN_BODY") {
+                            appendRealMesh(
+                                mesh, origin: origin, targetHeight: 1.82,
+                                maxFootprint: 1.6, rotationY: facing,
+                                tint: mesh.textureIndex >= 0
+                                    ? SIMD4(1.15, 1.15, 1.15, 1) : shirt * 1.2,
+                                animPhase: phase, animAmount: amount,
+                                punch: punch, into: &batches)
+                        }
+                    }
+                    for mesh in group {
+                        appendRealMesh(
+                            mesh, origin: origin + SIMD3(0, 1.46, 0),
+                            targetHeight: 0.38, maxFootprint: 0.5,
+                            rotationY: facing,
+                            tint: mesh.textureIndex >= 0
+                                ? SIMD4(1.15, 1.15, 1.15, 1)
+                                : SIMD4(1.35, 1.05, 0.85, 1),
+                            into: &batches)
+                    }
+                    return
+                }
                 for mesh in group {
                     let name = mesh.name.uppercased()
                     if name.contains("WEI") || name.contains("SHEN") ||

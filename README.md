@@ -2,7 +2,17 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 12 (version 1.3.0, build 18) provides:
+Milestone 13 (version 1.4.0, build 19) provides:
+
+- Wei Shen as player (real WEI_HEAD mesh + diffuse on a real skin
+  body, name in HUD), real NPC character groups, real city
+  meshes/textures from Game.big, drivable real vehicle and real
+  minimap texture; targeted priority entries from the offline
+  inventory of the user's exact archives are extracted first,
+  UI archive included, texture budget 96, mesh cap 96, cache v19
+- See docs/MILESTONE-13.md
+
+Milestone 12 (version 1.3.0, build 18) provided:
 
 - **Perm/temp breakthrough**, verified on the real Global/SeekFreeBoot
   archives: perm and temp are separate BIX entries (no loadOffset
