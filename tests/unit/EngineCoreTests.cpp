@@ -1463,7 +1463,7 @@ int main() {
                 appendLe32(bytes, static_cast<std::uint32_t>(value));
             return bytes;
         };
-        // Non-square DXT5 128x64: base mip 8192 bytes, mip chain 10904.
+        // Non-square DXT5 128x64: base mip 8192 bytes, mip chain 10912.
         std::vector<std::uint8_t> perm;
         {
             auto fields = words({0, 0, 0, 0, 2, 0, 0, 0});
@@ -1481,7 +1481,7 @@ int main() {
             vn[1] = 3;                      // DXT5
             vn[3] = 128 | (64 << 16);       // width | height << 16
             vn[12] = 16;                    // after temp header
-            vn[13] = 10904;                 // base + mips
+            vn[13] = 10912;                 // base + mips
             auto texFields = words(vn);
             texFields.insert(texFields.end(), 4, 0);
             auto texture = resourceChunk(0xCDBFA090U, 42,
@@ -1504,7 +1504,7 @@ int main() {
                 temp.push_back(std::uint8_t(c0 >> 8));
                 temp.insert(temp.end(), 4, 0);
             }
-        temp.resize(16 + 10904, 0); // mip tail
+        temp.resize(16 + 10912, 0); // mip tail
         passed &= check(sdie::permTempRequiredSize(perm.data(), perm.size()) ==
                             temp.size(),
                         "non-square pair size matches temp entry");
@@ -1517,6 +1517,12 @@ int main() {
                             result.textures[0].validationScore >= 90 &&
                             result.textures[0].variants.size() == 1,
                         "DXT5 non-square direct decode validated");
+        passed &= check(result.textures.size() == 1 &&
+                            result.textures[0].bcBlocks.size() == 10912,
+                        "raw BC mip chain kept for native upload");
+        const auto blob8 = sdie::serializePermTemp(result);
+        passed &= check(blob8.size() > 8 && blob8[4] == 8,
+                        "perm/temp blob version 8");
         passed &= check(result.materialSlots.size() == 2,
                         "material slots reported for diffuse choice");
     }

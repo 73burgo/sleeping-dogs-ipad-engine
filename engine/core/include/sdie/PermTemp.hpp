@@ -30,6 +30,13 @@ struct PermTexture {
     int validationScore = 0; // 0..100, <50 treated as noise/invalid
     std::string interpretation;
     std::vector<std::uint8_t> rgba;
+    // Raw stored BC blocks including the mip chain (formatCode
+    // 1=DXT1/BC1, 2=DXT3/BC2, 3=DXT5/BC3; empty for RGBA32).
+    // The renderer uploads these natively to Metal instead of the
+    // CPU-decoded RGBA: 4-8x less GPU memory (bigger texture pool,
+    // fewer evictions) and the original mip chain instead of a
+    // regenerated one (sharper ground/facades at grazing angles).
+    std::vector<std::uint8_t> bcBlocks;
     // Best alternative decodings (including the chosen one), best first.
     std::vector<PermTextureVariant> variants;
 };

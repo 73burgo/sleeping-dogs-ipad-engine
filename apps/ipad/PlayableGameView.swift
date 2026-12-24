@@ -304,6 +304,22 @@ struct PlayableGameView: UIViewRepresentable {
         private var textureSlotByResourceId: [UInt32: Int] = [:]
         private var streamedTextureSlots: [Int: (resourceId: UInt32, entryIndex: Int)] = [:]
         private var freeTextureSlots: [Int] = []
+        // LRU texture pool (Teil A): last frame each slot was
+        // actually bound in draw(). The old pool was first-come:
+        // once 1100 slots filled, every later streamed texture
+        // was silently dropped and its meshes kept the grey/
+        // beige fallback forever (Burhan's empty floors). Now
+        // the least-recently-drawn streamed slot is recycled;
+        // its meshes lose textureIndex (never a stale slot
+        // pointing at a foreign texture) and its entry is
+        // re-queued so the texture streams back in on return.
+        private var textureLastUsedFrame: [Int] = []
+        private var textureFrameCounter = 0
+        private func touchTextureSlot(_ slot: Int) {
+            if slot >= 0, slot < textureLastUsedFrame.count {
+                textureLastUsedFrame[slot] = textureFrameCounter
+            }
+        }
         private var groundY: Float = 0
         private var lastPlanGamePos = SIMD2<Float>(1e9, 1e9)
         private var lastDistrictRequest = 0
@@ -1553,57 +1569,24 @@ struct PlayableGameView: UIViewRepresentable {
             var uploaded: [MTLTexture] = []
             var uploadedNames: [String] = []
             var uploadedScores: [Int] = []
+            var mipGenTextures: [MTLTexture] = []
             for preview in previews.prefix(576) {
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: preview.bc7Data != nil ? .bc7_rgbaUnorm : .rgba8Unorm,
-                    width: preview.width, height: preview.height,
-                    mipmapped: true)
-                descriptor.usage = [.shaderRead, .renderTarget]
-                descriptor.storageMode = .shared
-                guard let texture = device.makeTexture(descriptor: descriptor)
-                else {
-                    // Placeholder keeps texture indices aligned with
-                    // mesh.textureIndex; skipping would shift them.
-                    if let placeholder = makeSolidTexture(
-                        red: 128, green: 128, blue: 128) {
-                        uploaded.append(placeholder)
-                        uploadedNames.append(preview.name.uppercased())
-                        uploadedScores.append(0)
+                if let uploadedTexture = uploadPreviewTexture(preview) {
+                    uploaded.append(uploadedTexture.texture)
+                    if uploadedTexture.needsMipGen {
+                        mipGenTextures.append(uploadedTexture.texture)
                     }
-                    continue
+                    uploadedNames.append(preview.name.uppercased())
+                    uploadedScores.append(preview.validationScore)
+                } else if let placeholder = makeSolidTexture(
+                    red: 128, green: 128, blue: 128) {
+                    // Placeholder keeps texture indices aligned
+                    // with mesh.textureIndex; skipping would
+                    // shift them.
+                    uploaded.append(placeholder)
+                    uploadedNames.append(preview.name.uppercased())
+                    uploadedScores.append(0)
                 }
-                if let bc7 = preview.bc7Data {
-                    let bytesPerRow = ((preview.width + 3) / 4) * 16
-                    bc7.withUnsafeBytes { buffer in
-                        guard let base = buffer.baseAddress else { return }
-                        texture.replace(
-                            region: MTLRegionMake2D(0, 0, preview.width, preview.height),
-                            mipmapLevel: 0, withBytes: base,
-                            bytesPerRow: bytesPerRow)
-                    }
-                } else if let rgba = preview.rgbaData {
-                    // Alpha stays original (2.7): it is the
-                    // specular mask; discard is gated by
-                    // instance color.a in the shader.
-                    rgba.withUnsafeBytes { buffer in
-                        guard let base = buffer.baseAddress else { return }
-                        texture.replace(
-                            region: MTLRegionMake2D(0, 0, preview.width, preview.height),
-                            mipmapLevel: 0, withBytes: base,
-                            bytesPerRow: preview.width * 4)
-                    }
-                } else {
-                    if let placeholder = makeSolidTexture(
-                        red: 128, green: 128, blue: 128) {
-                        uploaded.append(placeholder)
-                        uploadedNames.append(preview.name.uppercased())
-                        uploadedScores.append(0)
-                    }
-                    continue
-                }
-                uploaded.append(texture)
-                uploadedNames.append(preview.name.uppercased())
-                uploadedScores.append(preview.validationScore)
             }
             if uploaded.isEmpty,
                let white = makeSolidTexture(red: 255, green: 255, blue: 255) {
@@ -1617,7 +1600,7 @@ struct PlayableGameView: UIViewRepresentable {
             proceduralIndices = [:]
             for kind in ["asphalt", "concrete", "brick", "plaster", "facade",
                          "shutter", "wood", "tile",
-                         "paintDark"] {
+                         "paintDark", "paint"] {
                 if let texture = makeProceduralTexture(kind: kind) {
                     proceduralIndices[kind] = uploaded.count
                     uploaded.append(texture)
@@ -1648,7 +1631,133 @@ struct PlayableGameView: UIViewRepresentable {
             streamedTextureSlots = [:]
             freeTextureSlots = []
             normalSlotCache = [:]
-            generateMipmaps(for: uploaded)
+            textureLastUsedFrame = [Int](
+                repeating: textureFrameCounter,
+                count: metalTextures.count)
+            // Only RGBA uploads need generated mips; BC textures
+            // carry the original stored mip chain.
+            generateMipmaps(for: mipGenTextures)
+        }
+
+        /// Uploads one extracted texture. Native BC first
+        /// (DXT1/3/5 blocks + stored mip chain from the temp
+        /// payload: 4-8x less GPU memory than decoded RGBA and
+        /// original mips instead of regenerated ones), RGBA as
+        /// fallback when the device or descriptor rejects BC.
+        /// BC textures must not declare .renderTarget usage or
+        /// makeTexture fails (that silently killed the old BC7
+        /// path too). Alpha stays original: it is the specular
+        /// mask; discard is gated by color.a in the shader.
+        private func uploadPreviewTexture(
+            _ preview: RealTexturePreview
+        ) -> (texture: MTLTexture, needsMipGen: Bool)? {
+            guard let device, preview.width >= 4,
+                  preview.height >= 4 else { return nil }
+            if let bc = preview.bcData, preview.bcFormat >= 1,
+               preview.bcFormat <= 3,
+               device.supportsFamily(.apple7) {
+                let blockBytes = preview.bcFormat == 1 ? 8 : 16
+                // Count stored mip levels from the payload size.
+                var levels = 0
+                var remaining = bc.count
+                var levelWidth = preview.width
+                var levelHeight = preview.height
+                while remaining > 0 {
+                    let levelBytes = ((levelWidth + 3) / 4) *
+                        ((levelHeight + 3) / 4) * blockBytes
+                    guard remaining >= levelBytes else { break }
+                    remaining -= levelBytes
+                    levels += 1
+                    if levelWidth == 1 && levelHeight == 1 { break }
+                    levelWidth = max(1, levelWidth / 2)
+                    levelHeight = max(1, levelHeight / 2)
+                }
+                if levels >= 1 {
+                    let descriptor = MTLTextureDescriptor
+                        .texture2DDescriptor(
+                            pixelFormat: preview.bcFormat == 1
+                                ? .bc1_rgba
+                                : preview.bcFormat == 2
+                                    ? .bc2_rgba : .bc3_rgba,
+                            width: preview.width,
+                            height: preview.height,
+                            mipmapped: levels > 1)
+                    descriptor.mipmapLevelCount = levels
+                    descriptor.usage = .shaderRead
+                    descriptor.storageMode = .shared
+                    if let texture = device.makeTexture(
+                        descriptor: descriptor) {
+                        var offset = 0
+                        var width = preview.width
+                        var height = preview.height
+                        bc.withUnsafeBytes { buffer in
+                            guard let base = buffer.baseAddress
+                            else { return }
+                            for level in 0..<levels {
+                                let bytesPerRow =
+                                    ((width + 3) / 4) * blockBytes
+                                texture.replace(
+                                    region: MTLRegionMake2D(
+                                        0, 0, width, height),
+                                    mipmapLevel: level,
+                                    withBytes: base.advanced(
+                                        by: offset),
+                                    bytesPerRow: bytesPerRow)
+                                offset += bytesPerRow *
+                                    ((height + 3) / 4)
+                                width = max(1, width / 2)
+                                height = max(1, height / 2)
+                            }
+                        }
+                        return (texture, false)
+                    }
+                }
+            }
+            if let bc7 = preview.bc7Data {
+                let descriptor = MTLTextureDescriptor
+                    .texture2DDescriptor(
+                        pixelFormat: .bc7_rgbaUnorm,
+                        width: preview.width,
+                        height: preview.height, mipmapped: false)
+                descriptor.usage = .shaderRead
+                descriptor.storageMode = .shared
+                if let texture = device.makeTexture(
+                    descriptor: descriptor) {
+                    bc7.withUnsafeBytes { buffer in
+                        guard let base = buffer.baseAddress
+                        else { return }
+                        texture.replace(
+                            region: MTLRegionMake2D(
+                                0, 0, preview.width,
+                                preview.height),
+                            mipmapLevel: 0, withBytes: base,
+                            bytesPerRow: ((preview.width + 3) / 4)
+                                * 16)
+                    }
+                    return (texture, false)
+                }
+            }
+            guard let rgba = preview.rgbaData,
+                  rgba.count >= preview.width * preview.height * 4
+            else { return nil }
+            let descriptor = MTLTextureDescriptor
+                .texture2DDescriptor(
+                    pixelFormat: .rgba8Unorm,
+                    width: preview.width, height: preview.height,
+                    mipmapped: true)
+            descriptor.usage = [.shaderRead, .renderTarget]
+            descriptor.storageMode = .shared
+            guard let texture = device.makeTexture(
+                descriptor: descriptor) else { return nil }
+            rgba.withUnsafeBytes { buffer in
+                guard let base = buffer.baseAddress else { return }
+                texture.replace(
+                    region: MTLRegionMake2D(
+                        0, 0, preview.width, preview.height),
+                    mipmapLevel: 0, withBytes: base,
+                    bytesPerRow: preview.width * 4)
+            }
+            return (texture, true)
         }
 
         /// Normal-map slot paired with a diffuse slot by name
@@ -1718,6 +1827,18 @@ struct PlayableGameView: UIViewRepresentable {
         /// procedural material is used - never _S/_N magenta noise.
         private func namedTexture(_ keywords: [String],
                                   procedural: String) -> Int {
+            // Exact name first: "RDS_ASPHALT001_D" must not
+            // resolve to a _D_HD/_DC variant or an unrelated
+            // texture that merely contains the keyword, which
+            // put wrong (blurry/blue) materials on the ground.
+            for keyword in keywords {
+                if let index = textureNames.indices.first(where: {
+                    textureNames[$0] == keyword &&
+                    mappedTextureValid($0)
+                }) {
+                    return index
+                }
+            }
             for keyword in keywords {
                 if let index = textureNames.indices.first(where: {
                     textureNames[$0].contains(keyword) &&
@@ -1838,6 +1959,17 @@ struct PlayableGameView: UIViewRepresentable {
                             setPixel(x, y, 168 + noise, 178 + noise,
                                      180 + noise)
                         }
+                    case "paint":
+                        // Near-white metallic paint swatch: the
+                        // original V_PAINT01_D is a 16x16 white
+                        // texture and the car colour is a material
+                        // tint, so paint = white x colour. The old
+                        // dark paintDark fallback multiplied the
+                        // colour into a blue/grey block.
+                        let flake = hash(x, y) % 9 == 0 ? 18 : 0
+                        setPixel(x, y, 232 + grain + flake,
+                                 234 + grain + flake,
+                                 238 + grain + flake)
                     default: // paintDark: neutral graphite car paint
                         // with metallic flake (2.5: was blue-black,
                         // read as a blue box on unmapped car parts).
@@ -2175,7 +2307,17 @@ struct PlayableGameView: UIViewRepresentable {
         /// meshes/scenes into residency. Main thread only.
         private func mergeStreamedEntry(_ streamed: StreamedCityEntry) {
             residentEntries.insert(streamed.entryIndex)
-            for texture in streamed.textures
+            // Diffuse first, _N siblings last: under pool
+            // pressure a missing normal map is invisible, a
+            // missing diffuse is a grey slab.
+            let orderedTextures = streamed.textures.sorted {
+                let leftNormal = $0.name.uppercased()
+                    .hasSuffix("_N") ? 1 : 0
+                let rightNormal = $1.name.uppercased()
+                    .hasSuffix("_N") ? 1 : 0
+                return leftNormal < rightNormal
+            }
+            for texture in orderedTextures
             where texture.resourceId != 0 &&
                 textureSlotByResourceId[texture.resourceId] == nil {
                 if let slot = uploadStreamedTexture(texture) {
@@ -2240,64 +2382,119 @@ struct PlayableGameView: UIViewRepresentable {
                 textureSlotByResourceId.removeValue(forKey: info.resourceId)
                 streamedTextureSlots.removeValue(forKey: slot)
                 freeTextureSlots.append(slot)
+                if slot < textureLastUsedFrame.count {
+                    textureLastUsedFrame[slot] = 0
+                }
             }
             syncSceneLodFromCatalog()
             staticDirty = true
             normalSlotCache = [:]
         }
 
+        /// Recycles the least-recently-drawn streamed slot.
+        /// Normal maps go first, then diffuse slots unused for
+        /// at least ~3 s; a slot drawn recently is never taken
+        /// (that was the beige-plate/stale-texture bug class).
+        /// The evicted texture's meshes lose their slot and its
+        /// entry leaves residency so the planner streams it
+        /// back in when the player returns. Returns the freed
+        /// slot, or nil when everything is in active use.
+        private func evictLeastRecentlyUsedTexture(
+            forNormalMap: Bool
+        ) -> Int? {
+            var bestSlot: Int? = nil
+            var bestFrame = Int.max
+            for (slot, _) in streamedTextureSlots {
+                guard slot < textureNames.count,
+                      slot < textureLastUsedFrame.count
+                else { continue }
+                let isNormal = textureNames[slot]
+                    .hasSuffix("_N")
+                // A normal map never evicts a diffuse texture.
+                if forNormalMap && !isNormal { continue }
+                let lastUsed = textureLastUsedFrame[slot]
+                // Prefer normals over diffuse regardless of age.
+                let rank = lastUsed - (isNormal ? 1_000_000 : 0)
+                if rank < bestFrame {
+                    bestFrame = rank
+                    bestSlot = slot
+                }
+            }
+            guard let slot = bestSlot,
+                  let info = streamedTextureSlots[slot]
+            else { return nil }
+            let age = textureFrameCounter -
+                textureLastUsedFrame[slot]
+            let isNormal = textureNames[slot].hasSuffix("_N")
+            guard isNormal || age > 180 else { return nil }
+            textureSlotByResourceId.removeValue(
+                forKey: info.resourceId)
+            streamedTextureSlots.removeValue(forKey: slot)
+            for index in realMeshes.indices
+            where realMeshes[index].textureIndex == slot {
+                realMeshes[index].textureIndex = -1
+            }
+            // Re-queue the entry (meshes/scenes stay; merge
+            // deduplicates them) so its textures return.
+            if residentEntries.contains(info.entryIndex),
+               !pendingEntries.contains(info.entryIndex) {
+                residentEntries.remove(info.entryIndex)
+                if !streamDrainScheduled {
+                    streamDrainScheduled = true
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.4) { [weak self] in
+                        guard let self else { return }
+                        self.streamDrainScheduled = false
+                        self.replanStreaming(force: true)
+                    }
+                }
+            }
+            normalSlotCache = [:]
+            staticDirty = true
+            return slot
+        }
+
         private func uploadStreamedTexture(
             _ preview: RealTexturePreview) -> Int?
         {
-            guard let device, preview.width >= 4, preview.height >= 4,
-                  preview.width <= 2048, preview.height <= 2048
+            guard preview.width >= 4, preview.height >= 4,
+                  preview.width <= 2048, preview.height <= 2048,
+                  let uploaded = uploadPreviewTexture(preview)
             else { return nil }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: preview.bc7Data != nil
-                    ? .bc7_rgbaUnorm : .rgba8Unorm,
-                width: preview.width, height: preview.height,
-                mipmapped: true)
-            descriptor.usage = [.shaderRead, .renderTarget]
-            descriptor.storageMode = .shared
-            guard let texture = device.makeTexture(descriptor: descriptor)
-            else { return nil }
-            if let bc7 = preview.bc7Data {
-                let bytesPerRow = ((preview.width + 3) / 4) * 16
-                bc7.withUnsafeBytes { buffer in
-                    guard let base = buffer.baseAddress else { return }
-                    texture.replace(
-                        region: MTLRegionMake2D(
-                            0, 0, preview.width, preview.height),
-                        mipmapLevel: 0, withBytes: base,
-                        bytesPerRow: bytesPerRow)
-                }
-            } else if let rgba = preview.rgbaData {
-                rgba.withUnsafeBytes { buffer in
-                    guard let base = buffer.baseAddress else { return }
-                    texture.replace(
-                        region: MTLRegionMake2D(
-                            0, 0, preview.width, preview.height),
-                        mipmapLevel: 0, withBytes: base,
-                        bytesPerRow: preview.width * 4)
-                }
-            } else {
-                return nil
+            if uploaded.needsMipGen {
+                generateMipmaps(for: [uploaded.texture])
             }
-            generateMipmaps(for: [texture])
-            if let slot = freeTextureSlots.popLast(),
-               slot < metalTextures.count {
-                metalTextures[slot] = texture
+            let isNormal = preview.name.uppercased()
+                .hasSuffix("_N")
+            func install(_ slot: Int) -> Int {
+                metalTextures[slot] = uploaded.texture
                 textureNames[slot] = preview.name.uppercased()
                 textureScores[slot] = preview.validationScore
+                if slot < textureLastUsedFrame.count {
+                    textureLastUsedFrame[slot] =
+                        textureFrameCounter
+                }
                 return slot
             }
-            // Slot pool cap: streamed textures beyond this reuse the
-            // diffuse fallback instead of growing GPU memory forever.
-            guard metalTextures.count < 1100 else { return nil }
-            metalTextures.append(texture)
-            textureNames.append(preview.name.uppercased())
-            textureScores.append(preview.validationScore)
-            return metalTextures.count - 1
+            if let slot = freeTextureSlots.popLast(),
+               slot < metalTextures.count {
+                return install(slot)
+            }
+            // BC-native textures cost 4-8x less GPU memory than
+            // the old RGBA pool, so the cap can grow; beyond it
+            // LRU recycling replaces first-come starvation.
+            if metalTextures.count < 1600 {
+                metalTextures.append(uploaded.texture)
+                textureNames.append(preview.name.uppercased())
+                textureScores.append(preview.validationScore)
+                textureLastUsedFrame.append(textureFrameCounter)
+                return metalTextures.count - 1
+            }
+            if let slot = evictLeastRecentlyUsedTexture(
+                forNormalMap: isNormal) {
+                return install(slot)
+            }
+            return nil
         }
 
         private func makeSolidTexture(red: UInt8, green: UInt8, blue: UInt8) -> MTLTexture? {
@@ -3749,6 +3946,7 @@ struct PlayableGameView: UIViewRepresentable {
                 vehicleState[0] = driveCar.x
                 vehicleState[1] = driveCar.z
                 driveSpeedSmooth = vehicleOut[2]
+                driveWheelSpin += driveSpeedSmooth * dt / 0.43
                 vehicleFovKick = vehicleOut[5]
                 vehicleImpactShake = vehicleState[7]
                 let speed = driveSpeedSmooth
@@ -4138,7 +4336,9 @@ struct PlayableGameView: UIViewRepresentable {
         private var outfitCache: [RealMesh] = []
         private var outfitCacheKey = ""
         private var vehiclePartsCache: [RealMesh] = []
+        private var vehicleWheelCache: RealMesh?
         private var vehiclePartsKey = ""
+        private var driveWheelSpin: Float = 0
         private func decodedFloats(_ mesh: RealMesh) -> [Float] {
             if decodedFloatsKey != meshKey {
                 decodedFloatsCache = [:]
@@ -4418,12 +4618,23 @@ struct PlayableGameView: UIViewRepresentable {
             }
         }
 
+        /// Real vehicle: body submeshes (_A variant) plus four
+        /// real wheels. Offline-verified on Burhan's files
+        /// (Teil A): authoring space is metres, x forward
+        /// (trunk at -x), y left, z up with ground at z=0;
+        /// LIMO01 bounds 7.14 x 2.08 x 1.73, wheel arches at
+        /// x=+2.55/-2.20, WHEELSTYLE12 radius 0.43. The old
+        /// smallest-extent-is-up frame tipped the CUNGSAU truck
+        /// (width 2.52 < height 2.54) onto its side and scaled
+        /// by height; paint/glass/engine diffuse textures live
+        /// in shared entries (Vehicles#631), not the body entry,
+        /// and V_PAINT01_D is a white swatch tinted by colour.
         private func appendCar(center: SIMD3<Float>, yaw: Float,
                                color: SIMD4<Float>,
+                               speed: Float = 0,
+                               steer: Float = 0,
+                               spin: Float = 0,
                                into batches: inout [Int: [Vertex]]) {
-            // Real vehicle mesh when loaded: LIMO01 (SeekFreeBoot) or
-            // CUNGSAU pickup (Vehicles), all material submeshes of the
-            // chosen entry's _A variant.
             if vehiclePartsKey != meshKey {
                 vehiclePartsKey = meshKey
                 if let vehicle = realMeshes.first(where: {
@@ -4445,18 +4656,23 @@ struct PlayableGameView: UIViewRepresentable {
                         $0.archivePath == vehicle.archivePath &&
                         $0.entryIndex == vehicle.entryIndex &&
                         $0.name.uppercased().contains(prefix) &&
-                        ($0.name.uppercased().hasSuffix("_A") ||
-                         $0.name.uppercased().contains("TRUNK"))
+                        $0.name.uppercased().hasSuffix("_A")
                     }
                     vehiclePartsCache = parts.isEmpty ? [vehicle] : parts
                 } else {
                     vehiclePartsCache = []
                 }
+                vehicleWheelCache = realMeshes.first(where: {
+                    $0.name.uppercased() == "WHEELSTYLE12_A"
+                }) ?? realMeshes.first(where: {
+                    $0.name.uppercased() == "WHEELSTYLE05_A"
+                }) ?? realMeshes.first(where: {
+                    let name = $0.name.uppercased()
+                    return name.hasPrefix("WHEELSTYLE") &&
+                        name.hasSuffix("_A")
+                })
             }
             if !vehiclePartsCache.isEmpty {
-                // One shared frame from the union of all part
-                // bounds (2.5 fix, see appendRealMesh): correct
-                // Y-up orientation and parts stay assembled.
                 var unionMin = SIMD3<Float>(
                     repeating: .greatestFiniteMagnitude)
                 var unionMax = SIMD3<Float>(
@@ -4465,49 +4681,124 @@ struct PlayableGameView: UIViewRepresentable {
                     unionMin = simd_min(unionMin, part.boundsMin)
                     unionMax = simd_max(unionMax, part.boundsMax)
                 }
-                let unionExtent = unionMax - unionMin
-                let upAxis = unionExtent.x <= unionExtent.y &&
-                        unionExtent.x <= unionExtent.z ? 0
-                    : (unionExtent.y <= unionExtent.z ? 1 : 2)
+                // z-up authoring (see above): remap (x,z,-y).
                 func remap(_ v: SIMD3<Float>) -> SIMD3<Float> {
-                    switch upAxis {
-                    case 2: return SIMD3(v.x, v.z, -v.y)
-                    case 0: return SIMD3(v.z, v.x, v.y)
-                    default: return v
-                    }
+                    SIMD3(v.x, v.z, -v.y)
                 }
-                let rMin = remap(unionMin)
-                let rMax = remap(unionMax)
-                let rExtent = SIMD3(abs(rMax.x - rMin.x),
-                                    abs(rMax.y - rMin.y),
-                                    abs(rMax.z - rMin.z))
-                let frameCenter = remap((unionMin + unionMax) / 2)
-                var frameScale: Float = 1
-                if rExtent.y > 0.0001 {
-                    frameScale = 1.55 / rExtent.y
-                    let footprint = max(rExtent.x, rExtent.z)
-                    if footprint * frameScale > 7.3 {
-                        frameScale = 7.3 / footprint
-                    }
-                }
-                let frame = (upAxis: upAxis, center: frameCenter,
+                let length = max(unionMax.x - unionMin.x, 0.1)
+                let width = max(unionMax.y - unionMin.y, 0.1)
+                // Metres already; only cap absurd lengths.
+                let frameScale = min(1, 7.3 / length)
+                let frameCenter = remap(
+                    (unionMin + unionMax) / 2)
+                // Authoring z=0 is the ground (body bottom sits
+                // 0.20 m above it, wheels fill the arches).
+                let frame = (upAxis: 2, center: frameCenter,
                              scale: frameScale,
-                             groundOffset: (frameCenter.y -
-                                 min(rMin.y, rMax.y)) * frameScale)
+                             groundOffset: frameCenter.y *
+                                 frameScale)
                 for part in vehiclePartsCache {
+                    let slotName = part.textureIndex >= 0 &&
+                        part.textureIndex < textureNames.count
+                        ? textureNames[part.textureIndex] : ""
+                    let mapped = mappedTextureValid(
+                        part.textureIndex)
+                    // Material by diffuse name: paint is a
+                    // white swatch x car colour, glass dark
+                    // blue-grey with specular shine, misc/engine
+                    // neutral. Never brick/plaster fallback.
+                    let material: (texture: Int,
+                                   tint: SIMD4<Float>)
+                    if slotName.contains("PAINT") ||
+                        part.diffuseTextureId == 0xCCBEDA91 {
+                        material = (
+                            mapped ? part.textureIndex
+                                : namedTexture(
+                                    ["V_PAINT01_D"],
+                                    procedural: "paint"),
+                            SIMD4(color.x * 1.35, color.y * 1.35,
+                                  color.z * 1.35, 1))
+                    } else if slotName.contains("GLASS") {
+                        material = (
+                            mapped ? part.textureIndex
+                                : namedTexture(
+                                    ["V_LIMO01_GLASS01_D",
+                                     "V_GLASS01_D", "GLASS01_D"],
+                                    procedural: "paintDark"),
+                            SIMD4(0.42, 0.52, 0.66, 1))
+                    } else if slotName.contains("ENGINE") {
+                        material = (
+                            mapped ? part.textureIndex
+                                : namedTexture(
+                                    ["V_ENGINE01_D",
+                                     "V_TRUCK01ENGINE01_D"],
+                                    procedural: "paintDark"),
+                            SIMD4(1.0, 1.0, 1.0, 1))
+                    } else if mapped {
+                        material = (part.textureIndex,
+                                    SIMD4(1.15, 1.15, 1.15, 1))
+                    } else {
+                        material = (
+                            namedTexture(
+                                ["V_LIMO01_MISC01_D",
+                                 "V_CUNGSAU01_MISC01_D",
+                                 "MISC01_D"],
+                                procedural: "paint"),
+                            SIMD4(color.x * 1.1, color.y * 1.1,
+                                  color.z * 1.1, 1))
+                    }
                     appendRealMesh(
                         part, origin: center, targetHeight: 1.55,
                         maxFootprint: 7.3,
                         // Nose is +X after remap; driving
                         // forward is +Z (2.7 audit).
                         rotationY: yaw - Float.pi / 2,
-                        tint: part.textureIndex >= 0
-                            ? SIMD4(1.2, 1.2, 1.2, 1)
-                            : color,
+                        tint: material.tint,
                         contactShadow: false,
                         smallestAxisIsUp: true,
                         frameOverride: frame,
+                        textureOverride: material.texture,
                         into: &batches)
+                }
+                // Four real wheels in the arches, spinning with
+                // speed, front pair steering. Arch positions
+                // scale with body length (limo-verified ratios).
+                if let wheel = vehicleWheelCache {
+                    let radius = max(
+                        (wheel.boundsMax.x - wheel.boundsMin.x)
+                            / 2, 0.1)
+                    let track = width / 2 - 0.15
+                    // Arch centres as length fractions from
+                    // the rear bumper (limo: front 2.55,
+                    // rear -2.20 at length 7.14).
+                    let frontAxle = unionMin.x + length * 0.859
+                    let rearAxle = unionMin.x + length * 0.193
+                    let wheelName = wheel.name.uppercased()
+                    let wheelTexture = wheelName
+                        .contains("WHEELSTYLE12")
+                        ? namedTexture(
+                            ["V_WHEELSTYLE12_02_D"],
+                            procedural: "paintDark")
+                        : mappedTextureValid(wheel.textureIndex)
+                            ? wheel.textureIndex
+                            : namedTexture(
+                                ["V_WHEELSTYLE21_D",
+                                 "WHEELSTYLE"],
+                                procedural: "paintDark")
+                    for (axleX, isFront) in
+                        [(frontAxle, true), (rearAxle, false)] {
+                        for side: Float in [1, -1] {
+                            appendVehicleWheel(
+                                wheel, center: center, yaw: yaw,
+                                axleX: axleX, side: side,
+                                track: track, radius: radius,
+                                scale: frameScale,
+                                spin: spin,
+                                steer: isFront ? steer : 0,
+                                texture: wheelTexture,
+                                into: &batches)
+                        }
+                    }
                 }
                 return
             }
@@ -4521,7 +4812,7 @@ struct PlayableGameView: UIViewRepresentable {
                               color: partColor, solid: false),
                           rotationY: yaw, into: &batches)
             }
-            part(SIMD3(0, 0.55, 0), SIMD3(1.9, 0.72, 4.4), "paintDark", color)
+            part(SIMD3(0, 0.55, 0), SIMD3(1.9, 0.72, 4.4), "paint", color)
             // Dark glass cabin (2.5: was saturated blue - the
             // "blue box" when no vehicle mesh was resident).
             part(SIMD3(0, 1.14, -0.25), SIMD3(1.68, 0.58, 2.15), "paintDark",
@@ -4534,6 +4825,100 @@ struct PlayableGameView: UIViewRepresentable {
                 for wheelZ: Float in [-1.5, 1.5] {
                     part(SIMD3(wheelX, 0.34, wheelZ), SIMD3(0.3, 0.68, 0.68),
                          "paintDark", SIMD4(0.09, 0.09, 0.1, 1))
+                }
+            }
+        }
+
+        /// One real wheel: spin around its axle (authoring y),
+        /// steer around z (front), mirror for the right side so
+        /// the rim faces out, then the same remap/rotation as
+        /// the body. spin/steer in radians; steer right is
+        /// positive in the physics model, hence the sign flip
+        /// into authoring space (y left).
+        private func appendVehicleWheel(
+            _ wheel: RealMesh, center: SIMD3<Float>, yaw: Float,
+            axleX: Float, side: Float, track: Float,
+            radius: Float, scale: Float, spin: Float,
+            steer: Float, texture: Int,
+            into batches: inout [Int: [Vertex]])
+        {
+            let floats = decodedFloats(wheel)
+            guard floats.count >= wheel.vertexCount * 8 else {
+                return
+            }
+            let cosSpin = cos(spin), sinSpin = sin(spin)
+            let steerAngle = -steer
+            let cosSteer = cos(steerAngle)
+            let sinSteer = sin(steerAngle)
+            let rotationY = yaw - Float.pi / 2
+            let cosYaw = cos(rotationY), sinYaw = sin(rotationY)
+            func vertex(_ index: UInt32) -> Vertex? {
+                let base = Int(index) * 8
+                guard base + 7 < floats.count else { return nil }
+                var local = SIMD3<Float>(
+                    floats[base], floats[base + 1] * side,
+                    floats[base + 2])
+                var normal = SIMD3<Float>(
+                    floats[base + 5], floats[base + 6] * side,
+                    floats[base + 7])
+                // Spin around axle (y): top of wheel moves +x
+                // when driving forward.
+                local = SIMD3(
+                    local.x * cosSpin + local.z * sinSpin,
+                    local.y,
+                    -local.x * sinSpin + local.z * cosSpin)
+                normal = SIMD3(
+                    normal.x * cosSpin + normal.z * sinSpin,
+                    normal.y,
+                    -normal.x * sinSpin + normal.z * cosSpin)
+                // Steer around z.
+                local = SIMD3(
+                    local.x * cosSteer - local.y * sinSteer,
+                    local.x * sinSteer + local.y * cosSteer,
+                    local.z)
+                normal = SIMD3(
+                    normal.x * cosSteer - normal.y * sinSteer,
+                    normal.x * sinSteer + normal.y * cosSteer,
+                    normal.z)
+                // Authoring -> car-local render (x fwd, y up,
+                // z = -left), scaled, at the arch centre.
+                let carLocal = SIMD3<Float>(
+                    (axleX + local.x) * scale,
+                    (radius + local.z) * scale,
+                    -(side * track + local.y) * scale)
+                let rotated = SIMD3<Float>(
+                    carLocal.x * cosYaw + carLocal.z * sinYaw,
+                    carLocal.y,
+                    -carLocal.x * sinYaw + carLocal.z * cosYaw)
+                let renderNormal = SIMD3<Float>(
+                    normal.x, normal.z, -normal.y)
+                let rotatedNormal = SIMD3<Float>(
+                    renderNormal.x * cosYaw +
+                        renderNormal.z * sinYaw,
+                    renderNormal.y,
+                    -renderNormal.x * sinYaw +
+                        renderNormal.z * cosYaw)
+                return Vertex(
+                    px: center.x + rotated.x,
+                    py: center.y + rotated.y,
+                    pz: center.z + rotated.z,
+                    nx: rotatedNormal.x, ny: rotatedNormal.y,
+                    nz: rotatedNormal.z,
+                    u: floats[base + 3], v: floats[base + 4],
+                    r: 1.15, g: 1.15, b: 1.15, a: 1)
+            }
+            var triangle: [Vertex] = []
+            triangle.reserveCapacity(3)
+            for index in wheel.indices {
+                if let vertex = vertex(index) {
+                    triangle.append(vertex)
+                } else {
+                    triangle.removeAll()
+                }
+                if triangle.count == 3 {
+                    batches[texture, default: []]
+                        .append(contentsOf: triangle)
+                    triangle.removeAll(keepingCapacity: true)
                 }
             }
         }
@@ -4898,12 +5283,19 @@ struct PlayableGameView: UIViewRepresentable {
                 simd_length(SIMD2(car.pos.x - player.x,
                                   car.pos.z - player.z)) < 80 {
                 appendCar(center: car.pos, yaw: car.yaw,
-                          color: SIMD4(0.62, 0.63, 0.65, 1), into: &batches)
+                          color: SIMD4(0.62, 0.63, 0.65, 1),
+                          speed: car.speed,
+                          spin: elapsed * car.speed / 0.43,
+                          into: &batches)
                 appendSoftShadow(origin: car.pos, radius: 2.2,
                                  into: &batches)
             }
             appendCar(center: driveCar, yaw: driveYaw,
-                      color: SIMD4(0.68, 0.69, 0.71, 1), into: &batches)
+                      color: SIMD4(0.68, 0.69, 0.71, 1),
+                      speed: driveSpeedSmooth,
+                      steer: vehicleState[5],
+                      spin: driveWheelSpin,
+                      into: &batches)
             appendSoftShadow(origin: driveCar, radius: 2.2,
                              into: &batches)
             // Punch arm swing (fallback only; with Havok animation
@@ -5758,6 +6150,7 @@ struct PlayableGameView: UIViewRepresentable {
             smallestAxisIsUp: Bool = false,
             frameOverride: (upAxis: Int, center: SIMD3<Float>,
                             scale: Float, groundOffset: Float)? = nil,
+            textureOverride: Int = -2,
             into batches: inout [Int: [Vertex]])
         {
             let extent = mesh.boundsMax - mesh.boundsMin
@@ -5808,7 +6201,9 @@ struct PlayableGameView: UIViewRepresentable {
             let isCharacterMesh = mesh.archivePath.lowercased().contains("characters") ||
                 mesh.name.uppercased().contains("SKIN_") ||
                 mesh.name.uppercased().contains("WEI")
-            let textureIndex = mappedValid
+            let textureIndex = textureOverride >= 0
+                ? textureOverride
+                : mappedValid
                 ? mesh.textureIndex
                 : isCharacterMesh
                     ? namedTexture(["WEI_ARMS_D","T_TSHIRT_UFG_D","WEI_HEAD_D"],
@@ -6082,6 +6477,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
 
             frameCount += 1
+            textureFrameCounter += 1
             fpsAccumulator += Double(dt)
             if frameCount >= 30 {
                 let fps = Double(frameCount) / max(fpsAccumulator, 0.001)
@@ -6425,6 +6821,9 @@ struct PlayableGameView: UIViewRepresentable {
                     shadowSamplerState, index: 0)
             }
             for draw in draws where draw.texture >= 0 {
+                touchTextureSlot(draw.texture)
+                touchTextureSlot(
+                    normalSlot(forDiffuseSlot: draw.texture))
                 let texture = metalTextures[min(draw.texture, metalTextures.count - 1)]
                 encoder.setFragmentTexture(texture, index: 0)
                 encoder.setFragmentTexture(
@@ -6457,6 +6856,9 @@ struct PlayableGameView: UIViewRepresentable {
                         sectorVisible($0.sector)
                     }
                     guard !ranges.isEmpty else { continue }
+                    touchTextureSlot(draw.texture)
+                    touchTextureSlot(
+                        normalSlot(forDiffuseSlot: draw.texture))
                     let texture = metalTextures[
                         min(max(draw.texture, 0),
                             metalTextures.count - 1)]

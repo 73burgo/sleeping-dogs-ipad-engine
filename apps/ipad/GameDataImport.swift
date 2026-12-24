@@ -269,8 +269,13 @@ struct RealTexturePreview: Sendable, Codable {
     let format: String
     let width: Int
     let height: Int
-    let rgbaData: Data?
+    var rgbaData: Data?
     let bc7Data: Data?
+    // Raw BC blocks incl. stored mip chain (blob v8): bcFormat
+    // 1=DXT1/BC1, 2=DXT3/BC2, 3=DXT5/BC3, 0=none. The renderer
+    // uploads these natively; rgbaData stays as fallback/UI path.
+    var bcData: Data? = nil
+    var bcFormat: Int = 0
     var resourceId: UInt32 = 0
     var name: String = ""
     var validationScore: Int = 100
@@ -1225,19 +1230,19 @@ final class GameDataImportModel: ObservableObject {
         var stats: AssetExtractionStats
     }
 
-    // v32 (2.3 UI): UI texture catalog now also records
-    // LOADING_/SD_LOGO/BACKING_/CCHAR_/FX_/PAUSE_ names for the
-    // loading screen and menus; older caches lack them.
+    // v33 (Teil A): vehicle priority entries (LIMO body/wheels/
+    // paint/glass) and raw BC blocks for native Metal upload;
+    // older caches lack both, so the scan must rerun once.
     private var cacheURL: URL? {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
-            .first?.appendingPathComponent("sdie-extraction-cache-v32.json")
+            .first?.appendingPathComponent("sdie-extraction-cache-v33.json")
     }
 
     private func loadExtractionCache() -> Bool {
         guard let cacheURL,
               let data = try? Data(contentsOf: cacheURL),
               let cache = try? JSONDecoder().decode(ExtractionCache.self, from: data),
-              cache.version == 32, !cache.previews.isEmpty || !cache.stats.realMeshes.isEmpty
+              cache.version == 33, !cache.previews.isEmpty || !cache.stats.realMeshes.isEmpty
         else { return false }
         result = cache.result
         realTextures = cache.previews
@@ -1256,9 +1261,16 @@ final class GameDataImportModel: ObservableObject {
         let cachedPreviews = previews.prefix(576).map { preview in
             var copy = preview
             copy.variants = []
+            // BC blocks are 4-8x smaller than decoded RGBA and
+            // are what the renderer uploads; keep RGBA only for
+            // UI textures (HUD/minimap images read rgbaData).
+            if copy.bcData != nil,
+               !copy.archivePath.lowercased().contains("ui") {
+                copy.rgbaData = nil
+            }
             return copy
         }
-        let cache = ExtractionCache(version: 32, result: result,
+        let cache = ExtractionCache(version: 33, result: result,
                                     previews: Array(cachedPreviews),
                                     stats: stats)
         Task.detached(priority: .utility) {
@@ -2255,9 +2267,9 @@ final class GameDataImportModel: ObservableObject {
             case "game.bix": return 384
             case "characters.bix": return 128
             case "global.bix": return 12
-            case "vehicles.bix": return 16
+            case "vehicles.bix": return 24
             case "charactershd.bix": return 8
-            case "seekfreeboot.bix": return 8
+            case "seekfreeboot.bix": return 12
             case "ui.bix": return 24
             default: return 0
             }
@@ -2312,7 +2324,13 @@ final class GameDataImportModel: ObservableObject {
         // 1164=52, 389=41, 448=7, 620, 1471, 1515, ...), then the
         // 1.5.0 street entries. Indexes are a priority hint only.
         case "game.bix": priorityEntries = [1496, 569, 1190, 519, 4317, 5176, 63, 514, 2033, 1388, 1164, 389, 448, 620, 1471, 1515, 236, 3667, 255, 972, 278, 238, 3329, 1429, 106, 312, 277, 474, 1075, 691, 1171, 516, 563, 910, 515, 269, 372, 96]
-        case "vehicles.bix": priorityEntries = [9, 616, 6, 8, 18]
+        // Teil A (offline-verified): 434 = LIMO01 body, 631 =
+        // shared V_PAINT01_D/V_GLASS01_D/V_ENGINE01_D, 510 =
+        // V_LIMO01_MISC01_D + glass, 143 = CUNGSAU02 body,
+        // 318 = CUNGSAU misc/glass/engine, 9 = WHEELSTYLE05
+        // mesh, 616 = its texture. Without 434/631 the car had
+        // no paint/glass diffuse at all (blue/grey block).
+        case "vehicles.bix": priorityEntries = [434, 631, 510, 143, 318, 9, 616, 6, 8, 18]
         // 526 = HUD core (minimap ring/meter/region), 1866 = HD
         // icons, 980 = Night Market minimap tile seed. 2.3 UI
         // (offline-verified): 265 = SD_LOGO (DXT5; entry 157 is a
@@ -2324,7 +2342,9 @@ final class GameDataImportModel: ObservableObject {
         case "ui.bix": priorityEntries = [526, 1866, 265, 109, 704, 1028, 52, 351, 443, 1325, 1402, 2063, 1994, 372, 463, 54, 980]
         case "animationnis.bix": priorityEntries = [13]
         case "global.bix": priorityEntries = [343, 352, 809]
-        case "seekfreeboot.bix": priorityEntries = [15, 28]
+        // 12 = LIMO01 body, 14 = WHEELSTYLE12 wheel mesh,
+        // 15 = limo misc/glass textures, 28 = wheel texture.
+        case "seekfreeboot.bix": priorityEntries = [12, 14, 15, 28, 25]
         default: priorityEntries = []
         }
         let priorityRank = Dictionary(
@@ -2654,7 +2674,11 @@ final class GameDataImportModel: ObservableObject {
                 return $0.width * $0.height > $1.width * $1.height
             }
             for texture in rankedTextures
-            where texture.width >= 32 && texture.height >= 32 &&
+            where (texture.width >= 32 && texture.height >= 32 ||
+                   // V_PAINT01_D is a 16x16 white paint swatch;
+                   // dropping it left every car unpainted.
+                   referencedIds.contains(texture.resourceId) &&
+                   texture.width >= 16 && texture.height >= 16) &&
                 // _S/_N maps are never displayed as diffuse and must
                 // not consume the texture cap.
                 diffuseNameScore(texture.name) > 0 &&
@@ -3155,10 +3179,17 @@ final class GameDataImportModel: ObservableObject {
             let isDiffuseSibling = upper.hasSuffix("_D") &&
                 diffuseStems.contains(
                     String(upper.dropLast(2)))
+            // _N sibling of a diffuse stem: without it the
+            // renderer's _D->_N name pairing almost never hits
+            // for streamed city (flat walls/ground). _S is never
+            // kept: specular maps must not pose as diffuse.
+            let isNormalSibling = upper.hasSuffix("_N") &&
+                diffuseStems.contains(
+                    String(upper.dropLast(2)))
             // UI entries have no meshes; keep their textures too.
             return (diffuseIds.isEmpty ||
                     diffuseIds.contains(texture.resourceId) ||
-                    isDiffuseSibling) &&
+                    isDiffuseSibling || isNormalSibling) &&
                 !upper.hasSuffix("_S") && !upper.contains("_S_")
         }
         return StreamedCityEntry(
@@ -3239,7 +3270,7 @@ final class GameDataImportModel: ObservableObject {
         }
         guard let magic = readBytes(4),
               magic == Data([0x53, 0x44, 0x50, 0x54]), // "SDPT"
-              readU32() == 7,
+              readU32() == 8,
               let textureCount = readU32(),
               let meshCount = readU32(),
               let descriptors = readU32(),
@@ -3280,7 +3311,9 @@ final class GameDataImportModel: ObservableObject {
                   let interpretationLength = readU32(),
                   let interpretationData = readBytes(Int(interpretationLength)),
                   let rgbaLength = readU32(),
-                  let rgba = readBytes(Int(rgbaLength))
+                  let rgba = readBytes(Int(rgbaLength)),
+                  let bcLength = readU32(),
+                  let bc = readBytes(Int(bcLength))
             else { return extraction }
             guard let variantCount = readU32() else { return extraction }
             var variants: [TextureVariantPreview] = []
@@ -3316,6 +3349,10 @@ final class GameDataImportModel: ObservableObject {
                 validationScore: Int(validationScore),
                 interpretation: String(data: interpretationData, encoding: .utf8) ?? "")
             preview.variants = variants
+            if !bc.isEmpty, formatCode >= 1, formatCode <= 3 {
+                preview.bcData = bc
+                preview.bcFormat = Int(formatCode)
+            }
             extraction.textures.append(preview)
         }
         for _ in 0..<meshCount {

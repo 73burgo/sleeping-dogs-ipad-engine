@@ -39,6 +39,7 @@ add_library(sdie_core STATIC
     engine/core/src/ResourceSignature.cpp
     engine/core/src/RoadNetwork.cpp
     engine/core/src/SceneChunk.cpp
+    engine/core/src/SkookumGameslice.cpp
     engine/core/src/StoryMissions.cpp
     engine/core/src/VehiclePhysics.cpp
     engine/core/src/WwiseAudio.cpp
@@ -69,6 +70,11 @@ if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_link_libraries(sdie_story_tests PRIVATE sdie_core)
     sdie_enable_warnings(sdie_story_tests)
     add_test(NAME sdie_story_tests COMMAND sdie_story_tests)
+
+    add_executable(sdie_skookum_tests tests/unit/SkookumGamesliceTests.cpp)
+    target_link_libraries(sdie_skookum_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_skookum_tests)
+    add_test(NAME sdie_skookum_tests COMMAND sdie_skookum_tests)
 
     add_executable(sdie_vehicle_tests tests/unit/VehiclePhysicsTests.cpp)
     target_link_libraries(sdie_vehicle_tests PRIVATE sdie_core)

@@ -476,6 +476,17 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
         // texture; smoothness is only a sanity signal now.
         texture.validationScore =
             exactLength ? std::max(90, smoothness) : smoothness;
+        if (mode >= 1 && mode <= 3) {
+            // Stored payload is base mip + mip chain prefix; keep
+            // the whole chain when its length matches exactly,
+            // otherwise just the base mip (renderer regenerates
+            // nothing for BC, so a partial chain would sample
+            // garbage in the tail levels).
+            const std::size_t stored = exactLength
+                ? static_cast<std::size_t>(tempLength) : baseBytes;
+            texture.bcBlocks.assign(
+                temp + tempOffset, temp + tempOffset + stored);
+        }
         texture.interpretation =
             "perm/temp-pair " +
             std::string(mode == 0 ? "RGBA32" : "DXT" + std::to_string(mode)) +
@@ -856,7 +867,8 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
 }
 
 // Blob layout (little-endian):
-//   char[4] "SDPT", u32 version=7 (v6 scenes, v7 skinning tail)
+//   char[4] "SDPT", u32 version=8 (v6 scenes, v7 skinning tail,
+//   v8 raw BC blocks per texture for native Metal upload)
 //   u32 textureCount, u32 meshCount
 //   u32 textureDescriptors, u32 materialChunks, u32 streamChunks,
 //   u32 meshInfoChunks, u32 skeletonChunks, u32 chunkCount
@@ -887,7 +899,7 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
         out.insert(out.end(), bytes, bytes + n);
     };
     putBytes("SDPT", 4);
-    put32(7);
+    put32(8);
     put32(static_cast<std::uint32_t>(result.textures.size()));
     put32(static_cast<std::uint32_t>(result.meshes.size()));
     put32(static_cast<std::uint32_t>(result.textureDescriptors));
@@ -916,6 +928,8 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
         putBytes(texture.interpretation.data(), texture.interpretation.size());
         put32(static_cast<std::uint32_t>(texture.rgba.size()));
         putBytes(texture.rgba.data(), texture.rgba.size());
+        put32(static_cast<std::uint32_t>(texture.bcBlocks.size()));
+        putBytes(texture.bcBlocks.data(), texture.bcBlocks.size());
         put32(static_cast<std::uint32_t>(texture.variants.size()));
         for (const auto& variant : texture.variants) {
             put32(static_cast<std::uint32_t>(variant.score));
