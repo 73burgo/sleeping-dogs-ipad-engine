@@ -204,7 +204,19 @@ struct ContentView: View {
             isGameDataPanelVisible
     }
 
+    // Body is split into small sub-expressions: one long
+    // modifier chain made the Swift type checker time out
+    // ("unable to type-check this expression in reasonable
+    // time", ContentView:270). Each helper below applies only
+    // a few modifiers, so every expression stays cheap.
     var body: some View {
+        chromeModifiers(
+            dataObservers(
+                overlayObservers(
+                    startupModifiers(rootStack))))
+    }
+
+    private var rootStack: some View {
         ZStack {
             PlayableGameView(textures: gameDataImporter.realTextures,
                              meshes: gameDataImporter.extractionStats.realMeshes,
@@ -261,87 +273,111 @@ struct ContentView: View {
                 }
             }
         }
-        .task {
-            syncOverlayPause()
-            gameDataImporter.startAutomaticallyIfNeeded()
-            loadGfxAnchors()
-            loadCoreUITextures()
-            loadStorySave()
-            gameAudio.attach(
-                folderURL: gameDataImporter.resolveGameFolderURL())
-        }
-        .onChange(of: showMainMenu) { _, _ in syncOverlayPause() }
-        .onChange(of: showPressStart) { _, _ in syncOverlayPause() }
-        .onChange(of: showMap) { _, _ in syncOverlayPause() }
-        .onChange(of: showDevMenu) { _, _ in syncOverlayPause() }
-        .onChange(of: showHUDEditor) { _, _ in syncOverlayPause() }
-        .onChange(of: isTextureGalleryVisible) { _, _ in
-            syncOverlayPause()
-        }
-        .onChange(of: isGameDataPanelVisible) { _, _ in
-            syncOverlayPause()
-        }
-        .onChange(of: isLoading) { _, loading in
-            syncOverlayPause()
-            if loading {
-                gameAudio.playLongForm(.loadingLoop)
-            } else {
-                gameAudio.stopLongForm(.loadingLoop)
-            }
-        }
-        .onChange(of: input.isPaused) { _, paused in
-            // Original pause music event (Play_mus_pause).
-            if paused && !showMainMenu {
-                gameAudio.playLongForm(.pauseMusic)
-            } else {
-                gameAudio.stopLongForm(.pauseMusic)
-            }
-        }
-        .confirmationDialog(
-            locDE(0xB4321952,
-                  "Wenn Sie ein neues Spiel starten, wird die Speicherdatei der Automatischen Speicherung überschrieben. Fortfahren?"),
-            isPresented: $confirmNewGame,
-            titleVisibility: .visible) {
-            Button(locDE(0xD1D8801D, "Neues Spiel"),
-                   role: .destructive) { startNewGame() }
-            Button(locDE(0x75D554FE, "ZURÜCK"), role: .cancel) {}
-        }
-        .onChange(of: gameDataImporter.extractionStats.gfxChunks.count) { _, _ in
-            loadGfxAnchors()
-        }
-        .onChange(of: gameDataImporter.extractionStats.uiTextureEntryByName.count) { _, _ in
-            loadCoreUITextures()
-            loadMinimapTiles()
-            // 2.5.0: gameplay audio hooks need the folder attached
-            // before the first punch/footstep, not just on menu taps.
-            gameAudio.attach(
-                folderURL: gameDataImporter.resolveGameFolderURL())
-        }
-        .onChange(of: gameDataImporter.scanStage) { _, _ in
-            // The loading artwork can only decode once UI.big has
-            // been catalogued mid-scan; retry on every stage change
-            // so the loading screen gains the real background as
-            // early as possible instead of staying on the gradient.
-            if uiImages["LOADING_BACKGROUND_01"] == nil ||
-                uiImages["SD_LOGO"] == nil {
+    }
+
+    private func startupModifiers<Content: View>(
+        _ content: Content
+    ) -> some View {
+        content
+            .task {
+                syncOverlayPause()
+                gameDataImporter.startAutomaticallyIfNeeded()
+                loadGfxAnchors()
                 loadCoreUITextures()
+                loadStorySave()
+                gameAudio.attach(
+                    folderURL: gameDataImporter.resolveGameFolderURL())
             }
-        }
-        .onChange(of: input.districtName) { _, _ in
-            regionFlashUntil = Date().addingTimeInterval(3.5)
-            // Expire deterministically: Date() in the view body
-            // never re-evaluates on its own, so the plate used
-            // to stick (or never appear) unpredictably.
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 3_600_000_000)
-                if Date() >= regionFlashUntil {
-                    regionFlashUntil = .distantPast
+            .onChange(of: showMainMenu) { _, _ in syncOverlayPause() }
+            .onChange(of: showPressStart) { _, _ in syncOverlayPause() }
+            .onChange(of: showMap) { _, _ in syncOverlayPause() }
+    }
+
+    private func overlayObservers<Content: View>(
+        _ content: Content
+    ) -> some View {
+        content
+            .onChange(of: showDevMenu) { _, _ in syncOverlayPause() }
+            .onChange(of: showHUDEditor) { _, _ in syncOverlayPause() }
+            .onChange(of: isTextureGalleryVisible) { _, _ in
+                syncOverlayPause()
+            }
+            .onChange(of: isGameDataPanelVisible) { _, _ in
+                syncOverlayPause()
+            }
+            .onChange(of: isLoading) { _, loading in
+                syncOverlayPause()
+                if loading {
+                    gameAudio.playLongForm(.loadingLoop)
+                } else {
+                    gameAudio.stopLongForm(.loadingLoop)
                 }
             }
-            loadUITextures([regionTextureName])
-        }
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
+            .onChange(of: input.isPaused) { _, paused in
+                // Original pause music event (Play_mus_pause).
+                if paused && !showMainMenu {
+                    gameAudio.playLongForm(.pauseMusic)
+                } else {
+                    gameAudio.stopLongForm(.pauseMusic)
+                }
+            }
+    }
+
+    private func dataObservers<Content: View>(
+        _ content: Content
+    ) -> some View {
+        content
+            .confirmationDialog(
+                locDE(0xB4321952,
+                      "Wenn Sie ein neues Spiel starten, wird die Speicherdatei der Automatischen Speicherung überschrieben. Fortfahren?"),
+                isPresented: $confirmNewGame,
+                titleVisibility: .visible) {
+                Button(locDE(0xD1D8801D, "Neues Spiel"),
+                       role: .destructive) { startNewGame() }
+                Button(locDE(0x75D554FE, "ZURÜCK"), role: .cancel) {}
+            }
+            .onChange(of: gameDataImporter.extractionStats.gfxChunks.count) { _, _ in
+                loadGfxAnchors()
+            }
+            .onChange(of: gameDataImporter.extractionStats.uiTextureEntryByName.count) { _, _ in
+                loadCoreUITextures()
+                loadMinimapTiles()
+                // 2.5.0: gameplay audio hooks need the folder attached
+                // before the first punch/footstep, not just on menu taps.
+                gameAudio.attach(
+                    folderURL: gameDataImporter.resolveGameFolderURL())
+            }
+    }
+
+    private func chromeModifiers<Content: View>(
+        _ content: Content
+    ) -> some View {
+        content
+            .onChange(of: gameDataImporter.scanStage) { _, _ in
+                // The loading artwork can only decode once UI.big has
+                // been catalogued mid-scan; retry on every stage change
+                // so the loading screen gains the real background as
+                // early as possible instead of staying on the gradient.
+                if uiImages["LOADING_BACKGROUND_01"] == nil ||
+                    uiImages["SD_LOGO"] == nil {
+                    loadCoreUITextures()
+                }
+            }
+            .onChange(of: input.districtName) { _, _ in
+                regionFlashUntil = Date().addingTimeInterval(3.5)
+                // Expire deterministically: Date() in the view body
+                // never re-evaluates on its own, so the plate used
+                // to stick (or never appear) unpredictably.
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 3_600_000_000)
+                    if Date() >= regionFlashUntil {
+                        regionFlashUntil = .distantPast
+                    }
+                }
+                loadUITextures([regionTextureName])
+            }
+            .statusBarHidden(true)
+            .persistentSystemOverlays(.hidden)
     }
 
     // MARK: - Original GFx anchors (Hud/MainMenu/PauseMenu)
@@ -1820,101 +1856,176 @@ struct ContentView: View {
 
     // MARK: - Debug HUD (dev menu only)
 
+    // Debug HUD is split into small sub-expressions with
+    // explicitly typed String helpers: the single VStack with
+    // long interpolations made the Swift type checker time out
+    // ("unable to type-check this expression in reasonable
+    // time", ContentView:1855).
+    private var debugCityTitle: String {
+        if gameDataImporter.extractionStats.cityCatalog.isComplete {
+            return "Sleeping Dogs — Hong Kong (ganze Stadt)"
+        }
+        if gameDataImporter.extractionStats.scenes.isEmpty {
+            return "Sleeping Dogs — Hong Kong Night Street"
+        }
+        return "Sleeping Dogs — North Point Night Market"
+    }
+
+    private var debugIntroLine: String {
+        let missions: Int32 = sdieIntroMissionCount()
+        let nis: Int32 = sdieIntroNisCount()
+        let valid: String = sdieIntroValidate() == 1 ? "ja" : "nein"
+        return "Intro-Katalog: \(missions) Missionen, "
+            + "\(nis) NIS, valide: \(valid) (noch nicht spielbar)"
+    }
+
+    private var debugFpsLine: String {
+        let format: String = "FPS %.0f · %.1f ms avg · %.1f ms worst"
+            + " · 1%% low %.0f · Scale %.0f%%"
+        return String(
+            format: format,
+            input.framesPerSecond,
+            input.frameTimeMilliseconds,
+            input.worstFrameTimeMilliseconds,
+            input.onePercentLowFramesPerSecond,
+            input.renderScale * 100)
+    }
+
+    private var debugTexturesLine: String {
+        let total: Int = gameDataImporter.realTextures.count
+        let validated: Int = gameDataImporter.realTextures
+            .filter { $0.isValidated }.count
+        let meshes: Int =
+            gameDataImporter.extractionStats.realMeshes.count
+        let diffuse: Int =
+            gameDataImporter.extractionStats.diffuseMapped
+        return "Real textures: \(total) (validated \(validated)) · "
+            + "Real meshes: \(meshes) · "
+            + "Diffuse mapped: \(diffuse)"
+    }
+
+    private var debugQcmpLine: String {
+        let ok: Int = gameDataImporter.extractionStats.qcmpSuccesses
+        let verts: Int = gameDataImporter.extractionStats.realVertices
+        return "QCMP OK: \(ok) · \(verts) verts"
+    }
+
+    private var debugGfxLine: String {
+        let chunks = gameDataImporter.extractionStats.gfxChunks
+        let names: String = chunks.keys.sorted()
+            .joined(separator: ", ")
+        let mask: Int = Int(minimapMaskDiameter)
+        let ring: Int = Int(minimapRingDiameter)
+        let origin: String = gfxAnchors["Hud/circle_mask"] != nil
+            ? "(Original Hud)" : "(Fallback, Hud-Chunk fehlt)"
+        return "GFx-Movies: \(chunks.count) (\(names)) · "
+            + "Anker: \(gfxAnchors.count) · Minimap-Maske "
+            + "\(mask)pt/Ring \(ring)pt \(origin)"
+    }
+
+    private var debugStoryLine: String {
+        let mask: Int = saveField(8)
+        return "Story: Slice \(introSlice), "
+            + "Intro-Maske \(mask), Ziel: \(storyObjectiveText)"
+    }
+
+    private var debugIntroRuntimeLine: String {
+        let reach: Int32 = sdieCampaignReachIndicatorCount()
+        let anchors: Int32 = sdieCampaignAnchorCount()
+        let nis: Int32 = sdieCampaignNisCameraCount()
+        return "Intro-Runtime: \(reach)/65 Objectives mit echtem "
+            + "XML-Indikator, \(anchors) identifizierte Anker, "
+            + "\(nis) NIS-Szenen mit Kamera-Clip (Playback offen)"
+    }
+
+    @ViewBuilder
+    private var debugHeader: some View {
+        Text(debugCityTitle)
+            .font(.headline)
+        Text(milestoneName)
+            .font(.caption)
+        Text(debugIntroLine)
+            .font(.caption)
+        Text("Version \(engineVersion) · Build \(buildNumber)")
+        Text(debugFpsLine)
+        Text(String(format: "Position %.1f, %.1f",
+                    input.playerPosition.x, input.playerPosition.z))
+        Text(debugTexturesLine)
+        Text(debugQcmpLine)
+        Text(debugGfxLine)
+        Text(characterLine)
+        if !input.sceneMeshNames.isEmpty {
+            Text(input.sceneMeshNames).lineLimit(2)
+        }
+        if !input.nearbyText.isEmpty {
+            Text(input.nearbyText).lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var debugButtons: some View {
+        HStack(spacing: 10) {
+            smallMenuButton("Texturen") { isTextureGalleryVisible = true }
+            smallMenuButton("Game Data") { isGameDataPanelVisible = true }
+            smallMenuButton("Menümusik") {
+                gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
+                gameAudio.startMenuMusic()
+            }
+            smallMenuButton("Ambient") {
+                gameAudio.startCityAmbient()
+            }
+            smallMenuButton("Score") {
+                gameAudio.playLongForm(.scoreA)
+            }
+            smallMenuButton("Radio (offen)") { gameAudio.startRadio() }
+            smallMenuButton("Audio stoppen") { gameAudio.stopAll() }
+        }
+        HStack(spacing: 10) {
+            smallMenuButton("Dialog VE-Intro") {
+                gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
+                gameAudio.playDialogueStream(streamId: 440435669)
+            }
+            smallMenuButton(input.isNight ? "Tag" : "Nacht") {
+                input.isNight.toggle()
+            }
+            smallMenuButton("Intro-Slice weiter") {
+                devAdvanceIntroSlice()
+            }
+            smallMenuButton("Spielstand löschen") {
+                saveData = nil
+                introSlice = 0
+                persistStorySave()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var debugFooter: some View {
+        Text("Audio: \(gameAudio.status)")
+        if !gameAudio.dialogueCueLabel.isEmpty {
+            Text("Dialog-Cue: \(gameAudio.dialogueCueLabel)")
+        }
+        Text(debugStoryLine)
+        Text(debugIntroRuntimeLine)
+        Text("Komponenten (FOUND/EXTRACTED/CONVERTED/INTEGRATED/FUNCTIONAL/HOST-TESTED/VERIFIED):")
+            .font(.caption.bold())
+        ForEach(0..<Int(sdieIntroStatusCount()), id: \.self) {
+            index in
+            VStack(alignment: .leading, spacing: 1) {
+                Text(statusLine(index))
+                if let gap = sdieIntroStatusGap(Int32(index)) {
+                    Text(String(cString: gap))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+        }
+    }
+
     private var debugHUD: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(gameDataImporter.extractionStats.cityCatalog.isComplete
-                 ? "Sleeping Dogs — Hong Kong (ganze Stadt)"
-                 : gameDataImporter.extractionStats.scenes.isEmpty
-                 ? "Sleeping Dogs — Hong Kong Night Street"
-                 : "Sleeping Dogs — North Point Night Market")
-                .font(.headline)
-            Text(milestoneName)
-                .font(.caption)
-            Text("Intro-Katalog: \(sdieIntroMissionCount()) Missionen, "
-                 + "\(sdieIntroNisCount()) NIS, valide: "
-                 + "\(sdieIntroValidate() == 1 ? "ja" : "nein")"
-                 + " (noch nicht spielbar)")
-                .font(.caption)
-            Text("Version \(engineVersion) · Build \(buildNumber)")
-            Text(String(
-                format: "FPS %.0f · %.1f ms avg · %.1f ms worst"
-                    + " · 1%% low %.0f · Scale %.0f%%",
-                input.framesPerSecond,
-                input.frameTimeMilliseconds,
-                input.worstFrameTimeMilliseconds,
-                input.onePercentLowFramesPerSecond,
-                input.renderScale * 100))
-            Text(String(format: "Position %.1f, %.1f",
-                        input.playerPosition.x, input.playerPosition.z))
-            Text("Real textures: \(gameDataImporter.realTextures.count) (validated \(gameDataImporter.realTextures.filter { $0.isValidated }.count)) · " +
-                 "Real meshes: \(gameDataImporter.extractionStats.realMeshes.count) · " +
-                 "Diffuse mapped: \(gameDataImporter.extractionStats.diffuseMapped)")
-            Text("QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses) · " +
-                 "\(gameDataImporter.extractionStats.realVertices) verts")
-            Text("GFx-Movies: \(gameDataImporter.extractionStats.gfxChunks.count) " +
-                 "(\(gameDataImporter.extractionStats.gfxChunks.keys.sorted().joined(separator: ", "))) · " +
-                 "Anker: \(gfxAnchors.count) · Minimap-Maske " +
-                 "\(Int(minimapMaskDiameter))pt/Ring \(Int(minimapRingDiameter))pt " +
-                 (gfxAnchors["Hud/circle_mask"] != nil
-                    ? "(Original Hud)" : "(Fallback, Hud-Chunk fehlt)"))
-            Text(characterLine)
-            if !input.sceneMeshNames.isEmpty {
-                Text(input.sceneMeshNames).lineLimit(2)
-            }
-            if !input.nearbyText.isEmpty {
-                Text(input.nearbyText).lineLimit(1)
-            }
-            HStack(spacing: 10) {
-                smallMenuButton("Texturen") { isTextureGalleryVisible = true }
-                smallMenuButton("Game Data") { isGameDataPanelVisible = true }
-                smallMenuButton("Menümusik") {
-                    gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
-                    gameAudio.startMenuMusic()
-                }
-                smallMenuButton("Ambient") {
-                    gameAudio.startCityAmbient()
-                }
-                smallMenuButton("Score") {
-                    gameAudio.playLongForm(.scoreA)
-                }
-                smallMenuButton("Radio (offen)") { gameAudio.startRadio() }
-                smallMenuButton("Audio stoppen") { gameAudio.stopAll() }
-            }
-            HStack(spacing: 10) {
-                smallMenuButton("Dialog VE-Intro") {
-                    gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
-                    gameAudio.playDialogueStream(streamId: 440435669)
-                }
-                smallMenuButton(input.isNight ? "Tag" : "Nacht") {
-                    input.isNight.toggle()
-                }
-                smallMenuButton("Intro-Slice weiter") {
-                    devAdvanceIntroSlice()
-                }
-                smallMenuButton("Spielstand löschen") {
-                    saveData = nil
-                    introSlice = 0
-                    persistStorySave()
-                }
-            }
-            Text("Audio: \(gameAudio.status)")
-            if !gameAudio.dialogueCueLabel.isEmpty {
-                Text("Dialog-Cue: \(gameAudio.dialogueCueLabel)")
-            }
-            Text("Story: Slice \(introSlice), Intro-Maske \(saveField(8)), Ziel: \(storyObjectiveText)")
-            Text("Intro-Runtime: \(sdieCampaignReachIndicatorCount())/65 Objectives mit echtem XML-Indikator, \(sdieCampaignAnchorCount()) identifizierte Anker, \(sdieCampaignNisCameraCount()) NIS-Szenen mit Kamera-Clip (Playback offen)")
-            Text("Komponenten (FOUND/EXTRACTED/CONVERTED/INTEGRATED/FUNCTIONAL/HOST-TESTED/VERIFIED):")
-                .font(.caption.bold())
-            ForEach(0..<Int(sdieIntroStatusCount()), id: \.self) {
-                index in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(statusLine(index))
-                    if let gap = sdieIntroStatusGap(Int32(index)) {
-                        Text(String(cString: gap))
-                            .foregroundStyle(.white.opacity(0.6))
-                    }
-                }
-            }
+            debugHeader
+            debugButtons
+            debugFooter
         }
         .font(.system(.caption, design: .monospaced))
         .foregroundStyle(.white)
