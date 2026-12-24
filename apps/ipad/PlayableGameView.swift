@@ -840,7 +840,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
             func rank(_ group: [RealMesh]) -> Int {
                 var score = group.reduce(0) { $0 + $1.indices.count }
-                if isWeiGroup { score += 2_000_000 }
+                if group.contains(where: { $0.name.uppercased().contains("WEI_HEAD") }) { score += 2_000_000 }
                 for mesh in group {
                     let name = mesh.name.uppercased()
                     if name.contains("WEI") || name.contains("SHEN") ||
