@@ -286,9 +286,10 @@ struct AdaptiveTouchHUD: View {
                  ? 0.30 : control.opacity)
         .scaleEffect(active ? 1.07 : 1.0)
         .position(center)
-        .gesture(editorVisible
-                 ? AnyGesture(editorGesture(control, safe: safe))
-                 : AnyGesture(playGesture(control, diameter: diameter)))
+        .gesture(editorGesture(control, safe: safe),
+                 including: editorVisible ? .all : .none)
+        .gesture(playGesture(control, diameter: diameter),
+                 including: editorVisible ? .none : .all)
     }
 
     private func playGesture(_ control: HUDControlLayout,
