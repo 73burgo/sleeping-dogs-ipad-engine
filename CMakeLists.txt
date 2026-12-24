@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SleepingDogsIPadEngine
-    VERSION 2.1.0
+    VERSION 2.2.0
     DESCRIPTION "Native iPadOS C++ and Metal engine research project"
     LANGUAGES C CXX
 )

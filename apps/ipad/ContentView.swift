@@ -518,20 +518,27 @@ struct ContentView: View {
     }
 
     private var cameraDragGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
+        // Free look (2.2.0): full 360-degree orbit, pitch from
+        // looking up at the towers to down at Wei's feet.
+        DragGesture(minimumDistance: 4)
             .onChanged { value in
+                input.cameraLookActive = true
                 if let last = lastCameraDrag {
-                    // Temporary look only; decays back behind Wei.
-                    input.cameraLookYaw = min(1.2, max(-1.2,
-                        input.cameraLookYaw -
-                        Float(value.translation.width - last.width) * 0.008))
-                    input.cameraLookPitch = min(0.5, max(-0.25,
+                    var yaw = input.cameraLookYaw -
+                        Float(value.translation.width - last.width) * 0.009
+                    while yaw > Float.pi { yaw -= 2 * Float.pi }
+                    while yaw < -Float.pi { yaw += 2 * Float.pi }
+                    input.cameraLookYaw = yaw
+                    input.cameraLookPitch = min(0.85, max(-0.55,
                         input.cameraLookPitch +
-                        Float(value.translation.height - last.height) * 0.006))
+                        Float(value.translation.height - last.height) * 0.007))
                 }
                 lastCameraDrag = value.translation
             }
-            .onEnded { _ in lastCameraDrag = nil }
+            .onEnded { _ in
+                lastCameraDrag = nil
+                input.cameraLookActive = false
+            }
     }
 
 }

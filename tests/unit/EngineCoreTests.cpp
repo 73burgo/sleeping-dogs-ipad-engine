@@ -156,7 +156,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "2.1.0", "engine version is 2.1.0");
+    passed &= check(sdie::engineVersion() == "2.2.0", "engine version is 2.2.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1712,7 +1712,7 @@ int main() {
                         "ground height from AABB top");
     }
 
-    // Combat AI (2.1.0): approach -> circle -> telegraph (counter
+    // Combat AI (2.2.0): approach -> circle -> telegraph (counter
     // window) -> strike damages Wei -> recover; hits stun; KO ends.
     {
         using namespace sdie::combat;

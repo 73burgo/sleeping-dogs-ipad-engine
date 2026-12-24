@@ -88,10 +88,13 @@ final class PlayableInputModel: ObservableObject {
     @Published var punchPressed = false
     @Published var blockPressed = false
     @Published var dodgePressed = false
-    /// Temporary look offset from a drag; decays back to the
-    /// original behind-Wei camera (2.0.0, no free camera).
+    /// Free-look offset (2.2.0): drag orbits a full 360 degrees
+    /// around Wei and pitches up/down; it stays where the player
+    /// leaves it and only eases back behind Wei after seconds of
+    /// moving without touching the camera, like the original.
     @Published var cameraLookYaw: Float = 0
     @Published var cameraLookPitch: Float = 0
+    @Published var cameraLookActive = false
     @Published var isNight = true
     @Published var npcPositions: [SIMD3<Float>] = []
     @Published var carPosition = SIMD3<Float>(-2.5, 0, -30)
@@ -254,6 +257,13 @@ struct PlayableGameView: UIViewRepresentable {
         private var cameraPitchSmooth: Float = 0.17
         private var cameraDistanceSmooth: Float = 4.3
         private var cameraTargetSmooth = SIMD3<Float>(0, 1.6, 8)
+        private var lastLookYaw: Float = 0
+        private var lastLookPitch: Float = 0
+        private var lastLookChangeAt: Float = -100
+        private var lastGroundY: Float = 0
+        private var blockClipName = "DEF_Block_HI_Center"
+        private var counterIndex = 0
+        private var grabUntil: Float = -10
         private var combatClip: String?
         private var combatUntil: Float = -10
         private var comboIndex = 0
@@ -286,6 +296,7 @@ struct PlayableGameView: UIViewRepresentable {
         private var storyActive = false
         private var wasStoryPressed = false
         private var localizationLoaded = false
+        private var animationKey = -1
         private var localizationKey = 0
         private var trafficCars: [(pos: SIMD3<Float>, yaw: Float, speed: Float)] = []
         // Lane traffic (2.1.0): cars follow original RoadNetwork
@@ -402,7 +413,7 @@ struct PlayableGameView: UIViewRepresentable {
                                          texture2d<float> image [[texture(0)]]) {
                 constexpr sampler linearSampler(
                     mag_filter::linear, min_filter::linear,
-                    mip_filter::linear, max_anisotropy(8),
+                    mip_filter::linear, max_anisotropy(4),
                     address::repeat);
                 float3 n = normalize(in.normal);
                 float diffuse = max(dot(n, normalize(uniforms.lightDirection)), 0.0);
@@ -439,6 +450,25 @@ struct PlayableGameView: UIViewRepresentable {
                                   clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
                 float3 rgb = tex.rgb * in.color.rgb *
                     (ambient * hemi + 0.9 * diffuse + warm) * ao;
+                // Specular (2.2.0): diffuse alpha is the original
+                // specular mask; Blinn-Phong from the key light
+                // plus neon rim at night gives wet Hong Kong
+                // surfaces instead of flat matte colour.
+                float3 viewDir0 = normalize(
+                    uniforms.cameraPosition - in.world);
+                float3 halfDir = normalize(
+                    normalize(uniforms.lightDirection) + viewDir0);
+                float spec = pow(max(dot(n, halfDir), 0.0), 42.0) *
+                    tex.a * 0.22;
+                rgb += spec * mix(float3(1.0, 0.95, 0.85),
+                                  float3(0.65, 0.8, 1.0),
+                                  uniforms.night);
+                float rim = pow(1.0 - max(dot(n, viewDir0), 0.0),
+                                3.0);
+                rgb += rim * uniforms.night *
+                    float3(0.10, 0.16, 0.30) *
+                    clamp(1.0 - length(in.world -
+                        uniforms.cameraPosition) / 60.0, 0.0, 1.0);
                 // Wet-street sheen: grazing view on upward faces.
                 float3 viewDir = normalize(uniforms.cameraPosition - in.world);
                 float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
@@ -456,10 +486,14 @@ struct PlayableGameView: UIViewRepresentable {
                 float3 fogColor = mix(float3(0.35,0.55,0.75),
                                       float3(0.04,0.06,0.14), uniforms.night);
                 rgb = mix(rgb, fogColor, clamp(fog, 0.0, 0.92));
-                // Colour grading + vignette.
+                // Colour grading: saturation, filmic shoulder
+                // (ACES approximation) so neon highlights roll
+                // off instead of clipping, then vignette.
                 float luma = dot(rgb, float3(0.299, 0.587, 0.114));
-                rgb = mix(float3(luma), rgb, 1.28);
-                rgb = (rgb - 0.5) * 1.06 + 0.5;
+                rgb = mix(float3(luma), rgb, 1.32);
+                rgb = clamp(rgb * (2.51 * rgb + 0.03) /
+                            (rgb * (2.43 * rgb + 0.59) + 0.14),
+                            0.0, 1.0);
                 float2 uv = in.position.xy / uniforms.viewport;
                 float vignette = 1.0 - 0.38 * pow(length(uv - 0.5) * 1.35, 2.0);
                 rgb *= clamp(vignette, 0.55, 1.0);
@@ -538,9 +572,7 @@ struct PlayableGameView: UIViewRepresentable {
         }
 
         func setTextures(_ previews: [RealTexturePreview]) {
-            let key = previews.map {
-                "\($0.archivePath)#\($0.entryIndex)#\($0.width)x\($0.height)"
-            }.joined(separator: "|")
+            let key = "\(previews.count)-\(previews.reduce(0) { $0 + $1.entryIndex + $1.width })"
             guard key != textureKey, let device else { return }
             textureKey = key
             staticDirty = true
@@ -805,9 +837,7 @@ struct PlayableGameView: UIViewRepresentable {
         }
 
         func setMeshes(_ meshes: [RealMesh]) {
-            let key = meshes.map {
-                "\($0.archivePath)#\($0.entryIndex)#\($0.vertexCount)#\($0.indices.count)"
-            }.joined(separator: "|")
+            let key = "\(meshes.count)-\(meshes.reduce(0) { $0 + $1.entryIndex + $1.vertexCount })"
             guard key != meshKey else { return }
             meshKey = key
             realMeshes = meshes
@@ -815,9 +845,7 @@ struct PlayableGameView: UIViewRepresentable {
         }
 
         func setScenes(_ scenes: [SceneData]) {
-            let key = scenes.map {
-                "\($0.name)#\($0.entryIndex)#\($0.instances.count)"
-            }.joined(separator: "|")
+            let key = "\(scenes.count)-\(scenes.reduce(0) { $0 + $1.instances.count })"
             guard key != sceneKey else { return }
             sceneKey = key
             // Explicit slice: entry 1496 placement + 2033 merged
@@ -1317,8 +1345,11 @@ struct PlayableGameView: UIViewRepresentable {
         }
 
         func setAnimation(skeleton: Data?, clips: [String: Data]) {
-            guard skeleton != skeletonChunk || clips != animationChunks
-            else { return }
+            let animKey = (skeleton?.count ?? 0) * 100000 +
+                clips.count * 1000 +
+                clips.values.reduce(0) { $0 + $1.count } % 997
+            guard animKey != animationKey else { return }
+            animationKey = animKey
             skeletonChunk = skeleton
             animationChunks = clips
             boneIndexByName = [:]
@@ -1398,9 +1429,12 @@ struct PlayableGameView: UIViewRepresentable {
             } else if elapsed < dodgeUntil &&
                 animationChunks["DEF_Evade_Dodge"] != nil {
                 desired = "DEF_Evade_Dodge"
+            } else if elapsed < grabUntil &&
+                animationChunks["GRA_Trans_Ready2IdleFront_Player_GI"] != nil {
+                desired = "GRA_Trans_Ready2IdleFront_Player_GI"
             } else if elapsed < blockUntil &&
-                animationChunks["DEF_Block_HI_Center"] != nil {
-                desired = "DEF_Block_HI_Center"
+                animationChunks[blockClipName] != nil {
+                desired = blockClipName
             } else if punchAge >= 0 && punchAge < 0.8 &&
                 moveSpeed < 3.0, let combatClip,
                 animationChunks[combatClip] != nil {
@@ -1491,7 +1525,7 @@ struct PlayableGameView: UIViewRepresentable {
                         clipBytes.baseAddress?
                             .assumingMemoryBound(to: UInt8.self),
                         clipBytes.count,
-                        time, 1, nil, 0, 0, 1, 0,
+                        time, loop ? 1 : 0, nil, 0, 0, 1, 0,
                         &matrices, 256, &rootDuration)
                 }
             }
@@ -1547,9 +1581,14 @@ struct PlayableGameView: UIViewRepresentable {
         private func groundHeightAt(x: Float, z: Float,
                                     referenceY: Float) -> Float? {
             guard sceneActive else { return 0 }
+            // 2.2.0: reference is clamped to the last known
+            // ground so a frame that already sank below the
+            // floor still finds it (old +0.55 window rejected
+            // the real floor once Wei was inside it).
+            let reference = max(referenceY, lastGroundY - 0.35)
             var best: Float?
             func consider(_ y: Float) {
-                if y <= referenceY + 0.55 && y >= referenceY - 4.5 {
+                if y <= reference + 0.9 && y >= reference - 4.5 {
                     if best == nil || y > best! { best = y }
                 }
             }
@@ -1889,6 +1928,18 @@ struct PlayableGameView: UIViewRepresentable {
             let sprinting = input.isRunning && moveSpeed > 3.0
             if input.blockPressed && !wasBlockPressed && !driving {
                 blockUntil = elapsed + 0.7
+                // Directional blocks like the original: stick
+                // direction picks HI/MID/LO + LFT/RIT/Center.
+                let stick = input.joystick
+                let height = stick.dy < -0.35 ? "HI"
+                    : stick.dy > 0.35 ? "LO" : "MID"
+                let side = stick.dx < -0.35 ? "LFT"
+                    : stick.dx > 0.35 ? "RIT" : "Center"
+                let wanted = height == "LO" && side == "Center"
+                    ? "DEF_Block_MID_Center"
+                    : "DEF_Block_\(height)_\(side)"
+                blockClipName = animationChunks[wanted] != nil
+                    ? wanted : "DEF_Block_HI_Center"
                 input.infoText = "Block!"
                 // Original counter: block during the enemy
                 // telegraph flash counters with a real clip.
@@ -1898,7 +1949,15 @@ struct PlayableGameView: UIViewRepresentable {
                     if simd_length(SIMD2(player.x - ep.x,
                                          player.z - ep.z)) < 3.2 {
                         enemies[index].pendingCounter = true
-                        combatClip = "DEF_Counter_High_Right_GIV"
+                        let counters = [
+                            "DEF_Counter_High_Right_GIV",
+                            "DEF_Counter_High_Left_GIV",
+                            "DEF_Counter_Kick_Mid_Right_GIV",
+                            "DEF_Counter_High_Right_Quick_GIV",
+                            "DEF_Counter_Kick_HI_RIT_GIV"]
+                        combatClip = counters[
+                            counterIndex % counters.count]
+                        counterIndex += 1
                         combatUntil = elapsed + 0.9
                         facing = atan2(ep.x - player.x,
                                        ep.z - player.z)
@@ -1937,16 +1996,26 @@ struct PlayableGameView: UIViewRepresentable {
                         }
                     }
                     lockTargetIndex = nearest?.0
-                    if elapsed - lastPunchAt > 1.1 { comboIndex = 0 }
+                    if elapsed - lastPunchAt > 1.6 { comboIndex = 0 }
                     lastPunchAt = elapsed
                     punchTime = elapsed
-                    let comboClips = [
+                    // Full original chain (2.2.0): light 1-5,
+                    // alternate backhand/back-spin at 4/5 on the
+                    // second loop, heavy kick finishers after.
+                    let comboClips = comboIndex < 6 ? [
                         "STR_LCombo01_L_Jab_Hi",
                         "STR_LCombo02_R_Cross_Hi",
                         "STR_LCombo03_L_Hook_Hi",
                         "STR_LCombo04_R_Overhand_Hi",
                         "STR_LCombo05_L_Uppercut_Hi",
-                        "STR_HCombo01_SideKick_Mid"]
+                        "STR_HCombo01_SideKick_Mid"] : [
+                        "STR_LCombo01_L_Jab_Hi",
+                        "STR_LCombo02_R_Cross_Hi",
+                        "STR_LCombo03_L_Hook_Hi",
+                        "STR_LCombo04_BackHand",
+                        "STR_LCombo05_BackSpinFist",
+                        "STR_HCombo02_L_RoundKick_Hi",
+                        "STR_HCombo03_R_BackSpinKick_Hi"]
                     combatClip = comboClips[comboIndex % comboClips.count]
                     comboIndex += 1
                     combatUntil = elapsed + 0.75
@@ -2165,10 +2234,13 @@ struct PlayableGameView: UIViewRepresentable {
                     move = SIMD2(stick.xAxis.value, -stick.yAxis.value)
                 }
                 let look = pad.rightThumbstick
-                input.cameraLookYaw = min(1.2, max(-1.2,
-                    input.cameraLookYaw - look.xAxis.value * dt * 2.2))
-                input.cameraLookPitch = min(0.5, max(-0.25,
-                    input.cameraLookPitch + look.yAxis.value * dt * 1.2))
+                var lookYaw = input.cameraLookYaw -
+                    look.xAxis.value * dt * 2.6
+                while lookYaw > Float.pi { lookYaw -= 2 * Float.pi }
+                while lookYaw < -Float.pi { lookYaw += 2 * Float.pi }
+                input.cameraLookYaw = lookYaw
+                input.cameraLookPitch = min(0.85, max(-0.55,
+                    input.cameraLookPitch + look.yAxis.value * dt * 1.6))
                 running = running || pad.leftShoulder.isPressed
                 jump = jump || pad.buttonA.isPressed
                 interact = interact || pad.buttonB.isPressed
@@ -2209,7 +2281,7 @@ struct PlayableGameView: UIViewRepresentable {
                 // Original camera-relative movement: stick up is
                 // away from the camera behind Wei.
                 let direction = move / max(simd_length(move), 0.001)
-                let yaw = cameraYawSmooth
+                let yaw = cameraYawSmooth + input.cameraLookYaw
                 let forward = SIMD2<Float>(-sin(yaw), -cos(yaw))
                 let right = SIMD2<Float>(cos(yaw), -sin(yaw))
                 let world = right * direction.x + forward * -direction.y
@@ -2238,22 +2310,39 @@ struct PlayableGameView: UIViewRepresentable {
             // triangle/AABB top under Wei. The histogram street
             // level is only the fallback where no geometry is
             // resident yet - no more glitching through the floor.
-            let floorY: Float = sceneActive
-                ? (groundHeightAt(x: player.x, z: player.z,
-                                  referenceY: player.y) ?? groundY)
-                : 0
-            if grounded && velocityY <= 0 {
-                // Stick to slopes/stairs while walking.
-                if abs(player.y - floorY) < 0.6 {
-                    player.y = floorY
-                    velocityY = 0
+            // 2.2.0 foot-exact ground: sample centre + 4 points
+            // at capsule radius, take the highest walkable
+            // surface; grounded Wei snaps to it every frame and
+            // can never end a frame below it (was: centre-only
+            // sample + 0.6 m stick window = sinking into steps,
+            // kerbs and stall floors).
+            let floorY: Float
+            if sceneActive {
+                var sampled: Float?
+                for offset in [SIMD2<Float>(0, 0), SIMD2(0.3, 0),
+                               SIMD2(-0.3, 0), SIMD2(0, 0.3),
+                               SIMD2(0, -0.3)] {
+                    if let y = groundHeightAt(
+                        x: player.x + offset.x, z: player.z + offset.y,
+                        referenceY: player.y) {
+                        sampled = max(sampled ?? y, y)
+                    }
                 }
+                floorY = sampled ?? max(groundY, lastGroundY - 0.5)
+            } else {
+                floorY = 0
             }
-            if player.y <= floorY {
+            if grounded && velocityY <= 0 &&
+                floorY > player.y - 1.25 && floorY < player.y + 0.95 {
+                player.y = floorY
+                velocityY = 0
+            }
+            if player.y <= floorY + 0.02 {
                 player.y = floorY
                 velocityY = 0
                 grounded = true
             }
+            if grounded { lastGroundY = player.y }
             if sceneActive {
                 player.x = min(3600, max(-3600, player.x))
                 player.z = min(3600, max(-3600, player.z))
@@ -2280,7 +2369,23 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                 }
             }
-            if interact && !wasInteractPressed {
+            if interact && !wasInteractPressed && !driving,
+               let target = enemies.indices.first(where: {
+                   enemies[$0].state[1] != 7 &&
+                   simd_length(SIMD2(player.x - enemies[$0].pos.x,
+                                     player.z - enemies[$0].pos.z)) < 1.9
+               }) {
+                // Original grab (2.2.0): Tong grapple pair.
+                grabUntil = elapsed + 1.1
+                combatUntil = elapsed + 1.1
+                facing = atan2(enemies[target].pos.x - player.x,
+                               enemies[target].pos.z - player.z)
+                enemies[target].pendingHit = 16
+                enemies[target].clip = "GRA_Trans_Ready2IdleFront_Player_RC"
+                enemies[target].clipTime = 0
+                input.infoText = "Gegriffen!"
+                wasInteractPressed = interact
+            } else if interact && !wasInteractPressed {
                 let carDistance = simd_length(SIMD2(player.x - driveCar.x,
                                                     player.z - driveCar.z))
                 if driving {
@@ -2312,8 +2417,23 @@ struct PlayableGameView: UIViewRepresentable {
             // driving, smooth damped. A drag only adds a
             // temporary look offset that decays back - no free
             // camera, no pinch zoom.
-            input.cameraLookYaw *= max(0, 1 - dt * 1.4)
-            input.cameraLookPitch *= max(0, 1 - dt * 1.4)
+            if input.cameraLookYaw != lastLookYaw ||
+                input.cameraLookPitch != lastLookPitch {
+                lastLookYaw = input.cameraLookYaw
+                lastLookPitch = input.cameraLookPitch
+                lastLookChangeAt = elapsed
+            }
+            // Original auto-return: only while moving and only
+            // after 3 s without touching the camera; standing
+            // still keeps the free-look angle indefinitely.
+            if !input.cameraLookActive && moveSpeed > 1.2 &&
+                elapsed - lastLookChangeAt > 3 {
+                let decay = max(0, 1 - dt * 0.55)
+                input.cameraLookYaw *= decay
+                input.cameraLookPitch *= decay
+                lastLookYaw = input.cameraLookYaw
+                lastLookPitch = input.cameraLookPitch
+            }
             let desiredYaw: Float
             if driving {
                 desiredYaw = driveYaw + Float.pi
@@ -2408,6 +2528,34 @@ struct PlayableGameView: UIViewRepresentable {
         /// of one character). Wei Shen / player names rank first, then
         /// AF/AS skin bodies from Characters.big.
         private var cachedCharacterGroups: [[RealMesh]] = []
+        // 2.2.0 perf caches: decoded vertex floats, NPC body/head
+        // sets, Wei outfit parts and vehicle parts are computed
+        // once per mesh set instead of filtered/decoded per frame.
+        private var decodedFloatsCache: [String: [Float]] = [:]
+        private var decodedFloatsKey = ""
+        private var npcSetsCache: [(body: [RealMesh], head: [RealMesh])] = []
+        private var npcSetsKey = ""
+        private var outfitCache: [RealMesh] = []
+        private var outfitCacheKey = ""
+        private var vehiclePartsCache: [RealMesh] = []
+        private var vehiclePartsKey = ""
+        private func decodedFloats(_ mesh: RealMesh) -> [Float] {
+            if decodedFloatsKey != meshKey {
+                decodedFloatsCache = [:]
+                decodedFloatsKey = meshKey
+            }
+            let key = "\(mesh.archivePath)#\(mesh.entryIndex)#\(mesh.name)"
+            if let cached = decodedFloatsCache[key] { return cached }
+            var floats = [Float](repeating: 0,
+                                  count: mesh.vertexData.count / 4)
+            _ = floats.withUnsafeMutableBytes { destination in
+                mesh.vertexData.copyBytes(to: destination)
+            }
+            if decodedFloatsCache.count < 400 {
+                decodedFloatsCache[key] = floats
+            }
+            return floats
+        }
         private var cachedCharacterGroupsKey = ""
         private func characterMeshGroups() -> [[RealMesh]] {
             // Cached (2.1.0 perf): grouping/sorting every frame
@@ -2547,19 +2695,21 @@ struct PlayableGameView: UIViewRepresentable {
                     // clothing in the same authoring space, offline-
                     // verified) instead of the 18K brawler body.
                     if animated, let matrices = currentSkinMatrices() {
-                        func outfitPart(_ token: String) -> [RealMesh] {
-                            let parts = groups.flatMap { $0 }.filter {
-                                $0.name.uppercased().contains(token) &&
-                                !$0.skinData.isEmpty
+                        if outfitCacheKey != meshKey {
+                            outfitCacheKey = meshKey
+                            func outfitPart(_ token: String) -> [RealMesh] {
+                                singleVariant(groups.flatMap { $0 }.filter {
+                                    $0.name.uppercased().contains(token) &&
+                                    !$0.skinData.isEmpty
+                                })
                             }
-                            return singleVariant(parts)
+                            outfitCache = outfitPart("T_TSHIRT") +
+                                outfitPart("P_JEANSBOOT") +
+                                outfitPart("S_WHITETOPS")
                         }
-                        let torso = outfitPart("T_TSHIRT")
-                        let jeans = outfitPart("P_JEANSBOOT")
-                        let shoes = outfitPart("S_WHITETOPS")
                         let headMeshes = group.filter { !$0.skinData.isEmpty }
-                        let outfit = torso + jeans + shoes
-                        if !torso.isEmpty && !jeans.isEmpty &&
+                        let outfit = outfitCache
+                        if outfit.count >= 2 &&
                             !headMeshes.isEmpty {
                             for mesh in outfit + headMeshes {
                                 appendSkinnedMesh(
@@ -2674,23 +2824,32 @@ struct PlayableGameView: UIViewRepresentable {
             // Real vehicle mesh when loaded: LIMO01 (SeekFreeBoot) or
             // CUNGSAU pickup (Vehicles), all material submeshes of the
             // chosen entry's _A variant.
-            if let vehicle = realMeshes.first(where: {
-                let name = $0.name.uppercased()
-                return (name.contains("LIMO01") || name.contains("CUNGSAU")) &&
-                    name.contains("BODY")
-            }) ?? realMeshes.first(where: {
-                $0.archivePath.lowercased().contains("vehicles")
-            }) {
-                let prefix = vehicle.name.uppercased().contains("LIMO01")
-                    ? "LIMO01" : "CUNGSAU"
-                let parts = realMeshes.filter {
-                    $0.archivePath == vehicle.archivePath &&
-                    $0.entryIndex == vehicle.entryIndex &&
-                    $0.name.uppercased().contains(prefix) &&
-                    ($0.name.uppercased().hasSuffix("_A") ||
-                     $0.name.uppercased().contains("TRUNK"))
+            if vehiclePartsKey != meshKey {
+                vehiclePartsKey = meshKey
+                if let vehicle = realMeshes.first(where: {
+                    let name = $0.name.uppercased()
+                    return (name.contains("LIMO01") ||
+                            name.contains("CUNGSAU")) &&
+                        name.contains("BODY")
+                }) ?? realMeshes.first(where: {
+                    $0.archivePath.lowercased().contains("vehicles")
+                }) {
+                    let prefix = vehicle.name.uppercased()
+                        .contains("LIMO01") ? "LIMO01" : "CUNGSAU"
+                    let parts = realMeshes.filter {
+                        $0.archivePath == vehicle.archivePath &&
+                        $0.entryIndex == vehicle.entryIndex &&
+                        $0.name.uppercased().contains(prefix) &&
+                        ($0.name.uppercased().hasSuffix("_A") ||
+                         $0.name.uppercased().contains("TRUNK"))
+                    }
+                    vehiclePartsCache = parts.isEmpty ? [vehicle] : parts
+                } else {
+                    vehiclePartsCache = []
                 }
-                for part in parts.isEmpty ? [vehicle] : parts {
+            }
+            if !vehiclePartsCache.isEmpty {
+                for part in vehiclePartsCache {
                     appendRealMesh(part, origin: center, targetHeight: 1.75,
                                    maxFootprint: 5.4, rotationY: yaw,
                                    tint: part.textureIndex >= 0
@@ -2749,34 +2908,75 @@ struct PlayableGameView: UIViewRepresentable {
             // NPCs with real bodies + PED Havok clips (1.9.0):
             // AM_* SKIN_BODY + matching SKIN_HEAD, skinned with
             // PED_Walk_CYC_2 / PED_Idle_HandsInPockets.
-            let npcBodies = groups.filter { group in
-                group.contains {
-                    let name = $0.name.uppercased()
-                    return name.contains("SKIN_BODY") &&
-                        name.hasPrefix("AM") && !$0.skinData.isEmpty
+            if npcSetsKey != meshKey {
+                npcSetsKey = meshKey
+                let allMeshes = groups.flatMap { $0 }
+                // Bodies and heads are separate pools in the
+                // original (2.2.0): pair same-gender head pool
+                // by index instead of broken name-prefix matching
+                // that left most NPCs headless.
+                let maleHeads = allMeshes.filter {
+                    let n = $0.name.uppercased()
+                    return n.hasPrefix("AM") &&
+                        n.contains("SKIN_HEAD_A_MT00") &&
+                        !$0.skinData.isEmpty
+                }
+                let femaleHeads = allMeshes.filter {
+                    let n = $0.name.uppercased()
+                    return n.hasPrefix("AF") &&
+                        n.contains("SKIN_HEAD_A_MT00") &&
+                        !$0.skinData.isEmpty
+                }
+                var maleIndex = 0
+                var femaleIndex = 0
+                npcSetsCache = groups.compactMap { group in
+                    let body = group.filter {
+                        let n = $0.name.uppercased()
+                        return (n.contains("SKIN_BODY_A_MT00") ||
+                                n.contains("SKIN_BOBY_A_MT00")) &&
+                            (n.hasPrefix("AM") || n.hasPrefix("AF") ||
+                             n.hasPrefix("AS_")) &&
+                            !n.contains("SEXY") &&
+                            !$0.skinData.isEmpty
+                    }
+                    guard let first = body.first else { return nil }
+                    let upper = first.name.uppercased()
+                    let female = upper.hasPrefix("AF") ||
+                        upper.contains("FEMALE") ||
+                        upper.contains("OLDWOMAN") ||
+                        upper.contains("WAITRESS")
+                    let pool = female ? femaleHeads : maleHeads
+                    guard !pool.isEmpty else {
+                        return (body: body, head: [])
+                    }
+                    // Prefer the same-number head when it exists.
+                    let number = upper.split(separator: "_")
+                        .first(where: { $0.allSatisfy(\.isNumber) })
+                    let matched = number.flatMap { num in
+                        pool.first {
+                            $0.name.uppercased().contains("_\(num)_")
+                        }
+                    }
+                    let head: [RealMesh]
+                    if let matched {
+                        head = [matched]
+                    } else if female {
+                        head = [pool[femaleIndex % pool.count]]
+                        femaleIndex += 1
+                    } else {
+                        head = [pool[maleIndex % pool.count]]
+                        maleIndex += 1
+                    }
+                    return (body: body, head: head)
                 }
             }
+            let npcBodies = npcSetsCache
             for index in 0..<4 {
                 let fleeing = npcFlee[index] > 0
                 if !npcBodies.isEmpty {
-                    let bodyGroup = npcBodies[index % npcBodies.count]
-                    let bodyMeshes = bodyGroup.filter {
-                        let n = $0.name.uppercased()
-                        return n.contains("SKIN_BODY_A_MT00") &&
-                            !$0.skinData.isEmpty
-                    }
-                    let prefix = bodyMeshes.first.map {
-                        String($0.name.uppercased()
-                            .prefix(while: { $0 != "_" })) +
-                        "_" + String($0.name.uppercased()
-                            .split(separator: "_").dropFirst().first ?? "")
-                    } ?? ""
-                    let headMeshes = groups.flatMap { $0 }.filter {
-                        let name = $0.name.uppercased()
-                        return name.hasPrefix(prefix) &&
-                            name.contains("SKIN_HEAD_A_MT00") &&
-                            !$0.skinData.isEmpty
-                    }
+                    let set = npcBodies[index % npcBodies.count]
+                    let bodyMeshes = set.body
+                    let headMeshes = set.head
                     // Original PED variety (2.0.0): walkers use
                     // different walk cycles, one NPC idles with
                     // hands in pockets, one stands arms crossed.
@@ -2825,24 +3025,8 @@ struct PlayableGameView: UIViewRepresentable {
                let matrices = clipSkinMatrices(
                    "NIS_VENDOR_EXTORTION_INTRO_WINSTON",
                    time: elapsed - storyStart, loop: false) {
-                let bodyGroup = npcBodies[0]
-                let bodyMeshes = bodyGroup.filter {
-                    let n = $0.name.uppercased()
-                    return n.contains("SKIN_BODY_A_MT00") &&
-                        !$0.skinData.isEmpty
-                }
-                let prefix = bodyMeshes.first.map {
-                    String($0.name.uppercased()
-                        .prefix(while: { $0 != "_" })) +
-                    "_" + String($0.name.uppercased()
-                        .split(separator: "_").dropFirst().first ?? "")
-                } ?? ""
-                let headMeshes = groups.flatMap { $0 }.filter {
-                    let name = $0.name.uppercased()
-                    return name.hasPrefix(prefix) &&
-                        name.contains("SKIN_HEAD_A_MT00") &&
-                        !$0.skinData.isEmpty
-                }
+                let bodyMeshes = npcBodies[0].body
+                let headMeshes = npcBodies[0].head
                 let origin = player + SIMD3(1.6, 0, -1.2)
                 appendSoftShadow(origin: origin, radius: 0.5,
                                  into: &batches)
@@ -2857,24 +3041,9 @@ struct PlayableGameView: UIViewRepresentable {
             // telegraph flashes red like the original counter cue.
             for (index, enemy) in enemies.enumerated()
             where !npcBodies.isEmpty {
-                let bodyGroup = npcBodies[(index + 1) % npcBodies.count]
-                let bodyMeshes = bodyGroup.filter {
-                    let n = $0.name.uppercased()
-                    return n.contains("SKIN_BODY_A_MT00") &&
-                        !$0.skinData.isEmpty
-                }
-                let prefix = bodyMeshes.first.map {
-                    String($0.name.uppercased()
-                        .prefix(while: { $0 != "_" })) +
-                    "_" + String($0.name.uppercased()
-                        .split(separator: "_").dropFirst().first ?? "")
-                } ?? ""
-                let headMeshes = groups.flatMap { $0 }.filter {
-                    let name = $0.name.uppercased()
-                    return name.hasPrefix(prefix) &&
-                        name.contains("SKIN_HEAD_A_MT00") &&
-                        !$0.skinData.isEmpty
-                }
+                let set = npcBodies[(index + 1) % npcBodies.count]
+                let bodyMeshes = set.body
+                let headMeshes = set.head
                 let looping = enemy.state[1] == 1 || enemy.state[1] == 2
                 guard let matrices = clipSkinMatrices(
                     enemy.clip, time: enemy.clipTime, loop: looping),
@@ -2897,7 +3066,9 @@ struct PlayableGameView: UIViewRepresentable {
                 appendCar(center: SIMD3(-2.5, 0, carZ), yaw: 0,
                           color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
             }
-            for car in trafficCars where sceneActive {
+            for car in trafficCars where sceneActive &&
+                simd_length(SIMD2(car.pos.x - player.x,
+                                  car.pos.z - player.z)) < 80 {
                 appendCar(center: car.pos, yaw: car.yaw,
                           color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
                 appendSoftShadow(origin: car.pos, radius: 2.2,
@@ -3158,7 +3329,7 @@ struct PlayableGameView: UIViewRepresentable {
                         continue
                     }
                     // Per-instance culling + LOD size filter.
-                    if reach > 250 { continue }
+                    if reach > 210 { continue }
                     if lod == 1 && !isGeo && diag < 2 { continue }
                     if lod == 2 && !isGeo && diag < 6 { continue }
                     if reach > 200 && !isGeo && diag < 6 { continue }
@@ -3216,7 +3387,7 @@ struct PlayableGameView: UIViewRepresentable {
             // M4 budget: Night Market measured 250k tris at 60 fps;
             // 900k indices across active cells keeps headroom for
             // dynamic batches, shadows and MSAA.
-            var vertexBudget = 620_000
+            var vertexBudget = 480_000
             var renderedInstances = 0
             var resolvedRefs = Set<UInt32>()
             for item in placed {
@@ -3361,10 +3532,7 @@ struct PlayableGameView: UIViewRepresentable {
             let alphaTest: Float = ["FOL_", "LEAV", "IVY", "CHAINLINK",
                 "FENCE", "GRASS", "PALM", "BARBWIRE"].contains {
                 texName.contains($0) } ? 0 : 1
-            var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
-            _ = floats.withUnsafeMutableBytes { destination in
-                mesh.vertexData.copyBytes(to: destination)
-            }
+            let floats = decodedFloats(mesh)
             guard floats.count >= mesh.vertexCount * 8 else { return }
             func vertex(_ index: UInt32) -> Vertex? {
                 let base = Int(index) * 8
@@ -3444,17 +3612,15 @@ struct PlayableGameView: UIViewRepresentable {
                     ? ["P_JEANSBOOT_A_D"]
                 : upperMeshName.contains("S_WHITETOPS")
                     ? ["S_WHITETOPS_A_D"]
-                : upperMeshName.contains("WEI_HEAD") ||
-                  upperMeshName.contains("SKIN_HEAD")
+                : upperMeshName.contains("WEI_HEAD")
                     ? ["WEI_HEAD_D"]
+                : upperMeshName.contains("SKIN_HEAD")
+                    ? ["TM_H_020_D", "TM_H_014_D", "TF_H_024_D"]
                 : ["WEI_ARMS_D", "T_TSHIRT_UFG_D", "WEI_HEAD_D"]
             let textureIndex = mappedTextureValid(mesh.textureIndex)
                 ? mesh.textureIndex
                 : namedTexture(outfitTexture, procedural: "plaster")
-            var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
-            _ = floats.withUnsafeMutableBytes { destination in
-                mesh.vertexData.copyBytes(to: destination)
-            }
+            let floats = decodedFloats(mesh)
             guard floats.count >= vertexCount * 8 else { return }
             let skin = [UInt8](mesh.skinData)
             let cosF = cos(facing)
@@ -3594,10 +3760,7 @@ struct PlayableGameView: UIViewRepresentable {
                     : namedTexture(["BRICKWALLOLD001_D","ALLEYGREYWALL001_D","PLASTER001_D","CONCRETEWALL001_D","WALL_D"],
                                    procedural: mesh.archivePath.lowercased().contains("vehicles")
                                        ? "paintDark" : "concrete")
-            var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
-            _ = floats.withUnsafeMutableBytes { destination in
-                mesh.vertexData.copyBytes(to: destination)
-            }
+            let floats = decodedFloats(mesh)
             guard floats.count >= mesh.vertexCount * 8 else { return }
             func vertex(_ index: UInt32) -> Vertex? {
                 let base = Int(index) * 8
@@ -3686,8 +3849,8 @@ struct PlayableGameView: UIViewRepresentable {
                 let fps = Double(frameCount) / max(fpsAccumulator, 0.001)
                 frameCount = 0
                 fpsAccumulator = 0
-                if fps < 45 && currentScale > 0.75 {
-                    currentScale = max(0.75, currentScale - 0.05)
+                if fps < 50 && currentScale > 0.7 {
+                    currentScale = max(0.7, currentScale - 0.1)
                     view.contentScaleFactor = UIScreen.main.scale * currentScale
                 } else if fps > 58 && currentScale < 1 {
                     currentScale = min(1, currentScale + 0.05)
@@ -3721,11 +3884,11 @@ struct PlayableGameView: UIViewRepresentable {
             let aspect = Float(max(view.drawableSize.width, 1) /
                                max(view.drawableSize.height, 1))
             let projection = perspective(
-                fovY: 0.98, aspect: aspect, near: 0.1, far: sceneActive ? 420 : 160)
+                fovY: 0.98, aspect: aspect, near: 0.3, far: sceneActive ? 300 : 160)
             // Shoulder-offset target like the original: Wei sits
             // slightly left of centre, camera behind/right.
             let yaw = cameraYawSmooth + input.cameraLookYaw
-            let pitch = min(0.75, max(0.02,
+            let pitch = min(1.0, max(-0.42,
                 cameraPitchSmooth + input.cameraLookPitch))
             let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
             let target = cameraTargetSmooth + right * 0.45
