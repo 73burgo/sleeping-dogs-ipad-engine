@@ -310,6 +310,21 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
             if (isTemplate) score -= 60;
             const auto nameIt = descriptorNameById.find(slot.textureId);
             if (nameIt != descriptorNameById.end()) {
+                // _S/_N are alpha-packed (magenta as diffuse): never
+                // select them when the descriptor name is known.
+                std::string upper = nameIt->second;
+                for (char& ch : upper)
+                    ch = static_cast<char>(std::toupper(
+                        static_cast<unsigned char>(ch)));
+                auto endsWith = [&](const char* suffix) {
+                    const std::size_t n = std::strlen(suffix);
+                    return upper.size() >= n &&
+                           upper.compare(upper.size() - n, n, suffix) == 0;
+                };
+                if (endsWith("_S") || endsWith("_N") ||
+                    upper.find("_S_") != std::string::npos ||
+                    upper.find("_N_") != std::string::npos)
+                    continue;
                 score += 120;
                 score += textureNameScore(nameIt->second) / 2;
             }
@@ -551,6 +566,7 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
             }
             PermMesh mesh;
             mesh.name = chunk.name;
+            mesh.resourceId = chunk.resourceId;
             mesh.materialId = materialId;
             const auto diffuseIt = materialDiffuse.find(materialId);
             if (diffuseIt != materialDiffuse.end()) {
@@ -567,7 +583,16 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                 const std::uint8_t* p = perm + vertexStream.dataOffset +
                                         i * std::size_t(vertexStream.stride);
                 auto& vertex = mesh.vertices[i];
-                if (vertexStream.stride == 16) {
+                if (vertexStream.stride == 8) {
+                    // Quantized merged-geo positions: 4x i16, 1/64 m.
+                    vertex.position = {
+                        static_cast<float>(static_cast<std::int16_t>(u16(p))) *
+                            0.015625f,
+                        static_cast<float>(static_cast<std::int16_t>(u16(p + 2))) *
+                            0.015625f,
+                        static_cast<float>(static_cast<std::int16_t>(u16(p + 4))) *
+                            0.015625f};
+                } else if (vertexStream.stride == 16) {
                     // int16 positions scaled by 2^-14 (documented format).
                     vertex.position = {
                         static_cast<float>(static_cast<std::int16_t>(u16(p))) *
@@ -594,7 +619,8 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                 continue;
             }
             const auto uvIt = streams.find(uvStreamId);
-            if (uvIt != streams.end() && uvIt->second.stride >= 4 &&
+            if (vertexStream.stride != 8 && uvIt != streams.end() &&
+                uvIt->second.stride >= 4 &&
                 uvIt->second.count > 0) {
                 const StreamInfo& uvStream = uvIt->second;
                 const std::size_t uvCount =
@@ -677,7 +703,9 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
         }
     }
 
-    result.success = !result.textures.empty() || !result.meshes.empty();
+    result.scenes = parseSceneChunks(perm, permSize);
+    result.success = !result.textures.empty() || !result.meshes.empty() ||
+                     !result.scenes.empty();
     std::ostringstream summary;
     summary << "permTemp perm=" << result.permSize << " temp=" << result.tempSize
             << " tempRequired=" << result.tempRequiredSize
@@ -764,7 +792,7 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
         out.insert(out.end(), bytes, bytes + n);
     };
     putBytes("SDPT", 4);
-    put32(5);
+    put32(6);
     put32(static_cast<std::uint32_t>(result.textures.size()));
     put32(static_cast<std::uint32_t>(result.meshes.size()));
     put32(static_cast<std::uint32_t>(result.textureDescriptors));
@@ -808,6 +836,7 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
     for (const auto& mesh : result.meshes) {
         put32(static_cast<std::uint32_t>(mesh.name.size()));
         putBytes(mesh.name.data(), mesh.name.size());
+        put32(mesh.resourceId);
         put32(mesh.materialId);
         put32(mesh.diffuseTextureId);
         put32(static_cast<std::uint32_t>(mesh.textureIndex));
@@ -822,6 +851,30 @@ std::vector<std::uint8_t> serializePermTemp(const PermTempResult& result) {
         }
         for (std::uint32_t index : mesh.indices) put32(index);
     }
+    // v6: scene placement chunks.
+    put32(static_cast<std::uint32_t>(result.scenes.size()));
+    for (const auto& scene : result.scenes) {
+        put32(static_cast<std::uint32_t>(scene.name.size()));
+        putBytes(scene.name.data(), scene.name.size());
+        put32(scene.resourceId);
+        for (float v : scene.worldBBox) putFloat(v);
+        put32(scene.sizeFormulaOk ? 1u : 0u);
+        put32(static_cast<std::uint32_t>(scene.refs.size()));
+        for (const auto& ref : scene.refs) {
+            put32(ref.modelId);
+            put32(static_cast<std::uint32_t>(ref.name.size()));
+            putBytes(ref.name.data(), ref.name.size());
+        }
+        put32(static_cast<std::uint32_t>(scene.instances.size()));
+        for (const auto& instance : scene.instances) {
+            put32(instance.id);
+            put32(instance.w1);
+            put32(instance.w2);
+            put32(static_cast<std::uint32_t>(instance.refIndex));
+            for (float v : instance.matrix) putFloat(v);
+            for (float v : instance.box) putFloat(v);
+        }
+    }
     return out;
 }
 } // namespace sdie
@@ -831,14 +884,21 @@ extern "C" std::size_t sdie_perm_temp_required_size(const std::uint8_t* perm,
     return sdie::permTempRequiredSize(perm, permSize);
 }
 
-extern "C" int sdie_parse_perm_temp(const std::uint8_t* perm, std::size_t permSize,
-                                    const std::uint8_t* temp, std::size_t tempSize,
-                                    std::uint8_t* output,
-                                    std::size_t outputCapacity,
-                                    std::size_t* outputSize,
-                                    char* summaryBuffer,
-                                    std::size_t summaryCapacity) {
-    const auto result = sdie::parsePermTempPair(perm, permSize, temp, tempSize);
+extern "C" int sdie_parse_perm_temp_limits(
+    const std::uint8_t* perm, std::size_t permSize,
+    const std::uint8_t* temp, std::size_t tempSize,
+    std::size_t maxTextures, std::size_t maxMeshes,
+    std::size_t maxVertices, std::size_t maxIndices,
+    std::uint8_t* output, std::size_t outputCapacity,
+    std::size_t* outputSize, char* summaryBuffer,
+    std::size_t summaryCapacity) {
+    sdie::PermTempLimits limits;
+    if (maxTextures) limits.maxTextures = maxTextures;
+    if (maxMeshes) limits.maxMeshes = maxMeshes;
+    if (maxVertices) limits.maxVertices = maxVertices;
+    if (maxIndices) limits.maxIndices = maxIndices;
+    const auto result =
+        sdie::parsePermTempPair(perm, permSize, temp, tempSize, limits);
     const auto blob = sdie::serializePermTemp(result);
     if (outputSize) *outputSize = blob.size();
     if (summaryBuffer && summaryCapacity) {
@@ -852,4 +912,17 @@ extern "C" int sdie_parse_perm_temp(const std::uint8_t* perm, std::size_t permSi
         std::memcpy(output, blob.data(), blob.size());
     }
     return 1;
+}
+
+extern "C" int sdie_parse_perm_temp(const std::uint8_t* perm, std::size_t permSize,
+                                    const std::uint8_t* temp, std::size_t tempSize,
+                                    std::uint8_t* output,
+                                    std::size_t outputCapacity,
+                                    std::size_t* outputSize,
+                                    char* summaryBuffer,
+                                    std::size_t summaryCapacity) {
+    return sdie_parse_perm_temp_limits(perm, permSize, temp, tempSize,
+                                       0, 0, 0, 0, output, outputCapacity,
+                                       outputSize, summaryBuffer,
+                                       summaryCapacity);
 }

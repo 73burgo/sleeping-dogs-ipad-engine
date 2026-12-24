@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "1.5.0";
+    return "1.6.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 14: Wei Shen textured, diffuse-mapped Hong Kong street";
+    return "Milestone 15: Night Market slice, original scene placement";
 }
 
 } // namespace sdie

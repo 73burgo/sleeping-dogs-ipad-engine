@@ -37,6 +37,7 @@ final class PlayableInputModel: ObservableObject {
 struct PlayableGameView: UIViewRepresentable {
     let textures: [RealTexturePreview]
     var meshes: [RealMesh] = []
+    var scenes: [SceneData] = []
     let input: PlayableInputModel
 
     func makeCoordinator() -> Coordinator { Coordinator(input: input) }
@@ -54,12 +55,14 @@ struct PlayableGameView: UIViewRepresentable {
         view.enableSetNeedsDisplay = false
         context.coordinator.setTextures(textures)
         context.coordinator.setMeshes(meshes)
+        context.coordinator.setScenes(scenes)
         return view
     }
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.setTextures(textures)
         context.coordinator.setMeshes(meshes)
+        context.coordinator.setScenes(scenes)
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -75,6 +78,21 @@ struct PlayableGameView: UIViewRepresentable {
         private var textureKey = ""
         private var realMeshes: [RealMesh] = []
         private var meshKey = ""
+        // Night Market scene slice (1.6.0): original placement from
+        // scene chunk 0x7480E00B, rendered as static batches.
+        private var scene: SceneData?
+        private var geoScene: SceneData?
+        private var sceneKey = ""
+        private var staticBatches: [Int: [Vertex]] = [:]
+        private var staticBuffer: MTLBuffer?
+        private var staticDraws: [(texture: Int, start: Int, count: Int)] = []
+        private var staticDirty = true
+        private var collisionBoxes: [(min: SIMD2<Float>, max: SIMD2<Float>)] = []
+        private var sceneActivated = false
+        /// Game-space origin (x, y ground, z up) at the market spawn;
+        /// render space is relative to it: (x, z-up, -y).
+        private let sceneOrigin = SIMD3<Float>(1065, -235, 18)
+        private var sceneActive: Bool { scene != nil }
         private var elapsed: Float = 0
         private var punchTime: Float = -10
         private var wasPunchPressed = false
@@ -244,10 +262,11 @@ struct PlayableGameView: UIViewRepresentable {
             }.joined(separator: "|")
             guard key != textureKey, let device else { return }
             textureKey = key
+            staticDirty = true
             var uploaded: [MTLTexture] = []
             var uploadedNames: [String] = []
             var uploadedScores: [Int] = []
-            for preview in previews.prefix(48) {
+            for preview in previews.prefix(224) {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: preview.bc7Data != nil ? .bc7_rgbaUnorm : .rgba8Unorm,
                     width: preview.width, height: preview.height,
@@ -291,8 +310,8 @@ struct PlayableGameView: UIViewRepresentable {
             // validated real textures replace them by name below.
             proceduralIndices = [:]
             for kind in ["asphalt", "concrete", "brick", "plaster", "facade",
-                         "neonPink", "neonCyan", "shutter", "wood", "tile",
-                         "paintRed", "paintDark"] {
+                         "shutter", "wood", "tile",
+                         "paintDark"] {
                 if let texture = makeProceduralTexture(kind: kind) {
                     proceduralIndices[kind] = uploaded.count
                     uploaded.append(texture)
@@ -310,15 +329,30 @@ struct PlayableGameView: UIViewRepresentable {
             proceduralIndices[kind] ?? 0
         }
 
-        /// Only validated real textures (score >= 65) cover the city;
-        /// otherwise a procedural material is used - never noise.
+        /// Specular/normal maps are alpha-packed and render magenta;
+        /// they must never be used as diffuse, fallback or ground.
+        private func isDiffuseName(_ name: String) -> Bool {
+            !(name.hasSuffix("_S") || name.hasSuffix("_N") ||
+              name.contains("_S_") || name.contains("_N_") ||
+              name.contains("SPEC") || name.contains("NORMAL"))
+        }
+
+        private func mappedTextureValid(_ index: Int) -> Bool {
+            index >= 0 && index < textureScores.count &&
+                index < textureNames.count &&
+                textureScores[index] >= 65 &&
+                isDiffuseName(textureNames[index])
+        }
+
+        /// Only validated real _D textures cover the city; otherwise a
+        /// procedural material is used - never _S/_N magenta noise.
         private func namedTexture(_ keywords: [String],
                                   procedural: String) -> Int {
             for keyword in keywords {
                 if let index = textureNames.indices.first(where: {
                     textureNames[$0].contains(keyword) &&
                     !textureNames[$0].hasPrefix("PROCEDURAL_") &&
-                    $0 < textureScores.count && textureScores[$0] >= 65
+                    mappedTextureValid($0)
                 }) {
                     return index
                 }
@@ -400,19 +434,6 @@ struct PlayableGameView: UIViewRepresentable {
                             setPixel(x, y, 104 + noise + grain,
                                      96 + noise + grain, 88 + noise + grain)
                         }
-                    case "neonPink", "neonCyan":
-                        let stroke = (x % 36 > 6 && x % 36 < 12) ||
-                            (y % 44 > 8 && y % 44 < 14) ||
-                            (abs(x - y) % 72 < 6)
-                        if stroke {
-                            if kind == "neonPink" {
-                                setPixel(x, y, 255, 70, 170)
-                            } else {
-                                setPixel(x, y, 60, 220, 255)
-                            }
-                        } else {
-                            setPixel(x, y, 18, 16, 28)
-                        }
                     case "shutter":
                         let slat = y % 12 < 3 ? -42 : 0
                         setPixel(x, y, 96 + noise + slat, 104 + noise + slat,
@@ -432,8 +453,6 @@ struct PlayableGameView: UIViewRepresentable {
                             setPixel(x, y, 168 + noise, 178 + noise,
                                      180 + noise)
                         }
-                    case "paintRed":
-                        setPixel(x, y, 168 + grain, 28, 30)
                     default: // paintDark
                         setPixel(x, y, 30 + grain, 34 + grain, 44 + grain)
                     }
@@ -464,6 +483,27 @@ struct PlayableGameView: UIViewRepresentable {
             guard key != meshKey else { return }
             meshKey = key
             realMeshes = meshes
+            staticDirty = true
+        }
+
+        func setScenes(_ scenes: [SceneData]) {
+            let key = scenes.map {
+                "\($0.name)#\($0.entryIndex)#\($0.instances.count)"
+            }.joined(separator: "|")
+            guard key != sceneKey else { return }
+            sceneKey = key
+            scene = scenes.max { $0.instances.count < $1.instances.count }
+            geoScene = scenes.min { $0.instances.count < $1.instances.count }
+            staticDirty = true
+            if sceneActive && !sceneActivated {
+                sceneActivated = true
+                player = SIMD3(0, 0, 0)
+                driveCar = SIMD3(6, 0, 10)
+                carZ = -30
+                input.infoText =
+                    "North Point Night Market — echtes Sleeping Dogs, Original-Platzierung."
+                input.missionText = "Erkunde den Night Market"
+            }
         }
 
         private func makeSolidTexture(red: UInt8, green: UInt8, blue: UInt8) -> MTLTexture? {
@@ -482,6 +522,16 @@ struct PlayableGameView: UIViewRepresentable {
         }
 
         private func sceneBoxes() -> [Box] {
+            if sceneActive {
+                // Stage floor under the original geo; everything else
+                // is placed by the scene chunk.
+                let roadTex = namedTexture(
+                    ["ASPHALT", "ROAD", "STREET"], procedural: "asphalt")
+                return [Box(center: SIMD3(0, -0.3, 0),
+                            size: SIMD3(260, 0.5, 260), texture: roadTex,
+                            color: SIMD4(0.4, 0.4, 0.45, 1), solid: false,
+                            uvScale: 40)]
+            }
             let proceduralCycle = ["brick", "plaster", "concrete", "tile",
                                    "shutter", "wood", "facade"]
             func tex(_ index: Int) -> Int {
@@ -489,8 +539,8 @@ struct PlayableGameView: UIViewRepresentable {
             }
             let roadTex = namedTexture(["ASPHALT","ROAD","STREET"], procedural: "asphalt")
             let pavementTex = namedTexture(["PARKPAVERS","PAVER","SIDEWALK","CONCRETE"], procedural: "concrete")
-            let signTex = namedTexture(["SGN_","NEON","SHOPFRONT"], procedural: "neonPink")
-            let lanternTex = namedTexture(["LANTERNRED","LANTERN"], procedural: "neonPink")
+            let signTex = namedTexture(["SGN_","SHOPFRONT"], procedural: "wood")
+            let lanternTex = namedTexture(["LANTERN"], procedural: "plaster")
             var boxes: [Box] = []
             // Ground, road and sidewalks.
             boxes.append(Box(center: SIMD3(0, -0.25, 0), size: SIMD3(110, 0.5, 110),
@@ -531,7 +581,7 @@ struct PlayableGameView: UIViewRepresentable {
                 boxes.append(Box(center: SIMD3(side * 0.55, 0.09, z),
                                  size: SIMD3(2.8, 0.03, 1.1),
                                  texture: signTex,
-                                 color: SIMD4(0.55, 0.55, 0.6, 1),
+                                 color: SIMD4(0.35, 0.35, 0.38, 1),
                                  solid: false))
             }
             // Target marker pillar.
@@ -716,8 +766,30 @@ struct PlayableGameView: UIViewRepresentable {
                 grounded = true
             }
             // Collision: circle vs solid AABBs, world bounds.
-            player.x = min(42, max(-42, player.x))
-            player.z = min(48, max(-48, player.z))
+            if sceneActive {
+                player.x = min(95, max(-95, player.x))
+                player.z = min(95, max(-95, player.z))
+                for box in collisionBoxes {
+                    let closestX = min(max(player.x, box.min.x), box.max.x)
+                    let closestZ = min(max(player.z, box.min.y), box.max.y)
+                    let dx = player.x - closestX
+                    let dz = player.z - closestZ
+                    let distanceSquared = dx * dx + dz * dz
+                    let radius: Float = 0.45
+                    if distanceSquared < radius * radius && player.y < 1.2 {
+                        if distanceSquared > 0.0001 {
+                            let distance = sqrt(distanceSquared)
+                            player.x = closestX + dx / distance * radius
+                            player.z = closestZ + dz / distance * radius
+                        } else {
+                            player.x = box.max.x + radius
+                        }
+                    }
+                }
+            } else {
+                player.x = min(42, max(-42, player.x))
+                player.z = min(48, max(-48, player.z))
+            }
             for box in sceneBoxes() where box.solid && box.size.y > 0.4 {
                 let half = box.size / 2
                 let closestX = min(max(player.x, box.center.x - half.x), box.center.x + half.x)
@@ -879,21 +951,25 @@ struct PlayableGameView: UIViewRepresentable {
                     return name.contains("WEI_HEAD") || name.contains("WEI_HAIR")
                 }
                 if isWeiGroup {
-                    // Male body for Wei (AS_/18K_), never TIFFANY/AF_.
-                    let bodyGroup = groups.first(where: { candidate in
-                        candidate.contains {
-                            let name = $0.name.uppercased()
-                            return name.contains("SKIN_BODY") &&
-                                (name.hasPrefix("AS_") || name.contains("18K_"))
-                        }
-                    }) ?? groups.first(where: { candidate in
-                        candidate.contains {
-                            let name = $0.name.uppercased()
-                            return name.contains("SKIN_BODY") &&
-                                !name.contains("TIFFANY") &&
-                                !name.hasPrefix("AF_")
-                        }
-                    })
+                    // Wei body: 18K_BRAWLERA01 first, then a
+                    // streetworker. Never AS_026 (sexygirl), AF_ or
+                    // TIFFANY - 1.5.0 screenshot showed a female body.
+                    func bodyGroup(matching token: String) -> [RealMesh]? {
+                        groups.first(where: { candidate in
+                            candidate.contains {
+                                let name = $0.name.uppercased()
+                                return name.contains("SKIN_BODY") &&
+                                    name.contains(token) &&
+                                    !name.contains("AS_026") &&
+                                    !name.hasPrefix("AF_") &&
+                                    !name.contains("TIFFANY") &&
+                                    !name.contains("SEXY")
+                            }
+                        })
+                    }
+                    let bodyGroup = bodyGroup(matching: "18K_BRAWLERA01")
+                        ?? bodyGroup(matching: "18K_")
+                        ?? bodyGroup(matching: "STREETWORKER")
                     if let bodyGroup {
                         for mesh in bodyGroup where
                             mesh.name.uppercased().contains("SKIN_BODY") {
@@ -1015,12 +1091,12 @@ struct PlayableGameView: UIViewRepresentable {
                               color: partColor, solid: false),
                           rotationY: yaw, into: &batches)
             }
-            part(SIMD3(0, 0.55, 0), SIMD3(1.9, 0.72, 4.4), "paintRed", color)
+            part(SIMD3(0, 0.55, 0), SIMD3(1.9, 0.72, 4.4), "paintDark", color)
             part(SIMD3(0, 1.14, -0.25), SIMD3(1.68, 0.58, 2.15), "paintDark",
                  SIMD4(0.3, 0.45, 0.7, 1))
             part(SIMD3(0, 0.62, 2.24), SIMD3(1.7, 0.34, 0.12), "tile",
                  SIMD4(1.9, 1.8, 1.2, 1)) // headlights
-            part(SIMD3(0, 0.62, -2.24), SIMD3(1.7, 0.3, 0.12), "paintRed",
+            part(SIMD3(0, 0.62, -2.24), SIMD3(1.7, 0.3, 0.12), "paintDark",
                  SIMD4(2.0, 0.35, 0.3, 1)) // taillights
             for wheelX: Float in [-0.88, 0.88] {
                 for wheelZ: Float in [-1.5, 1.5] {
@@ -1048,8 +1124,8 @@ struct PlayableGameView: UIViewRepresentable {
             }
             // NPCs: other real character groups, fleeing when scared.
             let npcShirts: [SIMD4<Float>] = [
-                SIMD4(0.25, 0.45, 0.95, 1), SIMD4(0.95, 0.72, 0.22, 1),
-                SIMD4(0.3, 0.82, 0.42, 1), SIMD4(0.85, 0.32, 0.72, 1)]
+                SIMD4(0.35, 0.45, 0.6, 1), SIMD4(0.6, 0.55, 0.4, 1),
+                SIMD4(0.4, 0.55, 0.45, 1), SIMD4(0.55, 0.5, 0.45, 1)]
             for index in 0..<4 {
                 let fleeing = npcFlee[index] > 0
                 appendCharacter(groups: groups, groupIndex: index + 1,
@@ -1064,9 +1140,9 @@ struct PlayableGameView: UIViewRepresentable {
             }
             // Traffic car + drivable car (real vehicle mesh if loaded).
             appendCar(center: SIMD3(-2.5, 0, carZ), yaw: 0,
-                      color: SIMD4(0.85, 0.15, 0.12, 1), into: &batches)
+                      color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
             appendCar(center: driveCar, yaw: driveYaw,
-                      color: SIMD4(0.12, 0.35, 0.8, 1), into: &batches)
+                      color: SIMD4(0.3, 0.4, 0.55, 1), into: &batches)
             // Punch arm swing.
             let punchPhase = elapsed - punchTime
             if punchPhase >= 0 && punchPhase < 0.35 {
@@ -1077,7 +1153,11 @@ struct PlayableGameView: UIViewRepresentable {
                               color: SIMD4(0.95, 0.75, 0.55, 1), solid: false),
                           rotationY: facing, into: &batches)
             }
-            appendRealMeshes(into: &batches)
+            if sceneActive {
+                if staticDirty { rebuildStaticBatches() }
+            } else {
+                appendRealMeshes(into: &batches)
+            }
             return batches
         }
 
@@ -1169,6 +1249,204 @@ struct PlayableGameView: UIViewRepresentable {
             }
         }
 
+
+        // MARK: - Night Market scene slice (original placement)
+
+        private func gameToRender(_ point: SIMD3<Float>) -> SIMD3<Float> {
+            SIMD3(point.x - sceneOrigin.x,
+                  point.z - sceneOrigin.z,
+                  -(point.y - sceneOrigin.y))
+        }
+
+        /// Builds static batches from scene instances: every instance
+        /// matrix places its ref mesh at the original world position.
+        /// Culled by transformed AABB distance to the spawn, capped by
+        /// vertex budget, geo (w2=15) first.
+        private func rebuildStaticBatches() {
+            staticDirty = false
+            staticBatches = [:]
+            staticDraws = []
+            collisionBoxes = []
+            guard let scene, !realMeshes.isEmpty else { return }
+            var meshesById: [UInt32: [RealMesh]] = [:]
+            for mesh in realMeshes where mesh.resourceId != 0 {
+                meshesById[mesh.resourceId, default: []].append(mesh)
+            }
+            // Merged geo mesh from the small scene (entry 2033).
+            let geoMeshes = realMeshes.filter {
+                $0.name.uppercased().contains("NIGHTMARKET")
+            }
+            struct Placed {
+                var instance: SceneInstance
+                var meshes: [RealMesh]
+                var distance: Float
+                var isGeo: Bool
+            }
+            var placed: [Placed] = []
+            func consider(_ instance: SceneInstance, meshes: [RealMesh],
+                          isGeo: Bool) {
+                guard instance.matrix.count == 16, instance.box.count == 6,
+                      !meshes.isEmpty else { return }
+                // World AABB from transformed local box corners.
+                var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+                var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+                for corner in 0..<8 {
+                    let local = SIMD3<Float>(
+                        corner & 1 == 0 ? instance.box[0] : instance.box[3],
+                        corner & 2 == 0 ? instance.box[1] : instance.box[4],
+                        corner & 4 == 0 ? instance.box[2] : instance.box[5])
+                    let world = transform(local, by: instance.matrix)
+                    lo = simd_min(lo, world)
+                    hi = simd_max(hi, world)
+                }
+                let center = (lo + hi) / 2
+                let distance = simd_length(
+                    SIMD2(center.x - sceneOrigin.x, center.y - sceneOrigin.y))
+                let extent = hi - lo
+                let reach = distance - simd_length(SIMD2(extent.x, extent.y)) / 2
+                guard isGeo || reach < 95 else { return }
+                placed.append(Placed(instance: instance, meshes: meshes,
+                                     distance: max(reach, 0), isGeo: isGeo))
+                // AABB collision for ground-level props/building bases.
+                if !isGeo, extent.x < 14, extent.y < 14,
+                   extent.z > 0.4, extent.z < 8,
+                   lo.z < sceneOrigin.z + 2.5, hi.z > sceneOrigin.z + 0.4,
+                   reach < 60 {
+                    let a = gameToRender(lo)
+                    let b = gameToRender(hi)
+                    collisionBoxes.append((
+                        min: SIMD2(min(a.x, b.x), min(a.z, b.z)),
+                        max: SIMD2(max(a.x, b.x), max(a.z, b.z))))
+                }
+            }
+            if let geoScene {
+                for instance in geoScene.instances where instance.refIndex >= 0 {
+                    consider(instance, meshes: geoMeshes, isGeo: true)
+                }
+            }
+            for instance in scene.instances where instance.refIndex >= 0 {
+                let ref = scene.refs[instance.refIndex]
+                let name = ref.name.uppercased()
+                if name.contains("DECAL") || name.hasPrefix("BLOB") ||
+                    name.contains("COLLISION") || name.contains("BLOCKING") {
+                    continue
+                }
+                consider(instance, meshes: meshesById[ref.modelId] ?? [],
+                         isGeo: instance.w2 == 15)
+            }
+            placed.sort {
+                if $0.isGeo != $1.isGeo { return $0.isGeo }
+                return $0.distance < $1.distance
+            }
+            var vertexBudget = 750_000
+            var renderedInstances = 0
+            var resolvedRefs = Set<UInt32>()
+            for item in placed {
+                let cost = item.meshes.reduce(0) { $0 + $1.indices.count }
+                if cost > vertexBudget && !item.isGeo { continue }
+                vertexBudget -= cost
+                renderedInstances += 1
+                if item.instance.refIndex >= 0 {
+                    resolvedRefs.insert(
+                        scene.refs[item.instance.refIndex].modelId)
+                }
+                for mesh in item.meshes {
+                    appendSceneMesh(mesh, matrix: item.instance.matrix,
+                                    into: &staticBatches)
+                }
+                if vertexBudget <= 0 { break }
+            }
+            let triangles = staticBatches.values.reduce(0) { $0 + $1.count } / 3
+            let label = "Night Market (Original): \(renderedInstances) Instanzen · " +
+                "\(resolvedRefs.count)/\(scene.refs.count) Refs · \(triangles) Tris"
+            if label != input.sceneMeshNames {
+                DispatchQueue.main.async { [input] in
+                    input.sceneMeshNames = label
+                }
+            }
+            // Upload static buffer once.
+            let totalVertices = staticBatches.values.reduce(0) { $0 + $1.count }
+            guard totalVertices > 0, let device,
+                  let buffer = device.makeBuffer(
+                    length: totalVertices * MemoryLayout<Vertex>.stride,
+                    options: .storageModeShared) else { return }
+            var offset = 0
+            let destination = buffer.contents()
+            for (texture, vertices) in staticBatches.sorted(by: { $0.key < $1.key }) {
+                let byteCount = vertices.count * MemoryLayout<Vertex>.stride
+                vertices.withUnsafeBytes { source in
+                    if let base = source.baseAddress {
+                        memcpy(destination.advanced(by: offset), base, byteCount)
+                    }
+                }
+                staticDraws.append((texture,
+                                    offset / MemoryLayout<Vertex>.stride,
+                                    vertices.count))
+                offset += byteCount
+            }
+            staticBuffer = buffer
+        }
+
+        /// Row-vector transform: world = local * matrix.
+        private func transform(_ local: SIMD3<Float>,
+                               by m: [Float]) -> SIMD3<Float> {
+            SIMD3(local.x * m[0] + local.y * m[4] + local.z * m[8] + m[12],
+                  local.x * m[1] + local.y * m[5] + local.z * m[9] + m[13],
+                  local.x * m[2] + local.y * m[6] + local.z * m[10] + m[14])
+        }
+
+        private func appendSceneMesh(
+            _ mesh: RealMesh, matrix m: [Float],
+            into batches: inout [Int: [Vertex]])
+        {
+            let textureIndex = mappedTextureValid(mesh.textureIndex)
+                ? mesh.textureIndex
+                : namedTexture(["BRICKWALLOLD001_D", "ALLEYGREYWALL001_D",
+                                "PLASTER001_D", "CONCRETEWALL001_D",
+                                "WALL_D"],
+                               procedural: "brick")
+            var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
+            _ = floats.withUnsafeMutableBytes { destination in
+                mesh.vertexData.copyBytes(to: destination)
+            }
+            guard floats.count >= mesh.vertexCount * 8 else { return }
+            func vertex(_ index: UInt32) -> Vertex? {
+                let base = Int(index) * 8
+                guard base + 7 < floats.count else { return nil }
+                let local = SIMD3<Float>(floats[base], floats[base + 1],
+                                         floats[base + 2])
+                let world = transform(local, by: m)
+                let position = gameToRender(world)
+                let n = SIMD3<Float>(floats[base + 5], floats[base + 6],
+                                     floats[base + 7])
+                let rotated = SIMD3<Float>(
+                    n.x * m[0] + n.y * m[4] + n.z * m[8],
+                    n.x * m[1] + n.y * m[5] + n.z * m[9],
+                    n.x * m[2] + n.y * m[6] + n.z * m[10])
+                var normal = SIMD3(rotated.x, rotated.z, -rotated.y)
+                let length = simd_length(normal)
+                if length > 0.0001 { normal /= length }
+                return Vertex(
+                    px: position.x, py: position.y, pz: position.z,
+                    nx: normal.x, ny: normal.y, nz: normal.z,
+                    u: floats[base + 3], v: 1 - floats[base + 4],
+                    r: 1.15, g: 1.15, b: 1.15, a: 1)
+            }
+            var triangle: [Vertex] = []
+            triangle.reserveCapacity(3)
+            for index in mesh.indices {
+                if let vertex = vertex(index) {
+                    triangle.append(vertex)
+                } else {
+                    triangle.removeAll()
+                }
+                if triangle.count == 3 {
+                    batches[textureIndex, default: []].append(contentsOf: triangle)
+                    triangle.removeAll(keepingCapacity: true)
+                }
+            }
+        }
+
         private func appendRealMesh(
             _ mesh: RealMesh, origin: SIMD3<Float>, targetHeight: Float,
             maxFootprint: Float = 6, rotationY: Float = 0,
@@ -1203,9 +1481,7 @@ struct PlayableGameView: UIViewRepresentable {
             if footprint * scale > maxFootprint { scale = maxFootprint / footprint }
             let center = remap((mesh.boundsMin + mesh.boundsMax) / 2)
             let groundOffset = (center.y - min(remappedMin.y, remappedMax.y)) * scale
-            let mappedValid = mesh.textureIndex >= 0 &&
-                mesh.textureIndex < textureScores.count &&
-                textureScores[mesh.textureIndex] >= 65
+            let mappedValid = mappedTextureValid(mesh.textureIndex)
             // Unmapped fallback must never be a blood/grime/decal
             // texture (1.4.1 Wei wore OBJ_SCUFFBLOOD). Characters
             // fall back to skin/shirt tones, city to wall diffuse.
@@ -1217,9 +1493,9 @@ struct PlayableGameView: UIViewRepresentable {
                 : isCharacterMesh
                     ? namedTexture(["WEI_ARMS_D","T_TSHIRT_UFG_D","WEI_HEAD_D"],
                                    procedural: "plaster")
-                    : namedTexture(["BRICKWALLOLD001_S","ALLEYGREYWALL","PLASTER001_S","CONCRETEWALL"],
+                    : namedTexture(["BRICKWALLOLD001_D","ALLEYGREYWALL001_D","PLASTER001_D","CONCRETEWALL001_D","WALL_D"],
                                    procedural: mesh.archivePath.lowercased().contains("vehicles")
-                                       ? "paintRed" : "brick")
+                                       ? "paintDark" : "brick")
             var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
             _ = floats.withUnsafeMutableBytes { destination in
                 mesh.vertexData.copyBytes(to: destination)
@@ -1349,7 +1625,7 @@ struct PlayableGameView: UIViewRepresentable {
             let aspect = Float(max(view.drawableSize.width, 1) /
                                max(view.drawableSize.height, 1))
             let projection = perspective(
-                fovY: 1.05, aspect: aspect, near: 0.1, far: 160)
+                fovY: 1.05, aspect: aspect, near: 0.1, far: sceneActive ? 420 : 160)
             let target = player + SIMD3<Float>(0, 1.6, 0)
             let cameraOffset = SIMD3<Float>(
                 sin(input.cameraYaw) * cos(input.cameraPitch),
@@ -1390,6 +1666,17 @@ struct PlayableGameView: UIViewRepresentable {
                 encoder.drawPrimitives(
                     type: .triangle, vertexStart: draw.start,
                     vertexCount: draw.count)
+            }
+            if sceneActive, let staticBuffer, !staticDraws.isEmpty {
+                encoder.setVertexBuffer(staticBuffer, offset: 0, index: 0)
+                for draw in staticDraws {
+                    let texture = metalTextures[
+                        min(draw.texture, metalTextures.count - 1)]
+                    encoder.setFragmentTexture(texture, index: 0)
+                    encoder.drawPrimitives(
+                        type: .triangle, vertexStart: draw.start,
+                        vertexCount: draw.count)
+                }
             }
             encoder.endEncoding()
             commandBuffer.present(drawable)

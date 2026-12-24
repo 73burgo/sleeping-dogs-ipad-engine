@@ -34,6 +34,7 @@ struct ContentView: View {
         ZStack {
             PlayableGameView(textures: gameDataImporter.realTextures,
                              meshes: gameDataImporter.extractionStats.realMeshes,
+                             scenes: gameDataImporter.extractionStats.scenes,
                              input: input)
                 .ignoresSafeArea()
                 .gesture(cameraDragGesture)
@@ -262,7 +263,7 @@ struct ContentView: View {
 
     private var hud: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Sleeping Dogs — Hong Kong Night Street")
+            Text(gameDataImporter.extractionStats.scenes.isEmpty ? "Sleeping Dogs — Hong Kong Night Street" : "Sleeping Dogs — North Point Night Market")
                 .font(.headline)
             Text(milestoneName)
                 .font(.caption)

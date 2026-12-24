@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "sdie/SceneChunk.hpp"
 namespace sdie {
 // Sleeping Dogs perm/temp resource parsing. Verified 2026-12-23 against
 // Burhan's real Global.big / SeekFreeBoot.big: perm and temp are SEPARATE
@@ -44,6 +45,7 @@ struct MaterialSlotInfo {
 };
 struct PermMesh {
     std::string name;
+    std::uint32_t resourceId = 0; // MeshInfo id, scene refs point here
     std::uint32_t materialId = 0;
     std::uint32_t diffuseTextureId = 0;
     std::int32_t textureIndex = -1; // index into PermTempResult::textures
@@ -68,6 +70,7 @@ struct PermTempResult {
     std::size_t skeletonChunks = 0;
     std::vector<PermTexture> textures;
     std::vector<PermMesh> meshes;
+    std::vector<SceneData> scenes;
     std::vector<MaterialSlotInfo> materialSlots;
     std::size_t diffuseMappedMeshes = 0;
     std::vector<std::string> errors;
@@ -108,4 +111,14 @@ int sdie_parse_perm_temp(const std::uint8_t* perm, std::size_t permSize,
                          std::uint8_t* output, std::size_t outputCapacity,
                          std::size_t* outputSize,
                          char* summaryBuffer, std::size_t summaryCapacity);
+// Same with explicit extraction limits (0 = default). Scene entries and
+// their ref-target entries need far more meshes/textures than the
+// diagnostic default of 24.
+int sdie_parse_perm_temp_limits(const std::uint8_t* perm, std::size_t permSize,
+                                const std::uint8_t* temp, std::size_t tempSize,
+                                std::size_t maxTextures, std::size_t maxMeshes,
+                                std::size_t maxVertices, std::size_t maxIndices,
+                                std::uint8_t* output, std::size_t outputCapacity,
+                                std::size_t* outputSize,
+                                char* summaryBuffer, std::size_t summaryCapacity);
 }

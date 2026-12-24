@@ -102,6 +102,22 @@ private func sdieParsePermTemp(
     _ summaryBuffer: UnsafeMutablePointer<CChar>?,
     _ summaryCapacity: Int) -> Int32
 
+@_silgen_name("sdie_parse_perm_temp_limits")
+private func sdieParsePermTempLimits(
+    _ perm: UnsafePointer<UInt8>?,
+    _ permSize: Int,
+    _ temp: UnsafePointer<UInt8>?,
+    _ tempSize: Int,
+    _ maxTextures: Int,
+    _ maxMeshes: Int,
+    _ maxVertices: Int,
+    _ maxIndices: Int,
+    _ output: UnsafeMutablePointer<UInt8>?,
+    _ outputCapacity: Int,
+    _ outputSize: UnsafeMutablePointer<Int>?,
+    _ summaryBuffer: UnsafeMutablePointer<CChar>?,
+    _ summaryCapacity: Int) -> Int32
+
 @_silgen_name("sdie_parse_chunk_header")
 private func sdieParseChunkHeader(
     _ data: UnsafePointer<UInt8>?,
@@ -258,6 +274,7 @@ struct RealTexturePreview: Sendable, Codable {
 /// Float32: position xyz, uv, normal xyz (8 floats per vertex).
 struct RealMesh: Sendable, Codable {
     var name: String = ""
+    var resourceId: UInt32 = 0 // MeshInfo id; scene refs point here
     let archivePath: String
     let entryIndex: Int
     let hashHex: String
@@ -273,15 +290,16 @@ struct RealMesh: Sendable, Codable {
     // Manual Codable for the extraction cache (SIMD3 is not reliably
     // Codable across Swift versions).
     private enum CodingKeys: String, CodingKey {
-        case name, archivePath, entryIndex, hashHex, materialId
+        case name, resourceId, archivePath, entryIndex, hashHex, materialId
         case diffuseTextureId, textureIndex, vertexData, indices
         case boundsMin, boundsMax
     }
-    init(name: String, archivePath: String, entryIndex: Int, hashHex: String,
+    init(name: String, resourceId: UInt32 = 0, archivePath: String, entryIndex: Int, hashHex: String,
          materialId: UInt32, diffuseTextureId: UInt32, textureIndex: Int,
          vertexData: Data, indices: [UInt32],
          boundsMin: SIMD3<Float>, boundsMax: SIMD3<Float>) {
-        self.name = name; self.archivePath = archivePath
+        self.name = name; self.resourceId = resourceId
+        self.archivePath = archivePath
         self.entryIndex = entryIndex; self.hashHex = hashHex
         self.materialId = materialId; self.diffuseTextureId = diffuseTextureId
         self.textureIndex = textureIndex; self.vertexData = vertexData
@@ -291,6 +309,7 @@ struct RealMesh: Sendable, Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decode(String.self, forKey: .name)
+        resourceId = try c.decodeIfPresent(UInt32.self, forKey: .resourceId) ?? 0
         archivePath = try c.decode(String.self, forKey: .archivePath)
         entryIndex = try c.decode(Int.self, forKey: .entryIndex)
         hashHex = try c.decode(String.self, forKey: .hashHex)
@@ -307,6 +326,7 @@ struct RealMesh: Sendable, Codable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(name, forKey: .name)
+        try c.encode(resourceId, forKey: .resourceId)
         try c.encode(archivePath, forKey: .archivePath)
         try c.encode(entryIndex, forKey: .entryIndex)
         try c.encode(hashHex, forKey: .hashHex)
@@ -318,6 +338,34 @@ struct RealMesh: Sendable, Codable {
         try c.encode([boundsMin.x, boundsMin.y, boundsMin.z], forKey: .boundsMin)
         try c.encode([boundsMax.x, boundsMax.y, boundsMax.z], forKey: .boundsMax)
     }
+}
+
+/// One model reference of a scene chunk (0x7480E00B).
+struct SceneRef: Sendable, Codable {
+    var modelId: UInt32
+    var name: String
+}
+
+/// One placed instance: row-vector 4x4 matrix (translation m[12..14],
+/// game axes x/y ground, z up) + local bbox (min xyz, max xyz).
+struct SceneInstance: Sendable, Codable {
+    var id: UInt32
+    var w1: UInt32
+    var w2: UInt32 // 0 = prop, 15 = geo/merged
+    var refIndex: Int
+    var matrix: [Float]
+    var box: [Float]
+}
+
+/// Original world placement of one area (NP_NIGHTMARKET_04 slice).
+struct SceneData: Sendable, Codable {
+    var name: String
+    var resourceId: UInt32
+    var worldBBox: [Float]
+    var sizeFormulaOk: Bool
+    var refs: [SceneRef]
+    var instances: [SceneInstance]
+    var entryIndex: Int = -1
 }
 
 struct AssetExtractionStats: Sendable, Codable {
@@ -335,6 +383,10 @@ struct AssetExtractionStats: Sendable, Codable {
     var materialSlotDescriptions: [String] = []
     var diffuseMapped: Int { realMeshes.filter { $0.textureIndex >= 0 }.count }
     var realMeshes: [RealMesh] = []
+    var scenes: [SceneData] = []
+    /// Global MeshInfo id -> Game.big entry index, built from every
+    /// decoded entry; scene refs resolve through it (lazy decode).
+    var meshEntryByResourceId: [String: Int] = [:]
     var realVertices: Int { realMeshes.reduce(0) { $0 + $1.vertexCount } }
     var realIndices: Int { realMeshes.reduce(0) { $0 + $1.indices.count } }
 }
@@ -772,10 +824,11 @@ final class GameDataImportModel: ObservableObject {
         guard let result else { return nil }
         var lines: [String] = [
             "Sleeping Dogs game-data diagnostic report",
-            "Generated by SD Engine 1.5.0 (build 21)",
+            "Generated by SD Engine 1.6.0 (build 22)",
             "Contains file names, sizes, BIX metadata and bounded asset-sample metadata (max 16 payload bytes as hex per sample); no asset contents.",
             "",
             "Visual extraction summary:",
+            "- Scenes: " + (extractionStats.scenes.isEmpty ? "none" : extractionStats.scenes.map { "\($0.name) entry=\($0.entryIndex) refs=\($0.refs.count) instances=\($0.instances.count) formula=\($0.sizeFormulaOk)" }.joined(separator: "; ")),
             "- Real textures: \(realTextures.count) (validated \(realTextures.filter { $0.isValidated }.count)) · Real meshes: \(extractionStats.realMeshes.count) · Diffuse mapped: \(extractionStats.diffuseMapped)/\(extractionStats.realMeshes.count) · QCMP successes: \(extractionStats.qcmpSuccesses)",
             "- Real textures (perm/temp pairs): " + (realTextures.isEmpty ? "none" : realTextures.prefix(8).map { "\($0.name.isEmpty ? $0.format : $0.name)=\($0.validationScore):\($0.interpretation) [\($0.variants.map { "\($0.score):\($0.interpretation)" }.joined(separator: " | "))]" }.joined(separator: "; ")),
             "- Material slot frequencies: " + slotFrequencySummary,
@@ -969,14 +1022,14 @@ final class GameDataImportModel: ObservableObject {
 
     private var cacheURL: URL? {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
-            .first?.appendingPathComponent("sdie-extraction-cache-v21.json")
+            .first?.appendingPathComponent("sdie-extraction-cache-v22.json")
     }
 
     private func loadExtractionCache() -> Bool {
         guard let cacheURL,
               let data = try? Data(contentsOf: cacheURL),
               let cache = try? JSONDecoder().decode(ExtractionCache.self, from: data),
-              cache.version == 21, !cache.previews.isEmpty || !cache.stats.realMeshes.isEmpty
+              cache.version == 22, !cache.previews.isEmpty || !cache.stats.realMeshes.isEmpty
         else { return false }
         result = cache.result
         realTextures = cache.previews
@@ -990,8 +1043,8 @@ final class GameDataImportModel: ObservableObject {
                                      previews: [RealTexturePreview],
                                      stats: AssetExtractionStats) {
         guard let cacheURL else { return }
-        let cache = ExtractionCache(version: 21, result: result,
-                                    previews: Array(previews.prefix(96)),
+        let cache = ExtractionCache(version: 22, result: result,
+                                    previews: Array(previews.prefix(224)),
                                     stats: stats)
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(cache) {
@@ -1343,7 +1396,7 @@ final class GameDataImportModel: ObservableObject {
                         "characters", "game", "vehicles", "charactershd",
                         "global", "seekfreeboot", "ui"]
                     let textureBudget = extractionArchives.contains(stem)
-                        ? max(0, 160 - previews.count) : 0
+                        ? max(0, 224 - previews.count) : 0
                     let parsed = try parseBix(
                         rootURL: rootURL,
                         file: file,
@@ -1371,8 +1424,13 @@ final class GameDataImportModel: ObservableObject {
                     stats.loadedTextureDescriptions.append(contentsOf: parsed.stats.loadedTextureDescriptions)
                     stats.meshDescriptions.append(contentsOf: parsed.stats.meshDescriptions)
                     stats.materialSlotDescriptions.append(contentsOf: parsed.stats.materialSlotDescriptions)
-                    if stats.realMeshes.count < 192 {
-                        stats.realMeshes.append(contentsOf: mergedMeshes.prefix(192 - stats.realMeshes.count))
+                    stats.scenes.append(contentsOf: parsed.stats.scenes)
+                    for (id, entryIndex) in parsed.stats.meshEntryByResourceId
+                    where stats.meshEntryByResourceId[id] == nil {
+                        stats.meshEntryByResourceId[id] = entryIndex
+                    }
+                    if stats.realMeshes.count < 1400 {
+                        stats.realMeshes.append(contentsOf: mergedMeshes.prefix(1400 - stats.realMeshes.count))
                     }
                 } else {
                     let sample = try handle.read(upToCount: 16) ?? Data()
@@ -1407,8 +1465,13 @@ final class GameDataImportModel: ObservableObject {
         }
         // Keep the most useful meshes: diffuse-mapped first, then named
         // building/vehicle/character meshes, then largest.
+        let sceneRefIds = Set(stats.scenes.flatMap { $0.refs.map { $0.modelId } })
         func meshRank(_ mesh: RealMesh) -> Int {
             var rank = mesh.textureIndex >= 0 ? 10000 : 0
+            if sceneRefIds.contains(mesh.resourceId) ||
+                mesh.name.uppercased().contains("NIGHTMARKET") {
+                rank += 1_000_000
+            }
             let name = mesh.name.uppercased()
             for token in ["BLD", "STRFRNTS", "ALLEY", "PICKUP", "LIMO", "BODY", "SKIN", "VEHICLE", "ULTRALOWPED", "SIGN", "ROAD", "NIGHTMARKET", "WHEEL", "MINIMAP"] {
                 if name.contains(token) { rank += 1000 }
@@ -1422,7 +1485,7 @@ final class GameDataImportModel: ObservableObject {
         }
         stats.realMeshes = Array(stats.realMeshes.sorted {
             meshRank($0) > meshRank($1)
-        }.prefix(128))
+        }.prefix(1200))
         stats.meshDescriptions = stats.realMeshes.map {
             "\($0.archivePath)#\($0.entryIndex) name=\($0.name.isEmpty ? "-" : $0.name) material=\($0.materialId) diffuse=\($0.diffuseTextureId) textureIndex=\($0.textureIndex) vertices=\($0.vertexCount) indices=\($0.indices.count) bounds=\($0.boundsMin)..\($0.boundsMax)"
         }
@@ -1879,6 +1942,13 @@ final class GameDataImportModel: ObservableObject {
         var samples: [AssetSampleDiagnostic] = []
         var previews: [RealTexturePreview] = []
         var stats = AssetExtractionStats()
+        // Night Market scene refs, filled when entry 1496 is decoded;
+        // later entries keep only meshes the scene actually places.
+        var sceneRefIds = Set<UInt32>()
+        let sceneTargetEntries: Set<Int> = [
+            1496, 2033, 1388, 1164, 389, 448, 620, 1471, 1515, 236,
+            972, 278, 691, 1429, 238, 2479, 1171, 312, 516, 563, 910,
+            515]
 
         // Diagnostic samples: first entries, smallest, then in order.
         let diagnosticEligible = candidates.filter { entry in
@@ -1907,7 +1977,7 @@ final class GameDataImportModel: ObservableObject {
         // vehicle texture packs and mesh packs), bounded sizes.
         let perArchiveTextureCap: Int = {
             switch archiveName {
-            case "game.bix": return 48
+            case "game.bix": return 112
             case "characters.bix": return 40
             case "global.bix": return 12
             case "vehicles.bix": return 16
@@ -1940,7 +2010,12 @@ final class GameDataImportModel: ObservableObject {
         // buildings #389/#448; Vehicles wheel 1224697959 in #616;
         // Global DEFAULTBLACK 840494775 in #809.
         case "characters.bix": priorityEntries = [2907, 898, 681, 70, 0, 809, 2, 1834, 8, 3329, 9, 3210, 1373, 3921, 3950, 2400]
-        case "game.bix": priorityEntries = [3329, 1388, 1164, 269, 372, 514, 96, 519, 389, 448, 515, 236]
+        // 1.6.0 Night Market slice: scene entry 1496 (NP_NIGHTMARKET_04,
+        // 344 refs / 2508 instances) and geo entry 2033 first, then the
+        // entries its refs resolve to (offline-verified: 1388=129 refs,
+        // 1164=52, 389=41, 448=7, 620, 1471, 1515, ...), then the
+        // 1.5.0 street entries. Indexes are a priority hint only.
+        case "game.bix": priorityEntries = [1496, 2033, 1388, 1164, 389, 448, 620, 1471, 1515, 236, 972, 278, 691, 1429, 238, 2479, 1171, 312, 516, 563, 910, 515, 3329, 269, 372, 514, 96, 519]
         case "vehicles.bix": priorityEntries = [9, 616, 6, 8, 18]
         case "ui.bix": priorityEntries = [526, 463, 54]
         case "global.bix": priorityEntries = [343, 352, 809]
@@ -1976,9 +2051,9 @@ final class GameDataImportModel: ObservableObject {
         // Hard budgets keep the scan fast and the UI responsive; direct
         // BC decoding needs no hypothesis search any more.
         let maxAttempts = archiveName == "seekfreeboot.bix" ? 30
-            : archiveName == "characters.bix" || archiveName == "game.bix"
-                ? 96 : 48
-        let maxReadBytes: UInt64 = 268_435_456
+            : archiveName == "game.bix" ? 64
+            : archiveName == "characters.bix" ? 96 : 48
+        let maxReadBytes: UInt64 = 536_870_912
         var attempts = 0
         var readBytes: UInt64 = 0
         var tempCache: [Int: Data] = [:]
@@ -2055,10 +2130,28 @@ final class GameDataImportModel: ObservableObject {
                     }
                 }
             }
+            let bigLimits = archiveName == "game.bix" &&
+                sceneTargetEntries.contains(entry.index)
             guard let extracted = parsePermTemp(
                 perm: decoded.payload, temp: tempPayload,
-                archivePath: pairedBig.relativePath, entry: entry)
+                archivePath: pairedBig.relativePath, entry: entry,
+                bigLimits: bigLimits)
             else { return }
+            for scene in extracted.scenes
+            where scene.name.uppercased().contains("NIGHTMARKET") {
+                if !stats.scenes.contains(where: {
+                    $0.entryIndex == scene.entryIndex
+                }) {
+                    stats.scenes.append(scene)
+                }
+                sceneRefIds.formUnion(scene.refs.map { $0.modelId })
+            }
+            for mesh in extracted.meshes where mesh.resourceId != 0 {
+                if stats.meshEntryByResourceId[String(mesh.resourceId)] == nil {
+                    stats.meshEntryByResourceId[String(mesh.resourceId)] =
+                        entry.index
+                }
+            }
             stats.textureDescriptors += extracted.descriptors
             stats.materialChunks += extracted.materials
             stats.streamChunks += extracted.streams
@@ -2116,8 +2209,19 @@ final class GameDataImportModel: ObservableObject {
                 stats.loadedTextureDescriptions.append(
                     "\(texture.archivePath)#\(texture.entryIndex) id=\(texture.resourceId) \(texture.width)x\(texture.height) \(texture.format) name=\(texture.name) score=\(texture.validationScore) \(texture.interpretation)")
             }
-            if stats.realMeshes.count < 160 {
-                let rankedMeshes = extracted.meshes.sorted {
+            let meshCap = archiveName == "game.bix" && !sceneRefIds.isEmpty
+                ? 1100 : 160
+            if stats.realMeshes.count < meshCap {
+                // With a scene loaded, target entries contribute only
+                // meshes the scene places (plus the merged geo mesh);
+                // other entries keep the ranked street/character set.
+                let candidateMeshes = bigLimits && !sceneRefIds.isEmpty
+                    ? extracted.meshes.filter {
+                        sceneRefIds.contains($0.resourceId) ||
+                        $0.name.uppercased().contains("NIGHTMARKET")
+                      }
+                    : extracted.meshes
+                let rankedMeshes = candidateMeshes.sorted {
                     let left = ($0.textureIndex >= 0 ? 100000 : 0) +
                         $0.indices.count
                     let right = ($1.textureIndex >= 0 ? 100000 : 0) +
@@ -2134,7 +2238,7 @@ final class GameDataImportModel: ObservableObject {
                         }) ?? -1
                     }
                     stats.realMeshes.append(mesh)
-                    if stats.realMeshes.count >= 160 { break }
+                    if stats.realMeshes.count >= meshCap { break }
                 }
             }
         }
@@ -2147,7 +2251,8 @@ final class GameDataImportModel: ObservableObject {
             if Task.isCancelled { break }
             if attempts >= maxAttempts || readBytes > maxReadBytes { break }
             if previews.count >= textureCap && stats.realMeshes.count >= 64 &&
-                stats.diffuseMapped >= 40 {
+                stats.diffuseMapped >= 40 &&
+                (archiveName != "game.bix" || stats.scenes.count >= 2) {
                 break
             }
             if processedIndexes.contains(entry.index) { continue }
@@ -2160,6 +2265,7 @@ final class GameDataImportModel: ObservableObject {
     private struct PermTempExtraction {
         var textures: [RealTexturePreview] = []
         var meshes: [RealMesh] = []
+        var scenes: [SceneData] = []
         var materialSlots: [String] = []
         var descriptors = 0
         var materials = 0
@@ -2173,17 +2279,25 @@ final class GameDataImportModel: ObservableObject {
     /// entries) and decodes its serialized blob (layout in PermTemp.cpp).
     nonisolated private static func parsePermTemp(
         perm: Data, temp: Data,
-        archivePath: String, entry: BixEntryDiagnostic) -> PermTempExtraction?
+        archivePath: String, entry: BixEntryDiagnostic,
+        bigLimits: Bool = false) -> PermTempExtraction?
     {
+        // Scene entries and their ref-target entries carry hundreds of
+        // submeshes; the diagnostic default (24) would drop the city.
+        let maxTextures = bigLimits ? 64 : 0
+        let maxMeshes = bigLimits ? 4096 : 0
+        let maxVertices = bigLimits ? 4_000_000 : 0
+        let maxIndices = bigLimits ? 12_000_000 : 0
         var blobSize = 0
         var summaryBuffer = [CChar](repeating: 0, count: 512)
         let query = perm.withUnsafeBytes { permBuffer in
             temp.withUnsafeBytes { tempBuffer in
-                sdieParsePermTemp(
+                sdieParsePermTempLimits(
                     permBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
                     permBuffer.count,
                     tempBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                    tempBuffer.count, nil, 0, &blobSize,
+                    tempBuffer.count, maxTextures, maxMeshes,
+                    maxVertices, maxIndices, nil, 0, &blobSize,
                     &summaryBuffer, summaryBuffer.count)
             }
         }
@@ -2193,11 +2307,12 @@ final class GameDataImportModel: ObservableObject {
         let status = perm.withUnsafeBytes { permBuffer in
             temp.withUnsafeBytes { tempBuffer in
                 blob.withUnsafeMutableBytes { output in
-                    sdieParsePermTemp(
+                    sdieParsePermTempLimits(
                         permBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
                         permBuffer.count,
                         tempBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        tempBuffer.count,
+                        tempBuffer.count, maxTextures, maxMeshes,
+                        maxVertices, maxIndices,
                         output.baseAddress?.assumingMemoryBound(to: UInt8.self),
                         output.count, &actualSize,
                         &summaryBuffer, summaryBuffer.count)
@@ -2227,7 +2342,7 @@ final class GameDataImportModel: ObservableObject {
         }
         guard let magic = readBytes(4),
               magic == Data([0x53, 0x44, 0x50, 0x54]), // "SDPT"
-              readU32() == 5,
+              readU32() == 6,
               let textureCount = readU32(),
               let meshCount = readU32(),
               let descriptors = readU32(),
@@ -2309,6 +2424,7 @@ final class GameDataImportModel: ObservableObject {
         for _ in 0..<meshCount {
             guard let meshNameLength = readU32(),
                   let meshNameData = readBytes(Int(meshNameLength)),
+                  let meshResourceId = readU32(),
                   let materialId = readU32(),
                   let diffuseId = readU32(),
                   let textureIndexRaw = readU32(),
@@ -2326,6 +2442,7 @@ final class GameDataImportModel: ObservableObject {
             }
             extraction.meshes.append(RealMesh(
                 name: String(data: meshNameData, encoding: .utf8) ?? "",
+                resourceId: meshResourceId,
                 archivePath: archivePath,
                 entryIndex: entry.index,
                 hashHex: entry.hashHex,
@@ -2336,6 +2453,50 @@ final class GameDataImportModel: ObservableObject {
                 indices: indices,
                 boundsMin: SIMD3(minX, minY, minZ),
                 boundsMax: SIMD3(maxX, maxY, maxZ)))
+        }
+        // v6: scene placement chunks.
+        if let sceneCount = readU32() {
+            for _ in 0..<sceneCount {
+                guard let nameLength = readU32(),
+                      let nameData = readBytes(Int(nameLength)),
+                      let sceneId = readU32() else { break }
+                var bbox: [Float] = []
+                for _ in 0..<6 { bbox.append(readF32() ?? 0) }
+                let formulaOk = (readU32() ?? 0) != 0
+                var refs: [SceneRef] = []
+                let refCount = Int(readU32() ?? 0)
+                for _ in 0..<refCount {
+                    guard let modelId = readU32(),
+                          let refNameLength = readU32(),
+                          let refNameData = readBytes(Int(refNameLength))
+                    else { break }
+                    refs.append(SceneRef(
+                        modelId: modelId,
+                        name: String(data: refNameData, encoding: .utf8) ?? ""))
+                }
+                var instances: [SceneInstance] = []
+                let instanceCount = Int(readU32() ?? 0)
+                instances.reserveCapacity(instanceCount)
+                for _ in 0..<instanceCount {
+                    guard let instanceId = readU32(),
+                          let w1 = readU32(),
+                          let w2 = readU32(),
+                          let refIndexRaw = readU32() else { break }
+                    var matrix: [Float] = []
+                    for _ in 0..<16 { matrix.append(readF32() ?? 0) }
+                    var box: [Float] = []
+                    for _ in 0..<6 { box.append(readF32() ?? 0) }
+                    instances.append(SceneInstance(
+                        id: instanceId, w1: w1, w2: w2,
+                        refIndex: Int(Int32(bitPattern: refIndexRaw)),
+                        matrix: matrix, box: box))
+                }
+                extraction.scenes.append(SceneData(
+                    name: String(data: nameData, encoding: .utf8) ?? "",
+                    resourceId: sceneId, worldBBox: bbox,
+                    sizeFormulaOk: formulaOk, refs: refs,
+                    instances: instances, entryIndex: entry.index))
+            }
         }
         return extraction
     }

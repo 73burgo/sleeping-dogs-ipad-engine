@@ -6,6 +6,7 @@
 #include "sdie/GameDataInventory.hpp"
 #include "sdie/Math.hpp"
 #include "sdie/PermTemp.hpp"
+#include "sdie/SceneChunk.hpp"
 #include "sdie/DdsDecode.hpp"
 #include "sdie/Qcmp.hpp"
 #include "sdie/ResourceSignature.hpp"
@@ -150,7 +151,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.5.0", "engine version is 1.5.0");
+    passed &= check(sdie::engineVersion() == "1.6.0", "engine version is 1.6.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1265,6 +1266,67 @@ int main() {
                "smooth image scores high");
         check(sdie::imageSmoothnessScore(noise.data(), 64, 64) < 50,
                "noise image scores low");
+    }
+
+    // --- 1.6.0: scene chunk 0x7480E00B placement parser ---
+    {
+        // R=1 ref, I=2 instances (root + one prop), C2=0, C3=1.
+        // total = 192 + 0 + 112 - 16 + 160 + 96 = 544 (like entry 2033).
+        std::vector<std::uint8_t> perm(544, 0);
+        auto put32 = [&](std::size_t off, std::uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                perm[off + std::size_t(i)] = std::uint8_t(v >> (i * 8));
+        };
+        auto putF = [&](std::size_t off, float v) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            put32(off, bits);
+        };
+        put32(0, 0x7480E00BU);
+        put32(4, 544 - 16);
+        put32(8, 544 - 16);
+        put32(16 + 12, 777); // resource id
+        std::memcpy(perm.data() + 44, "NP_TEST", 7);
+        put32(80, 1 | (2u << 16)); // R=1, I=2
+        put32(84, 0 | (1u << 16)); // C2=0, C3=1
+        // refsStart=192 -> off0=88; instancesStart=288 -> off1=196;
+        // boxesStart=448 -> off2=352.
+        put32(88, 88); put32(92, 196); put32(96, 352);
+        const float bbox[6] = {959, -340, 10, 1063, -126, 147};
+        for (int i = 0; i < 6; ++i) putF(112 + std::size_t(i) * 4, bbox[i]);
+        put32(192 + 12, 4242); // ref model id
+        std::memcpy(perm.data() + 192 + 32, "LOB_Stall_A", 11);
+        // Instance 1 at 288+80=368: w3 = refsStart-28-offset = -204.
+        put32(368, 99); put32(368 + 8, 15);
+        put32(368 + 12, static_cast<std::uint32_t>(-204));
+        for (int i = 0; i < 16; ++i)
+            putF(368 + 16 + std::size_t(i) * 4, (i % 5 == 0) ? 1.0f : 0.0f);
+        putF(368 + 16 + 12 * 4, 1011.4f);
+        putF(368 + 16 + 13 * 4, -233.6f);
+        putF(368 + 16 + 14 * 4, 78.7f);
+        const float box[6] = {-52, -106, -68, 52, 106, 68};
+        for (int i = 0; i < 3; ++i) putF(448 + 48 + std::size_t(i) * 4, box[i]);
+        for (int i = 0; i < 3; ++i)
+            putF(448 + 48 + 16 + std::size_t(i) * 4, box[3 + i]);
+        const auto scenes = sdie::parseSceneChunks(perm.data(), perm.size());
+        passed &= check(scenes.size() == 1 && scenes[0].name == "NP_TEST" &&
+                            scenes[0].resourceId == 777 &&
+                            scenes[0].sizeFormulaOk,
+                        "scene chunk header and size formula");
+        passed &= check(scenes.size() == 1 && scenes[0].refs.size() == 1 &&
+                            scenes[0].refs[0].modelId == 4242 &&
+                            scenes[0].refs[0].name == "LOB_Stall_A" &&
+                            scenes[0].instances.size() == 2 &&
+                            scenes[0].instances[0].refIndex == -1 &&
+                            scenes[0].instances[1].refIndex == 0 &&
+                            scenes[0].instances[1].w2 == 15 &&
+                            nearlyEqual(scenes[0].instances[1].matrix[12], 1011.4, 0.01) &&
+                            nearlyEqual(scenes[0].instances[1].box[5], 68.0),
+                        "scene refs, instances, matrix and box");
+        passed &= check(sdie::parseSceneChunks(nullptr, 0).empty() &&
+                            sdie::parseSceneChunks(perm.data(), 100).empty(),
+                        "scene parser rejects truncated input");
+        if (!passed) return 1;
     }
     std::cout << "All engine core tests passed.\n";
     return 0;
