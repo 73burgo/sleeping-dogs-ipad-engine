@@ -159,7 +159,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "2.7.0", "engine version is 2.7.0");
+    passed &= check(sdie::engineVersion() == "2.8.0", "engine version is 2.8.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -2309,7 +2309,12 @@ int main() {
         passed &= check(scriptsSane, "mission scripts and rewards sane");
 
         // Unlock rules: triad chain gates, police cases parallel.
+        // Teil C: Vendor Extortion also needs the real intro
+        // chain M_STARTER -> M_WTHK -> M_GU first.
         SaveState save;
+        passed &= check(!isAvailable(save, 0),
+                        "vendor extortion locked before intro");
+        save.introCompletedMask = kIntroAllDone;
         passed &= check(isAvailable(save, 0) && !isAvailable(save, 1) &&
                             missionState(save, 5) ==
                                 MissionState::Locked,
@@ -2368,7 +2373,8 @@ int main() {
 
         // Defeat counter: partial progress does not advance.
         MissionProgress bossProgress;
-        save.completedMask |= (1U << 10) | (1U << 8); // wedding + hotshot
+        save.completedMask |= (1U << 10) | (1U << 8) | (1U << 9) |
+            (1U << 7) | (1U << 0) | (1U << 3) | (1U << 11); // wedding+hotshot+bride+uncle+vendor+chase (prereq-consistent)
         passed &= check(startMission(save, 6, bossProgress),
                         "meet the new boss starts");
         save.activeMission = 6;
@@ -2385,6 +2391,13 @@ int main() {
         ObjectiveEvent hit;
         hit.kind = ObjectiveKind::Defeat;
         hit.amount = 2;
+        // Defeat only counts inside the marker area (Teil C);
+        // refresh the marker for the defeat step first.
+        passed &= check(currentMarker(bossProgress, marker, radius,
+                                      kind, locKey),
+                        "new boss defeat marker");
+        hit.playerPos[0] = marker[0];
+        hit.playerPos[1] = marker[1];
         passed &= check(advanceObjective(save, bossProgress, hit) ==
                                 AdvanceResult::Ignored &&
                             bossProgress.counter == 2 &&

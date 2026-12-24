@@ -31,15 +31,19 @@
 //    cues) and HIRC event existence for every Play_* name
 //    (656 banks, 35,155 objects, 2,750 events).
 //
-// STATUS TAXONOMY (strict, see docs/CAMPAIGN-INTRO.md): every
-// subsystem carries a Status; FOUND/EXTRACTED/CONVERTED are
-// about data, INTEGRATED about linkage, FUNCTIONAL about the
-// running app, VERIFIED about an executed check. This catalog
-// is EXTRACTED+CONVERTED and host-VERIFIED; it is NOT yet
-// FUNCTIONAL gameplay: the iPad app still starts in the Night
-// Market slice with an invented 4-target chain and only plays
-// the Vendor-Extortion intro NIS (Wei+Winston, invented
-// subtitle timing). Claiming more would be fake.
+// STATUS TAXONOMY (strict, unified with docs/BUG-DATABASE.md
+// section 0 in Teil C): FOUND/EXTRACTED/CONVERTED are about
+// data, INTEGRATED means reachable in the running app,
+// FUNCTIONAL means INTEGRATED + end-to-end evidence (host test,
+// offline simulation on the real files, software render), and
+// VERIFIED means confirmed by Burhan on the iPad in exactly
+// this build -- host tests alone are StatusHostTested, never
+// VERIFIED. Last device evidence overall is 2.2.0 Build 29
+// (negative: city almost empty); 2.5.0 Build 32 was local-only
+// and never device-tested, so nothing from 2.3+ is VERIFIED.
+// This catalog is EXTRACTED+CONVERTED+host-tested; playable
+// intro gameplay is NOT functional yet. Claiming more would
+// be fake.
 
 #include <cstddef>
 #include <cstdint>
@@ -55,7 +59,9 @@ enum Status : std::uint32_t {
     StatusConverted = 1U << 2,  // represented in engine data/code
     StatusIntegrated = 1U << 3, // linked + reachable from app code
     StatusFunctional = 1U << 4, // works in the running app
-    StatusVerified = 1U << 5,   // executed check passed (host/device)
+    StatusVerified = 1U << 5,   // confirmed on Burhan's iPad in
+                                // this build (device evidence only)
+    StatusHostTested = 1U << 8, // host test / offline check passed
     StatusPlaceholder = 1U << 6, // invented/inferred, must be replaced
     StatusOpen = 1U << 7,       // known gap, not decoded yet
 };
@@ -183,6 +189,50 @@ MinimapTransform minimapTransform();
 // Chip texture name pattern, e.g. "MMAP_CHIP_2560_1792_WORLDMAP".
 const char* minimapChipPattern();
 
+// ------------------------------------------------------------------
+// Intro sequencer (Teil C foundation): walks the real slice order
+// M_STARTER -> M_WTHK -> M_GU -> M_VE -> M_NMC from the definition
+// XML. It deliberately does NOT invent gameplay: advancing is an
+// explicit caller decision (slice finished / NIS skipped), and
+// the current objective list per mission comes from
+// introObjectives() (WTHK/GU) resp. skookum::missionBindings()
+// (VE/NMC). What it fixes: "Neues Spiel" used to jump straight
+// into the Vendor Extortion NIS, skipping the whole opening.
+struct IntroProgress {
+    std::size_t sliceIndex = 0; // into introSlices()
+    bool finished = false;      // past M_NMC (open world)
+};
+const Slice* currentSlice(const IntroProgress& progress);
+// Advances one slice; returns false when already finished.
+// Crossing into M_VE requires the caller to have recorded the
+// intro completion in the story save (kIntroAllDone) -- the
+// sequencer only reports the boundary via introMaskFor().
+bool advanceSlice(IntroProgress& progress);
+// Story-save intro mask implied by having completed every slice
+// before `progress` (kIntro*Done bits from StoryMissions.hpp,
+// returned as a plain mask to avoid a header cycle).
+std::uint32_t introMaskFor(const IntroProgress& progress);
+// NIS scenes assigned (inferred) to a slice name: how many, and
+// the n-th one (nullptr when out of range).
+std::size_t sceneCountForSlice(const char* sliceName);
+const NisScene* sceneForSlice(const char* sliceName, std::size_t n);
+// Dialogue stream id for a scene name, 0 when none was found in
+// SFX.pck (e.g. UNDERCOVER_DOOR) -- callers must not invent one.
+std::uint32_t dialogueStreamForScene(const char* sceneName);
+
+// Minimap math in core (Teil C) so SwiftUI and host tests share
+// one formula instead of a copied Swift duplicate: world game
+// position -> chip-canvas pixel, chip origin for a pixel, and
+// blip clamping to the minimap ring.
+void worldToMapPixel(float gameX, float gameY, float& outPx,
+                     float& outPy);
+void chipOriginForPixel(float px, float py, int& outChipX,
+                        int& outChipY);
+// Clamps a blip offset (points, centre-relative) to ringRadius;
+// returns true when the blip sits on the ring edge (off-window).
+bool clampBlipOffset(float dx, float dy, float ringRadius,
+                     float& outDx, float& outDy);
+
 // Structural self-check over all tables above (unique names,
 // chain order, positive durations, stream/cue consistency,
 // HUD entries). Host-verified by sdie_intro_tests.
@@ -199,4 +249,18 @@ int sdie_intro_slice_count();
 int sdie_intro_objective_count();
 int sdie_intro_nis_count();
 int sdie_intro_validate(); // 1 = validateCampaignIntro()
+// Per-component status for the dev menu (Teil C): name, status
+// bitmask, evidence and gap strings (static storage).
+int sdie_intro_status_count();
+const char* sdie_intro_status_name(int index);
+std::uint32_t sdie_intro_status_flags(int index);
+const char* sdie_intro_status_evidence(int index);
+const char* sdie_intro_status_gap(int index);
+// Slice sequencer bridge: total slices, mission/slice name of a
+// slice index, intro mask after completing slices [0, index).
+const char* sdie_intro_slice_mission(int sliceIndex);
+const char* sdie_intro_slice_name(int sliceIndex);
+std::uint32_t sdie_intro_mask_for_slice(int sliceIndex);
+// Minimap bridge: out[0..1] = canvas pixel for a game position.
+void sdie_minimap_pixel(float gameX, float gameY, float* out);
 }

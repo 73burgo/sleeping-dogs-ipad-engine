@@ -6,6 +6,16 @@
 // hits, KO at zero health. Pure logic, no rendering; the Swift layer
 // maps states to the real Havok clips (THG_* attacks, STR_Reac_*
 // reactions, GRD_KO_* knockouts) and moves the bodies.
+//
+// Full-repair pass (Teil B): inputs are sanitised (a NaN/hitch dt
+// must never skip a telegraph or poison the state), losing aggro
+// stands the enemy down from ANY state (a mission ending mid-
+// telegraph must not still land the strike), a leash ends chases
+// Wei has clearly escaped, and a counter flag on a non-aggro
+// civilian is ignored (civilians never fight back, see below).
+// Shooting foundation at the bottom: caller-supplied weapon
+// parameters only - no original weapon data is decoded yet, so
+// nothing here invents gun stats or shows a fake gun in the HUD.
 
 namespace sdie::combat {
 
@@ -46,7 +56,9 @@ struct StepResult {
 // fight, `attackSlotFree` limits how many enemies strike at once
 // (original game: roughly one attacker at a time), `playerHitDamage`
 // >0 applies Wei's hit this frame, `countered` means Wei countered
-// during the telegraph.
+// during the telegraph (caller-validated; ignored for a non-aggro
+// civilian in Idle). dt is clamped to 0.1 s so a frame hitch can
+// never skip the telegraph/strike timing wholesale.
 StepResult stepEnemy(Enemy& enemy, float dt, float distance, bool aggro,
                      bool attackSlotFree, float playerHitDamage,
                      bool countered);
@@ -59,17 +71,86 @@ constexpr float kFightDistance = 1.7f;
 // Retained for callers that decide mission aggro by range; the
 // state machine itself never aggros on proximity alone.
 constexpr float kAggroDistance = 11.0f;
+// Beyond this an aggro enemy stands down instead of chasing Wei
+// across the whole city (he escaped / drove off). Mission
+// triggers must spawn fighters inside this radius.
+constexpr float kLeashDistance = 45.0f;
+
+// ------------------------------------------------------------------
+// Shooting foundation (Teil B). The original game has guns in
+// story missions (Wei and thugs), but no weapon property set has
+// been decoded from the user's archives yet (the Vehicles-*
+// handling table was; a Weapons-* equivalent is the honest next
+// data step). Until then every parameter is caller-supplied and
+// the defaults are deliberately unusable (zero damage/magazine),
+// so no fake gun can appear by accident. The state machine covers
+// what any decoded weapon will need: fire interval, magazine,
+// reserve ammo, reload timing, range and angular spread against
+// a target disc. Deterministic: the caller passes random01 in
+// [0,1) so host tests and replays agree. A fired shot should be
+// fed to the crowd as a Gunshot threat (Crowd default radius
+// 32 m, kGunshotThreatRadius below) and to GameAudio's real
+// gunshot events once a mission actually arms someone.
+
+struct WeaponParams {
+    float damage = 0.0f;       // per hit, caller-supplied
+    float range = 0.0f;        // metres, hard cutoff
+    float fireInterval = 0.0f; // seconds between shots
+    int magazineSize = 0;      // rounds per magazine
+    float reloadTime = 0.0f;   // seconds, cannot fire meanwhile
+    float spreadRad = 0.0f;    // max angular deviation
+    bool automatic = false;    // hold trigger vs per-press
+};
+
+struct WeaponState {
+    int ammoInMagazine = 0;
+    int reserveAmmo = 0;
+    float cooldown = 0.0f;       // seconds until next shot
+    float reloadRemaining = 0.0f;
+    bool triggerWasHeld = false; // semi-auto edge detection
+};
+
+struct ShotResult {
+    bool fired = false;       // a round left the barrel this step
+    bool hit = false;         // ...and struck the target disc
+    float damage = 0.0f;      // damage to apply when hit
+    bool reloadStarted = false;
+    bool reloadFinished = false;
+    bool emptyClick = false;  // trigger pulled on an empty gun
+};
+
+// Advance one weapon. `triggerHeld`/`reloadPressed` are inputs;
+// `targetDistance`/`targetAngleRad` describe the current aim
+// target (angle between aim direction and target centre) and
+// `targetRadius` its disc radius in metres. Pass a negative
+// distance for "no target" (shot still fires and panics crowds).
+ShotResult stepWeapon(WeaponState& weapon, const WeaponParams& params,
+                      float dt, bool triggerHeld, bool reloadPressed,
+                      float targetDistance, float targetAngleRad,
+                      float targetRadius, float random01);
+
+constexpr float kGunshotThreatRadius = 32.0f; // = Crowd default
 
 } // namespace sdie::combat
 
 extern "C" {
 // Flat bridge for Swift: state in/out via arrays.
-// in:  [health, state, stateTime, cooldown, strafeDir, attackIndex]
-// out: [health, state, stateTime, cooldown, strafeDir, attackIndex,
-//       advance, strafe, speed, counterWindow, damageToPlayer,
-//       justKnockedOut]
+// in:  [health, state, stateTime, cooldown, strafeDir,
+//       attackIndex, strikeLanded]
+// out: [health, state, stateTime, cooldown, strafeDir,
+//       attackIndex, strikeLanded, advance, strafe, speed,
+//       counterWindow, damageToPlayer, justKnockedOut]
 void sdie_combat_step(const float* in, float dt, float distance,
                       int aggro, int attackSlotFree,
                       float playerHitDamage, int countered, float* out);
 float sdie_combo_damage(int comboIndex);
+// Weapon bridge: state in/out [ammoInMagazine, reserveAmmo,
+// cooldown, reloadRemaining, triggerWasHeld]; params
+// [damage, range, fireInterval, magazineSize, reloadTime,
+//  spreadRad, automatic]; out [fired, hit, damage,
+//  reloadStarted, reloadFinished, emptyClick].
+void sdie_weapon_step(float* state, const float* params, float dt,
+                      int triggerHeld, int reloadPressed,
+                      float targetDistance, float targetAngleRad,
+                      float targetRadius, float random01, float* out);
 }

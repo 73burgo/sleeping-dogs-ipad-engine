@@ -88,6 +88,15 @@ bool parseScene(const std::uint8_t* chunk, std::size_t total,
         const std::uint8_t* box = chunk + boxesStart + i * 48;
         entry.box = {f32(box),      f32(box + 4),  f32(box + 8),
                      f32(box + 16), f32(box + 20), f32(box + 24)};
+        // A non-finite local box poisoned every downstream
+        // consumer: NaN centre/extent passed the reach filters
+        // (all comparisons false) and crashed the renderer's
+        // sector computation on Int(NaN).
+        bool boxFinite = true;
+        for (float value : entry.box) {
+            if (!std::isfinite(value)) boxFinite = false;
+        }
+        if (!boxFinite) continue;
         out.instances.push_back(entry);
     }
     return true;

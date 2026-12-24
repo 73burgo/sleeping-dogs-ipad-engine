@@ -246,11 +246,20 @@ Contact deepestContact(const Capsule& capsule, std::span<const Aabb> boxes,
 
 Params sanitise(const Params& params) noexcept {
     Params out = params;
-    out.stepHeight = std::max(params.stepHeight, 0.0F);
-    out.snapDistance = std::max(params.snapDistance, 0.0F);
-    out.maxSlopeCos = clampFloat(params.maxSlopeCos, 0.0F, 1.0F);
+    auto finiteOr = [](float value, float fallback) {
+        return std::isfinite(value) ? value : fallback;
+    };
+    out.stepHeight = std::max(finiteOr(params.stepHeight, 0.45F), 0.0F);
+    out.snapDistance = std::max(finiteOr(params.snapDistance, 0.5F), 0.0F);
+    out.maxSlopeCos =
+        clampFloat(finiteOr(params.maxSlopeCos, 0.643F), 0.0F, 1.0F);
     out.maxIterations = std::max(1, std::min(params.maxIterations, 16));
     return out;
+}
+
+bool finiteVec(Vec3 value) noexcept {
+    return std::isfinite(value.x) && std::isfinite(value.y) &&
+           std::isfinite(value.z);
 }
 
 struct SlideOutcome {
@@ -458,9 +467,17 @@ bool groundHeightInternal(float x, float z, float referenceY,
                           const Params& params, float aabbExpand,
                           float aabbExpandMaxHeight, float& outHeight,
                           Vec3& outNormal) noexcept {
+    if (!std::isfinite(x) || !std::isfinite(z) ||
+        !std::isfinite(referenceY)) {
+        return false;
+    }
     const Params clean = sanitise(params);
-    const float highest = referenceY + std::max(upTolerance, 0.0F);
-    const float lowest = referenceY - std::max(downTolerance, 0.0F);
+    const float up = std::isfinite(upTolerance)
+        ? std::max(upTolerance, 0.0F) : 0.0F;
+    const float down = std::isfinite(downTolerance)
+        ? std::max(downTolerance, 0.0F) : 0.0F;
+    const float highest = referenceY + up;
+    const float lowest = referenceY - down;
     bool found = false;
     float best = lowest;
     Vec3 bestNormal{0.0F, 1.0F, 0.0F};
@@ -489,8 +506,10 @@ bool groundHeightInternal(float x, float z, float referenceY,
         const float denom =
             (triangle.b.z - triangle.c.z) * (triangle.a.x - triangle.c.x) +
             (triangle.c.x - triangle.b.x) * (triangle.a.z - triangle.c.z);
-        if (std::fabs(denom) <= kEpsilon) {
-            continue; // vertical/degenerate in plan view: not ground
+        if (!std::isfinite(denom) || std::fabs(denom) <= kEpsilon) {
+            continue; // vertical/degenerate/NaN: not ground. A NaN
+                      // triangle used to produce a NaN "best"
+                      // height (every comparison false).
         }
         const float w0 =
             ((triangle.b.z - triangle.c.z) * (x - triangle.c.x) +
@@ -506,7 +525,8 @@ bool groundHeightInternal(float x, float z, float referenceY,
         }
         const float height =
             w0 * triangle.a.y + w1 * triangle.b.y + w2 * triangle.c.y;
-        if (height < lowest || height > highest || (found && height <= best)) {
+        if (!std::isfinite(height) || height < lowest ||
+            height > highest || (found && height <= best)) {
             continue;
         }
         // Walkable slope, either winding (merged geo winding is not
@@ -563,7 +583,12 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
     MoveResult result{};
     result.feet = capsule.feet;
     result.grounded = wasGrounded;
-    if (capsule.radius <= 0.0F || capsule.height <= 0.0F) {
+    if (!finiteVec(capsule.feet) || !finiteVec(displacement) ||
+        !std::isfinite(capsule.radius) ||
+        !std::isfinite(capsule.height) || capsule.radius <= 0.0F ||
+        capsule.height <= 0.0F) {
+        // Non-finite input must not reach the substep count
+        // (cast of ceil(inf) is UB) or poison the position.
         return result;
     }
 
@@ -751,6 +776,9 @@ bool readShapes(const float* boxes, int boxCount, const float* triangles,
     outBoxes.reserve(static_cast<std::size_t>(boxCount));
     for (int i = 0; i < boxCount; ++i) {
         const float* b = boxes + static_cast<std::size_t>(i) * 6;
+        for (int k = 0; k < 6; ++k) {
+            if (!finiteFloat(b[k])) return false;
+        }
         // Normalise min/max so a swapped box from the caller still
         // collides instead of silently never matching.
         outBoxes.push_back({{std::min(b[0], b[3]), std::min(b[1], b[4]),
@@ -761,6 +789,9 @@ bool readShapes(const float* boxes, int boxCount, const float* triangles,
     outTriangles.reserve(static_cast<std::size_t>(triangleCount));
     for (int i = 0; i < triangleCount; ++i) {
         const float* t = triangles + static_cast<std::size_t>(i) * 9;
+        for (int k = 0; k < 9; ++k) {
+            if (!finiteFloat(t[k])) return false;
+        }
         outTriangles.push_back({{t[0], t[1], t[2]},
                                 {t[3], t[4], t[5]},
                                 {t[6], t[7], t[8]}});
@@ -864,6 +895,11 @@ extern "C" int sdie_collision_slide(const float* movement, const float* normal,
                                     float* out) {
     if (movement == nullptr || normal == nullptr || out == nullptr) {
         return -1;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!finiteFloat(movement[i]) || !finiteFloat(normal[i])) {
+            return -2;
+        }
     }
     const sdie::Vec3 result = sdie::collision::slideMovement(
         {movement[0], movement[1], movement[2]},

@@ -24,6 +24,13 @@ struct CatalogScene {
     std::array<float, 6> worldBBox{};
     std::uint32_t instanceCount = 0;
     std::vector<std::uint32_t> refModelIds;
+    // __NIGHT/__FESTIVAL variant whose base scene exists. The C
+    // bridge cannot carry scene names, so the caller (Swift, which
+    // has the catalog names) sets this flag; planEntryStreaming
+    // also derives it from `name` when names are present. Without
+    // it the bridge path activated variants and double-placed
+    // props while starving real cells.
+    bool variantOfBase = false;
 };
 struct CatalogEntry {
     std::vector<CatalogScene> scenes;
@@ -92,7 +99,9 @@ int sdie_parse_catalog_entry(const std::uint8_t* perm, std::size_t permSize,
 // entry sceneEntries[i], bbox sceneBBoxes[6i..6i+5], instances
 // sceneInstanceCounts[i], refs refModelIds[refOffsets[i]..+1).
 // meshEntryById is passed as parallel sorted arrays meshIds /
-// meshEntries. residentEntries lists decoded entries. Outputs:
+// meshEntries. sceneIsVariant[i] marks __NIGHT/__FESTIVAL scenes
+// whose base scene exists (names do not cross the bridge).
+// residentEntries lists decoded entries. Outputs:
 // lodOut[sceneCount] (0..3), loadOut/unloadOut entry indexes with
 // counts in *loadCount/*unloadCount (buffers sized by the caller;
 // maxLoadsPerPlan bounds loads, residentCount bounds unloads).
@@ -102,7 +111,8 @@ int sdie_plan_entry_streaming(
     const int* sceneInstanceCounts, const int* refOffsets,
     const std::uint32_t* refModelIds, int sceneCount,
     const std::uint32_t* meshIds, const int* meshEntries, int meshIdCount,
-    const std::uint8_t* wasActive, const int* residentEntries,
+    const std::uint8_t* wasActive, const std::uint8_t* sceneIsVariant,
+    const int* residentEntries,
     int residentCount, float playerX, float playerY,
     std::uint8_t* lodOut, int* loadOut, int* loadCount,
     int* unloadOut, int* unloadCount);

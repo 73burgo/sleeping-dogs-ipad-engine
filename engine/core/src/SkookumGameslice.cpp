@@ -359,6 +359,17 @@ LiteralKind classifyLiteral(const std::string& text) {
     if (text.rfind("$MISSION_", 0) == 0 || text.rfind("$CASE_", 0) == 0) {
         return LiteralKind::MissionKey;
     }
+    if (text.rfind("$SGTITLE_", 0) == 0) {
+        return LiteralKind::TitleKey;
+    }
+    if (text.rfind("$GLOBAL_", 0) == 0) {
+        return LiteralKind::GlobalKey;
+    }
+    if (text.rfind("Play_", 0) == 0 || text.rfind("play_", 0) == 0 ||
+        text.rfind("Stop_", 0) == 0 || text.rfind("stop_", 0) == 0 ||
+        text.rfind("PLAY_", 0) == 0) {
+        return LiteralKind::AudioEvent;
+    }
     if (text.find("\\NIS\\") != std::string::npos ||
         text.rfind("\\\\Global\\NIS", 0) == 0) {
         return LiteralKind::NisPath;
@@ -381,13 +392,21 @@ GamesliceBinary parseGamesliceBinary(const std::uint8_t* data,
     }
     result.classCount = readU32(data, 0);
     result.firstClassSymbol = readU32(data, 4);
-    if (result.classCount == 0 || result.classCount > 64) {
+    // Verified range in the 711 demand-loaded binaries is
+    // 1..15 classes; anything else (incl. the entry-97 main
+    // hierarchy header) is not this format.
+    if (result.classCount == 0 || result.classCount > 15) {
         result.error = "implausible class count";
         return result;
     }
     // String-literal nodes: 0x04 <u16> 0x04 <u32 len> <bytes>.
-    std::size_t i = 0;
+    std::size_t i = 8; // literals never overlap the header
     while (i + 8 <= dataSize) {
+        if (result.literals.size() >= 200000) {
+            result.error = "literal count cap exceeded";
+            result.valid = false;
+            return result;
+        }
         if (data[i] == 0x04 && data[i + 3] == 0x04) {
             const std::uint32_t length = readU32(data, i + 4);
             if (length > 0 && length < 2000 && i + 8 + length <= dataSize) {
@@ -410,6 +429,9 @@ GamesliceBinary parseGamesliceBinary(const std::uint8_t* data,
                         ++result.missionKeyCount;
                     } else if (literal.kind == LiteralKind::NisPath) {
                         ++result.nisPathCount;
+                    } else if (literal.kind ==
+                               LiteralKind::AudioEvent) {
+                        ++result.audioEventCount;
                     }
                     result.literals.push_back(std::move(literal));
                     i += 8 + length;
@@ -475,24 +497,91 @@ bool validateCatalog() {
             }
         }
         if (def.globalEntry >= 0 &&
-            (def.classCount == 0 || def.classCount > 64 ||
+            (def.classCount == 0 || def.classCount > 15 ||
              def.byteSize == 0)) {
+            return false;
+        }
+        // Children/prerequisites inside their counts must be
+        // real names (the {nullptr} sentinel arrays carry
+        // count 0); a null inside the count would crash menu
+        // code walking the dependency graph.
+        for (std::size_t c = 0; c < def.childCount; ++c) {
+            if (def.children[c] == nullptr ||
+                def.children[c][0] == '\0') {
+                return false;
+            }
+        }
+        for (std::size_t c = 0; c < def.prerequisiteCount; ++c) {
+            if (def.prerequisites[c] == nullptr ||
+                def.prerequisites[c][0] == '\0' ||
+                std::strcmp(def.prerequisites[c], def.name) == 0) {
+                return false;
+            }
+        }
+        // Three definitions carry no title in the XML
+        // (M_CALIBRATE, SafehouseSleep, M_TNB_Demo); a non-empty
+        // title must be a $-key.
+        if (def.titleKey == nullptr ||
+            (def.titleKey[0] != '\0' && def.titleKey[0] != '$')) {
             return false;
         }
     }
     for (const MissionBinding& binding : kBindings) {
-        if (story::findMission(binding.missionId) == nullptr ||
-            binding.entryCount == 0 || binding.objectiveCount == 0) {
+        const story::Mission* mission =
+            story::findMission(binding.missionId);
+        if (mission == nullptr || binding.entryCount == 0 ||
+            binding.objectiveCount == 0 ||
+            std::strcmp(binding.gamesliceId, mission->gamesliceId) !=
+                0) {
             return false;
+        }
+        for (std::size_t e = 0; e < binding.entryCount; ++e) {
+            if (binding.entries[e].globalEntry < 0 ||
+                binding.entries[e].classCount == 0 ||
+                binding.entries[e].classCount > 15 ||
+                binding.entries[e].byteSize == 0) {
+                return false;
+            }
+            for (std::size_t f = e + 1; f < binding.entryCount; ++f) {
+                if (binding.entries[e].globalEntry ==
+                    binding.entries[f].globalEntry) {
+                    return false; // same binary bound twice
+                }
+            }
+        }
+        for (std::size_t i = 0; i < binding.objectiveCount; ++i) {
+            for (std::size_t j = i + 1; j < binding.objectiveCount;
+                 ++j) {
+                if (std::strcmp(binding.objectives[i].name,
+                                binding.objectives[j].name) == 0) {
+                    return false;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < binding.failKeyCount; ++i) {
+            if (binding.failKeys[i][0] != '$') {
+                return false;
+            }
         }
         for (std::size_t i = 0; i < binding.objectiveCount; ++i) {
             const ObjectiveRef& objective = binding.objectives[i];
-            if (objective.name[0] == '\0' || objective.caption[0] != '$' && objective.caption[0] != '\0') {
+            if (objective.name[0] == '\0' || (objective.caption[0] != '$' && objective.caption[0] != '\0')) {
                 return false;
             }
         }
         for (std::size_t i = 0; i < binding.nisSceneCount; ++i) {
             if (binding.nisScenes[i][0] == '\0') {
+                return false;
+            }
+        }
+    }
+    for (const SpawnSet& spawn : kSpawnSets) {
+        if (spawn.name == nullptr || spawn.name[0] == '\0' ||
+            spawn.gameEntry < 0) {
+            return false;
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            if (!(spawn.bboxMin[axis] <= spawn.bboxMax[axis])) {
                 return false;
             }
         }
@@ -547,6 +636,54 @@ int sdie_skookum_binding_nis_count(int bindingIndex) {
         return -1;
     }
     return static_cast<int>(all[bindingIndex].nisSceneCount);
+}
+
+const char* sdie_skookum_definition_name(int definitionIndex) {
+    std::size_t count = 0;
+    const sdie::skookum::MissionDefinition* all =
+        sdie::skookum::missionDefinitions(count);
+    if (definitionIndex < 0 ||
+        static_cast<std::size_t>(definitionIndex) >= count) {
+        return nullptr;
+    }
+    return all[definitionIndex].name;
+}
+
+int sdie_skookum_definition_child_count(int definitionIndex) {
+    std::size_t count = 0;
+    const sdie::skookum::MissionDefinition* all =
+        sdie::skookum::missionDefinitions(count);
+    if (definitionIndex < 0 ||
+        static_cast<std::size_t>(definitionIndex) >= count) {
+        return -1;
+    }
+    return static_cast<int>(all[definitionIndex].childCount);
+}
+
+int sdie_skookum_definition_prereq_count(int definitionIndex) {
+    std::size_t count = 0;
+    const sdie::skookum::MissionDefinition* all =
+        sdie::skookum::missionDefinitions(count);
+    if (definitionIndex < 0 ||
+        static_cast<std::size_t>(definitionIndex) >= count) {
+        return -1;
+    }
+    return static_cast<int>(all[definitionIndex].prerequisiteCount);
+}
+
+const char* sdie_skookum_definition_prereq(int definitionIndex,
+                                           int prereqIndex) {
+    std::size_t count = 0;
+    const sdie::skookum::MissionDefinition* all =
+        sdie::skookum::missionDefinitions(count);
+    if (definitionIndex < 0 ||
+        static_cast<std::size_t>(definitionIndex) >= count ||
+        prereqIndex < 0 ||
+        static_cast<std::size_t>(prereqIndex) >=
+            all[definitionIndex].prerequisiteCount) {
+        return nullptr;
+    }
+    return all[definitionIndex].prerequisites[prereqIndex];
 }
 
 } // extern "C"

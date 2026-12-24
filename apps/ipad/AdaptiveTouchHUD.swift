@@ -15,10 +15,22 @@ import SwiftUI
 // Mode is derived from real game state, never set by the HUD
 // alone: driving -> vehicle, aim stance -> aiming, else
 // on-foot. Buttons call the same PlayableInputModel actions
-// the old fixed cluster used; FIRE holds the real combo chain
-// and Ziel is the lock-on combat stance. There is no gun
-// system in the game yet, so reload/weapon buttons are not
-// faked here.
+// the old fixed cluster used; the Combo button holds the real
+// combo chain and Ziel is the lock-on combat stance. There is
+// no gun system in the game yet, so no button pretends to
+// shoot and reload/weapon buttons are not faked here.
+//
+// Full-repair pass (Teil B): opening/closing the editor and
+// switching mode release every held touch (a button held while
+// the editor opened stayed pressed forever), sliding a finger
+// far off a hold button cancels it, the vehicle stick passes
+// its Y axis as gas/brake again (it was zeroed, so stick
+// throttle was dead), sprint/turbo toggle no longer carries
+// across modes, critical controls cannot be hidden into a
+// soft-lock, controls are clamped inside the safe area with a
+// minimum touch diameter, layout saves are debounced instead
+// of written every drag frame, and the Story button is a
+// cancellable pulse (fast double-tap to skip works).
 
 enum HUDMode: String, CaseIterable, Codable {
     case onFoot = "on_foot"
@@ -47,6 +59,14 @@ final class HUDLayoutStore: ObservableObject {
     @Published var layouts: [String: [HUDControlLayout]]
 
     private static let defaultsKey = "sdie.hud.layouts.v1"
+    private var saveWorkItem: DispatchWorkItem?
+
+    /// Controls that must never be hidden: hiding the stick,
+    /// aim-exit or car-exit soft-locks the player with no way
+    /// back except the editor.
+    static let criticalIds: Set<String> = [
+        "move", "steer", "aim", "exit",
+    ]
 
     init() {
         if let data = UserDefaults.standard.data(
@@ -85,8 +105,12 @@ final class HUDLayoutStore: ObservableObject {
         var out = c
         out.x = clamp(c.x, 0, 1, 0.5)
         out.y = clamp(c.y, 0, 1, 0.5)
-        out.size = clamp(c.size, 0.04, 0.30, 0.09)
-        out.opacity = clamp(c.opacity, 0.05, 1, 0.75)
+        out.size = clamp(c.size, 0.05, 0.30, 0.09)
+        // 0.05 opacity was an invisible but active button.
+        out.opacity = clamp(c.opacity, 0.15, 1, 0.75)
+        if criticalIds.contains(c.id) {
+            out.visible = true
+        }
         return out
     }
 
@@ -116,10 +140,21 @@ final class HUDLayoutStore: ObservableObject {
         save()
     }
 
+    /// Debounced autosave: editor drags/sliders call update()
+    /// every frame, and encoding + writing UserDefaults at
+    /// 60 Hz for a layout tweak is pure waste.
     private func save() {
-        if let data = try? JSONEncoder().encode(layouts) {
-            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        saveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if let data = try? JSONEncoder().encode(self.layouts) {
+                UserDefaults.standard.set(
+                    data, forKey: Self.defaultsKey)
+            }
         }
+        saveWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.25, execute: work)
     }
 
     // Defaults adapted from sd-hud-bundle/controls.json, plus
@@ -186,6 +221,8 @@ struct AdaptiveTouchHUD: View {
     @Binding var editorVisible: Bool
     @StateObject private var store = HUDLayoutStore()
     @State private var pressed: Set<String> = []
+    @State private var cancelled: Set<String> = []
+    @State private var storyWorkItem: DispatchWorkItem?
     @State private var stickOffset = CGSize.zero
     @State private var editMode: HUDMode = .onFoot
     @State private var selectedId: String?
@@ -221,6 +258,14 @@ struct AdaptiveTouchHUD: View {
         }
         .onDisappear { releaseAll() }
         .onChange(of: mode) { _, _ in releaseAll() }
+        // Opening the editor disables play gestures; a button
+        // held at that moment never got its onEnded and stayed
+        // pressed (stuck gas/combo) behind the editor.
+        .onChange(of: editorVisible) { _, _ in
+            releaseAll()
+            dragStart.removeAll()
+            selectedId = nil
+        }
     }
 
     // MARK: - Controls
@@ -229,7 +274,7 @@ struct AdaptiveTouchHUD: View {
         switch id {
         case "move", "steer": return ("", "circle.dotted")
         case "punch": return ("Schlag", "hand.raised.fill")
-        case "fire": return ("Feuer", "flame.fill")
+        case "fire": return ("Combo", "bolt.fill")
         case "block": return ("Block", "shield.fill")
         case "dodge": return ("Ausweichen", "figure.roll")
         case "jump": return ("Springen", "arrow.up.circle.fill")
@@ -262,11 +307,23 @@ struct AdaptiveTouchHUD: View {
     @ViewBuilder
     private func controlView(_ control: HUDControlLayout,
                              safe: CGRect) -> some View {
-        let diameter = max(24, CGFloat(control.size)
-            * min(safe.width, safe.height))
+        // Minimum 44 pt touch target (smaller diameters from a
+        // saved layout / split view were nearly untappable),
+        // never larger than the safe area itself.
+        let diameter = min(
+            max(44, CGFloat(control.size)
+                * min(safe.width, safe.height)),
+            min(safe.width, safe.height))
+        // Clamp the centre so the whole control stays inside
+        // the safe area even if a saved layout puts it at an
+        // edge (half-off-screen buttons were unreachable).
         let center = CGPoint(
-            x: safe.minX + CGFloat(control.x) * safe.width,
-            y: safe.minY + CGFloat(control.y) * safe.height)
+            x: min(safe.maxX - diameter / 2,
+                   max(safe.minX + diameter / 2,
+                       safe.minX + CGFloat(control.x) * safe.width)),
+            y: min(safe.maxY - diameter / 2,
+                   max(safe.minY + diameter / 2,
+                       safe.minY + CGFloat(control.y) * safe.height)))
         let (title, icon) = label(for: control.id)
         let active = isActive(control.id)
         ZStack {
@@ -303,6 +360,9 @@ struct AdaptiveTouchHUD: View {
             }
         }
         .frame(width: diameter, height: diameter)
+        // Hit-test the circle, not its square frame: corner
+        // touches stole presses from neighbouring buttons.
+        .contentShape(Circle())
         .opacity(editorVisible && !control.visible
                  ? 0.30 : control.opacity)
         .scaleEffect(active ? 1.07 : 1.0)
@@ -320,17 +380,42 @@ struct AdaptiveTouchHUD: View {
                 if control.id == "move" || control.id == "steer" {
                     let radius = max(1, diameter * 0.34)
                     var dx = value.translation.width
-                    var dy = control.id == "steer"
-                        ? 0 : value.translation.height
+                    // Steer stick Y is gas/brake (Playable reads
+                    // throttle = -joystick.dy, buttons override).
+                    // Zeroing it here killed stick throttle.
+                    var dy = value.translation.height
                     let length = sqrt(dx * dx + dy * dy)
                     if length > radius && length > 0 {
                         dx *= radius / length
                         dy *= radius / length
                     }
                     stickOffset = CGSize(width: dx, height: dy)
-                    input.joystick = CGVector(
-                        dx: dx / radius, dy: dy / radius)
+                    var joyX = dx / radius
+                    var joyY = dy / radius
+                    if control.id == "steer" {
+                        // Vehicle inputs have no deadzone in
+                        // Playable: a resting finger offset must
+                        // not creep the car or veer it.
+                        if abs(joyX) < 0.08 { joyX = 0 }
+                        if abs(joyY) < 0.08 { joyY = 0 }
+                    }
+                    input.joystick = CGVector(dx: joyX, dy: joyY)
                     pressed.insert(control.id)
+                    return
+                }
+                if cancelled.contains(control.id) { return }
+                // Sliding far off a hold button cancels it, so a
+                // finger wandering to the camera area does not
+                // keep gas/combo held invisibly.
+                let slide = sqrt(
+                    value.translation.width * value.translation.width
+                    + value.translation.height
+                    * value.translation.height)
+                if pressed.contains(control.id)
+                    && slide > diameter * 0.85 {
+                    pressed.remove(control.id)
+                    cancelled.insert(control.id)
+                    setAction(control.id, down: false)
                     return
                 }
                 guard !pressed.contains(control.id) else { return }
@@ -338,11 +423,13 @@ struct AdaptiveTouchHUD: View {
                 setAction(control.id, down: true)
             }
             .onEnded { _ in
+                let wasCancelled = cancelled.contains(control.id)
                 pressed.remove(control.id)
+                cancelled.remove(control.id)
                 if control.id == "move" || control.id == "steer" {
                     stickOffset = .zero
                     input.joystick = .zero
-                } else {
+                } else if !wasCancelled {
                     setAction(control.id, down: false)
                 }
             }
@@ -386,12 +473,18 @@ struct AdaptiveTouchHUD: View {
         case "brake": input.brakePressed = down
         case "handbrake": input.handbrakePressed = down
         case "story":
-            if down { input.storyPressed = true }
-            else {
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.15) {
+            // Cancellable pulse from the press: the old
+            // release-timer cleared a fast second tap (skip)
+            // before Playable ever saw its rising edge.
+            if down {
+                storyWorkItem?.cancel()
+                input.storyPressed = true
+                let work = DispatchWorkItem { [input] in
                     input.storyPressed = false
                 }
+                storyWorkItem = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.15, execute: work)
             }
         case "run", "turbo":
             if down { input.isRunning.toggle() }
@@ -409,12 +502,27 @@ struct AdaptiveTouchHUD: View {
             setAction(id, down: false)
         }
         pressed.removeAll()
+        cancelled.removeAll()
         stickOffset = .zero
         input.joystick = .zero
+        // Clear every momentary input, not only tracked presses:
+        // a gesture cancelled by a mode/editor switch may never
+        // deliver onEnded for its button.
         input.firePressed = false
+        input.punchPressed = false
+        input.blockPressed = false
+        input.dodgePressed = false
+        input.jumpPressed = false
+        input.interactPressed = false
         input.acceleratePressed = false
         input.brakePressed = false
         input.handbrakePressed = false
+        // Sprint/turbo is a shared toggle: it must not carry
+        // across modes (turbo left on = Wei sprints after
+        // exiting; sprint left on = instant turbo on entering).
+        // isAiming is NOT cleared here: toggling it is what
+        // triggers the mode change that calls releaseAll.
+        input.isRunning = false
     }
 
     // MARK: - Editor
@@ -435,6 +543,9 @@ struct AdaptiveTouchHUD: View {
                     Button(candidate.label) {
                         editMode = candidate
                         selectedId = nil
+                        // A stale drag start from the other mode
+                        // made the next drag jump.
+                        dragStart.removeAll()
                     }
                     .font(.caption.bold())
                     .padding(.horizontal, 10)
@@ -490,6 +601,10 @@ struct AdaptiveTouchHUD: View {
                         }))
                         .foregroundStyle(.white)
                         .frame(width: 130)
+                        // Stick/aim/exit can never be hidden
+                        // (soft-lock); sanitized() enforces it.
+                        .disabled(HUDLayoutStore.criticalIds
+                            .contains(control.id))
                 }
             }
             HStack(spacing: 12) {

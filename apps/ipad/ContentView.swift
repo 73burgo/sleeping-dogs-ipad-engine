@@ -29,6 +29,70 @@ private func sdieIntroNisCount() -> Int32
 @_silgen_name("sdie_intro_validate")
 private func sdieIntroValidate() -> Int32
 
+// Teil C bridges: story save/availability/objectives, intro
+// slice sequencer + per-component status, minimap transform.
+// All rules live in core (host-tested); Swift only displays.
+@_silgen_name("sdie_story_mission_count")
+private func sdieStoryMissionCount() -> Int32
+@_silgen_name("sdie_story_mission_id")
+private func sdieStoryMissionId(_ index: Int32,
+                                _ buffer: UnsafeMutablePointer<CChar>?,
+                                _ capacity: Int32) -> Int32
+@_silgen_name("sdie_story_chain_rank")
+private func sdieStoryChainRank(_ index: Int32) -> Int32
+@_silgen_name("sdie_story_gameslice_id")
+private func sdieStoryGamesliceId(
+    _ index: Int32) -> UnsafePointer<CChar>?
+@_silgen_name("sdie_story_title_key")
+private func sdieStoryTitleKey(_ index: Int32) -> UInt32
+@_silgen_name("sdie_story_step_objective_key")
+private func sdieStoryStepObjectiveKey(_ mission: Int32,
+                                       _ step: Int32) -> UInt32
+@_silgen_name("sdie_story_script_step")
+private func sdieStoryScriptStep(
+    _ mission: Int32, _ step: Int32,
+    _ out: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_story_save_new")
+private func sdieStorySaveNew(_ out: UnsafeMutablePointer<UInt8>?,
+                              _ capacity: Int32) -> Int32
+@_silgen_name("sdie_story_save_validate")
+private func sdieStorySaveValidate(
+    _ data: UnsafePointer<UInt8>?, _ size: Int32) -> Int32
+@_silgen_name("sdie_story_save_field")
+private func sdieStorySaveField(_ data: UnsafePointer<UInt8>?,
+                                _ size: Int32, _ field: Int32) -> Int32
+@_silgen_name("sdie_story_save_with_intro_mask")
+private func sdieStorySaveWithIntroMask(
+    _ data: UnsafePointer<UInt8>?, _ size: Int32, _ mask: UInt32,
+    _ out: UnsafeMutablePointer<UInt8>?, _ capacity: Int32) -> Int32
+@_silgen_name("sdie_story_is_available")
+private func sdieStoryIsAvailable(_ completedMask: UInt32,
+                                  _ introMask: UInt32,
+                                  _ mission: Int32) -> Int32
+@_silgen_name("sdie_intro_slice_count")
+private func sdieIntroSliceCount() -> Int32
+@_silgen_name("sdie_intro_slice_mission")
+private func sdieIntroSliceMission(
+    _ index: Int32) -> UnsafePointer<CChar>?
+@_silgen_name("sdie_intro_slice_name")
+private func sdieIntroSliceName(
+    _ index: Int32) -> UnsafePointer<CChar>?
+@_silgen_name("sdie_intro_mask_for_slice")
+private func sdieIntroMaskForSlice(_ index: Int32) -> UInt32
+@_silgen_name("sdie_intro_status_count")
+private func sdieIntroStatusCount() -> Int32
+@_silgen_name("sdie_intro_status_name")
+private func sdieIntroStatusName(
+    _ index: Int32) -> UnsafePointer<CChar>?
+@_silgen_name("sdie_intro_status_flags")
+private func sdieIntroStatusFlags(_ index: Int32) -> UInt32
+@_silgen_name("sdie_intro_status_gap")
+private func sdieIntroStatusGap(
+    _ index: Int32) -> UnsafePointer<CChar>?
+@_silgen_name("sdie_minimap_pixel")
+private func sdieMinimapPixel(_ gameX: Float, _ gameY: Float,
+                              _ out: UnsafeMutablePointer<Float>?)
+
 private func locDE(_ key: UInt32, _ fallback: String) -> String {
     var buffer = [CChar](repeating: 0, count: 1024)
     let length = sdieLocLookup(key, &buffer, Int32(buffer.count))
@@ -65,6 +129,24 @@ struct ContentView: View {
     @State private var showHUDEditor = false
     @State private var regionFlashUntil = Date.distantPast
     @State private var loadingSpin = false
+    /// Original flow: loading -> START DRÜCKEN -> main menu
+    /// (fe_press_start_loop.bik has no decoder yet, so the
+    /// artwork + original string stand in; see dev status).
+    @State private var showPressStart = true
+    @State private var confirmNewGame = false
+    @State private var pressedSlot = ""
+    /// Persisted story save blob (core v2 format, 64 bytes).
+    /// WEITERSPIELEN/SPIEL LADEN exist only with a real save;
+    /// before Teil C continue was always offered with no save
+    /// behind it.
+    @State private var saveData: Data?
+    @State private var saveDate: Date?
+    @State private var introSlice = 0
+    @State private var subtitlesEnabled =
+        UserDefaults.standard.object(forKey: "sd.ui.subtitles")
+            as? Bool ?? true
+    /// Player waypoint on the big map (game coordinates).
+    @State private var waypointGamePosition: SIMD2<Float>?
 
     private var engineVersion: String {
         String(cString: sdieEngineVersion())
@@ -113,6 +195,8 @@ struct ContentView: View {
 
             if isLoading {
                 loadingScreen
+            } else if showPressStart {
+                pressStartScreen
             } else if showMainMenu {
                 mainMenu
             } else if input.isPaused {
@@ -140,8 +224,33 @@ struct ContentView: View {
         .task {
             gameDataImporter.startAutomaticallyIfNeeded()
             loadCoreUITextures()
+            loadStorySave()
             gameAudio.attach(
                 folderURL: gameDataImporter.resolveGameFolderURL())
+        }
+        .onChange(of: isLoading) { _, loading in
+            if loading {
+                gameAudio.playLongForm(.loadingLoop)
+            } else {
+                gameAudio.stopLongForm(.loadingLoop)
+            }
+        }
+        .onChange(of: input.isPaused) { _, paused in
+            // Original pause music event (Play_mus_pause).
+            if paused && !showMainMenu {
+                gameAudio.playLongForm(.pauseMusic)
+            } else {
+                gameAudio.stopLongForm(.pauseMusic)
+            }
+        }
+        .confirmationDialog(
+            locDE(0xB4321952,
+                  "Wenn Sie ein neues Spiel starten, wird die Speicherdatei der Automatischen Speicherung überschrieben. Fortfahren?"),
+            isPresented: $confirmNewGame,
+            titleVisibility: .visible) {
+            Button(locDE(0xD1D8801D, "Neues Spiel"),
+                   role: .destructive) { startNewGame() }
+            Button(locDE(0x75D554FE, "ZURÜCK"), role: .cancel) {}
         }
         .onChange(of: gameDataImporter.extractionStats.uiTextureEntryByName.count) { _, _ in
             loadCoreUITextures()
@@ -163,6 +272,15 @@ struct ContentView: View {
         }
         .onChange(of: input.districtName) { _, _ in
             regionFlashUntil = Date().addingTimeInterval(3.5)
+            // Expire deterministically: Date() in the view body
+            // never re-evaluates on its own, so the plate used
+            // to stick (or never appear) unpredictably.
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_600_000_000)
+                if Date() >= regionFlashUntil {
+                    regionFlashUntil = .distantPast
+                }
+            }
             loadUITextures([regionTextureName])
         }
         .statusBarHidden(true)
@@ -182,6 +300,14 @@ struct ContentView: View {
             "ICON_PAUSE_POLICE", "ICON_PAUSE_TRIAD",
             "ICON_HUD_OBJECTIVEARROW",
             "ICON_GLOBAL_MINIMAP_MISSIONMARKER",
+            "ICON_GLOBAL_MINIMAP_CASEMARKER",
+            "ICON_GLOBAL_MINIMAP_SECONDARYMARKER",
+            "ICON_GLOBAL_MINIMAP_ENEMY",
+            "ICON_GLOBAL_MINIMAP_SAFEHOUSE",
+            "ICON_GLOBAL_MINIMAP_RACE",
+            "ICON_GLOBAL_MINIMAP_FAVOR",
+            "MG_PLAYER_ARROW", "BACKING_9SLICE_BAR",
+            "HUD_METERGLOW", "ICON_HEAT",
             "PAUSE_LOGO_POLICE_BLUR", "STICK_BACKING",
             regionTextureName,
         ])
@@ -236,6 +362,182 @@ struct ContentView: View {
 
     private func uiImage(_ name: String) -> Image? {
         uiImages[name].map { Image(uiImage: $0) }
+    }
+
+
+    // MARK: - Story save (Teil C)
+
+    private func loadStorySave() {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: "sd.story.save.v2"),
+           data.count == 64,
+           data.withUnsafeBytes({ raw in
+               sdieStorySaveValidate(
+                   raw.baseAddress?
+                       .assumingMemoryBound(to: UInt8.self),
+                   Int32(data.count))
+           }) == 1 {
+            saveData = data
+            saveDate = defaults.object(forKey: "sd.story.save.date")
+                as? Date
+        } else {
+            saveData = nil
+            saveDate = nil
+        }
+        introSlice = defaults.integer(forKey: "sd.story.slice")
+    }
+
+    private func persistStorySave() {
+        let defaults = UserDefaults.standard
+        if let saveData {
+            defaults.set(saveData, forKey: "sd.story.save.v2")
+            defaults.set(Date(), forKey: "sd.story.save.date")
+            saveDate = Date()
+        } else {
+            defaults.removeObject(forKey: "sd.story.save.v2")
+            defaults.removeObject(forKey: "sd.story.save.date")
+            saveDate = nil
+        }
+        defaults.set(introSlice, forKey: "sd.story.slice")
+    }
+
+    /// Save fields: 0 completed, 1 activeMission, 2 activeStep,
+    /// 3 activeCounter, 4 cash, 5 triadXp, 6 copXp, 7 faceXp,
+    /// 8 introMask (core bridge).
+    private func saveField(_ field: Int32) -> Int {
+        guard let saveData else { return 0 }
+        return Int(saveData.withUnsafeBytes { raw in
+            sdieStorySaveField(
+                raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                Int32(saveData.count), field)
+        })
+    }
+
+    private var hasSave: Bool { saveData != nil }
+    private var introDone: Bool {
+        saveField(8) == 0b111
+    }
+
+    private func missionId(_ index: Int) -> String {
+        var buffer = [CChar](repeating: 0, count: 64)
+        _ = sdieStoryMissionId(Int32(index), &buffer, 64)
+        return String(cString: buffer)
+    }
+
+    private func missionTitle(_ index: Int) -> String {
+        locDE(sdieStoryTitleKey(Int32(index)), missionId(index))
+    }
+
+    /// Current real objective text from the story state. Intro
+    /// objectives are the original strings (Naz/Jackie folgen);
+    /// after the intro the active mission step objective key.
+    /// No invented objective text anywhere.
+    private var storyObjectiveText: String {
+        if !hasSave { return "" }
+        if !introDone {
+            switch introSlice {
+            case 0:
+                return locDE(0xE8E110D5, "Willkommen in Hongkong")
+            case 1, 2:
+                return locDE(0x653DE7F5, "Naz folgen.")
+            default:
+                return locDE(0x240DA06A, "Jackie folgen.")
+            }
+        }
+        let active = saveField(1)
+        let mission = active >= 0 ? active : 0
+        let step = active >= 0 ? saveField(2) : 0
+        let key = sdieStoryStepObjectiveKey(Int32(mission),
+                                            Int32(step))
+        return key != 0 ? locDE(key, missionTitle(mission))
+                        : missionTitle(mission)
+    }
+
+    /// Marker for the current story objective, when the core
+    /// script step defines one (intro slices have no verified
+    /// marker position yet, so none is shown).
+    private var storyMarker: SIMD2<Float>? {
+        guard hasSave, introDone else { return nil }
+        let active = saveField(1)
+        let mission = active >= 0 ? active : 0
+        let step = active >= 0 ? saveField(2) : 0
+        var out = [Float](repeating: 0, count: 7)
+        guard sdieStoryScriptStep(Int32(mission), Int32(step),
+                                  &out) == 1 else { return nil }
+        return SIMD2(out[0], out[1])
+    }
+
+    private func startNewGame() {
+        var blob = [UInt8](repeating: 0, count: 64)
+        guard sdieStorySaveNew(&blob, 64) == 1 else { return }
+        saveData = Data(blob)
+        introSlice = 0
+        persistStorySave()
+        enterGame()
+    }
+
+    private func enterGame() {
+        gameAudio.playUiAccept()
+        gameAudio.stopMenuMusic()
+        gameAudio.startCityAmbient()
+        input.storyPressed = false
+        input.money = saveField(4)
+        showMainMenu = false
+        showPressStart = false
+    }
+
+    /// Dev-only intro progress (real gameplay wiring is in
+    /// PlayableGameView): advances the slice and writes the
+    /// intro mask into the save through core validation.
+    private func devAdvanceIntroSlice() {
+        guard hasSave else { return }
+        introSlice = min(introSlice + 1,
+                         Int(sdieIntroSliceCount()) - 1)
+        let mask = sdieIntroMaskForSlice(Int32(introSlice))
+        if let saveData {
+            var out = [UInt8](repeating: 0, count: 64)
+            let ok = saveData.withUnsafeBytes { raw in
+                sdieStorySaveWithIntroMask(
+                    raw.baseAddress?
+                        .assumingMemoryBound(to: UInt8.self),
+                    Int32(saveData.count), mask, &out, 64)
+            }
+            if ok == 1 { self.saveData = Data(out) }
+        }
+        persistStorySave()
+    }
+
+    // MARK: - Press start
+
+    private var pressStartScreen: some View {
+        ZStack {
+            Image("SleepingDogsCover")
+                .resizable()
+                .scaledToFill()
+                .ignoresSafeArea()
+            Color.black.opacity(0.35).ignoresSafeArea()
+            VStack(spacing: 24) {
+                Spacer()
+                Text(locDE(0x6809FBC9, "START DRÜCKEN"))
+                    .font(.system(size: 30, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black, radius: 6, y: 2)
+                    .padding(.horizontal, 36)
+                    .padding(.vertical, 14)
+                    .background(Capsule()
+                        .fill(Color.black.opacity(0.55)))
+                Spacer().frame(height: 60)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            showPressStart = false
+            showMainMenu = true
+            gameAudio.attach(
+                folderURL: gameDataImporter.resolveGameFolderURL())
+            gameAudio.startMenuMusic()
+            gameAudio.playUiAccept()
+        }
     }
 
     // MARK: - Loading screen (Loading CFX: background + hint + icon)
@@ -540,6 +842,7 @@ struct ContentView: View {
                           highlighted: Bool = false,
                           action: @escaping () -> Void) -> some View {
         Button(action: {
+            pressedSlot = title
             // Action first, cue deferred: audio must never block
             // or take down a menu tap (2.6 crash on every click).
             action()
@@ -563,7 +866,8 @@ struct ContentView: View {
                 }
                 Text(title)
                     .font(.title3.bold())
-                    .foregroundStyle(highlighted
+                    .foregroundStyle(highlighted ||
+                                     pressedSlot == title
                         ? Color(red: 1, green: 0.75, blue: 0.35)
                         : .white)
                     .lineLimit(1)
@@ -603,25 +907,34 @@ struct ContentView: View {
                             .foregroundStyle(.white)
                             .shadow(color: .black, radius: 5)
                             .padding(.bottom, 4)
-                        menuSlot(locDE(0x4DC3D370, "WEITERSPIELEN"),
-                                 metrics: metrics,
-                                 highlighted: true) {
-                            showMainMenu = false
-                            menuPanel = ""
+                        // WEITERSPIELEN only with a real save;
+                        // Neues Spiel starts at M_STARTER (no
+                        // more skipping to Vendor Extortion);
+                        // SPIEL LADEN opens the save slot, not
+                        // the game-data panel.
+                        if hasSave {
+                            menuSlot(locDE(0x4DC3D370,
+                                           "WEITERSPIELEN"),
+                                     metrics: metrics,
+                                     highlighted: true) {
+                                menuPanel = ""
+                                enterGame()
+                            }
                         }
                         menuSlot(locDE(0xD1D8801D, "Neues Spiel"),
-                                 metrics: metrics) {
-                            showMainMenu = false
+                                 metrics: metrics,
+                                 highlighted: !hasSave) {
                             menuPanel = ""
-                            input.storyPressed = true
-                            DispatchQueue.main.asyncAfter(
-                                deadline: .now() + 0.15) {
-                                input.storyPressed = false
+                            if hasSave {
+                                confirmNewGame = true
+                            } else {
+                                startNewGame()
                             }
                         }
                         menuSlot(locDE(0x73C6A835, "SPIEL LADEN"),
                                  metrics: metrics) {
-                            isGameDataPanelVisible = true
+                            menuPanel = menuPanel == "saveload"
+                                ? "" : "saveload"
                         }
                         menuSlot(locDE(0x57C6E5E0, "OPTIONEN"),
                                  metrics: metrics) {
@@ -657,6 +970,8 @@ struct ContentView: View {
                             optionsPanel(metrics: metrics)
                         } else if menuPanel == "stats" {
                             statsPanel(metrics: metrics)
+                        } else if menuPanel == "saveload" {
+                            saveLoadPanel(metrics: metrics)
                         }
                         Spacer(minLength: 0)
                     }
@@ -673,41 +988,35 @@ struct ContentView: View {
         }
     }
 
-    private func optionsPanel(metrics: MenuMetrics) -> some View {
-        // Two-column grid inside the panel width: the old
-        // four-button HStacks were wider than the right column
-        // and helped push the whole menu off screen.
+    private func saveLoadPanel(metrics: MenuMetrics) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(locDE(0xE818D71D, "AUDIO-OPTIONEN"))
+            Text(locDE(0x73C6A835, "SPIEL LADEN"))
                 .font(.headline).foregroundStyle(Color.orange)
-            LazyVGrid(columns: [GridItem(.flexible()),
-                                GridItem(.flexible())],
-                      spacing: 10) {
-                smallMenuButton("Musik", fill: true) {
-                    gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
-                    gameAudio.playMusic()
+            Text(locDE(0x7495F3B0, "AUTOMATISCHE SPEICHERUNG"))
+                .font(.subheadline.bold())
+                .foregroundStyle(.white.opacity(0.85))
+            if hasSave {
+                Text(storyObjectiveText)
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("HK$ \(saveField(4)) · Triaden \(saveField(5)) · Polizei \(saveField(6)) · Ansehen \(saveField(7))")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.85))
+                if let saveDate {
+                    Text(saveDate.formatted(date: .abbreviated,
+                                            time: .shortened))
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.65))
                 }
-                smallMenuButton("Stimme", fill: true) {
-                    gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
-                    gameAudio.playVoice()
+                smallMenuButton(locDE(0x73C6A835, "SPIEL LADEN"),
+                                fill: true) {
+                    menuPanel = ""
+                    enterGame()
                 }
-                smallMenuButton("SFX", fill: true) {
-                    gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
-                    gameAudio.playSfx()
-                }
-                smallMenuButton("Audio aus", fill: true) { gameAudio.stopAll() }
-            }
-            Text(locDE(0x38F26389, "ANZEIGE-OPTIONEN"))
-                .font(.headline).foregroundStyle(Color.orange)
-            LazyVGrid(columns: [GridItem(.flexible()),
-                                GridItem(.flexible())],
-                      spacing: 10) {
-                smallMenuButton(input.isNight ? "Tag" : "Nacht", fill: true) {
-                    input.isNight.toggle()
-                }
-                smallMenuButton("Spieldaten", fill: true) {
-                    isGameDataPanelVisible = true
-                }
+            } else {
+                Text(locDE(0xDFB1916A, "LEER"))
+                    .font(.title3.bold())
+                    .foregroundStyle(.white.opacity(0.85))
             }
         }
         .padding(18)
@@ -716,18 +1025,74 @@ struct ContentView: View {
                     in: RoundedRectangle(cornerRadius: 16))
     }
 
+    private func audioSlider(_ title: String,
+                             value: Binding<Float>) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .frame(width: 150, alignment: .leading)
+                .lineLimit(2)
+            Slider(value: value, in: 0...1)
+                .tint(.orange)
+            Text("\(Int(value.wrappedValue * 100))")
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .frame(width: 32, alignment: .trailing)
+        }
+    }
+
+    private func optionsPanel(metrics: MenuMetrics) -> some View {
+        // Original audio options (Options_Audio GFx): music /
+        // dialogue / sfx / radio sliders with the original
+        // German labels. Master is an engine addition. Demo
+        // sound buttons and the day/night cheat moved to dev.
+        VStack(alignment: .leading, spacing: 10) {
+            Text(locDE(0xE818D71D, "AUDIO-OPTIONEN"))
+                .font(.headline).foregroundStyle(Color.orange)
+            audioSlider(locDE(0x49E1E12, "MUSIK-LAUTSTÄRKE"),
+                        value: $gameAudio.musicVolume)
+            audioSlider(locDE(0x4326C7AA, "DIALOG-LAUTSTÄRKE"),
+                        value: $gameAudio.dialogueVolume)
+            audioSlider(locDE(0xF9F0B88C,
+                              "SPEZIALEFFEKT-LAUTSTÄRKE"),
+                        value: $gameAudio.sfxVolume)
+            audioSlider(locDE(0x22E09ED4, "RADIO-LAUTSTÄRKE"),
+                        value: $gameAudio.radioVolume)
+            audioSlider("MASTER (Engine)",
+                        value: $gameAudio.masterVolume)
+            Toggle(locDE(0xB976A6AB, "UNTERTITEL"),
+                   isOn: $subtitlesEnabled)
+                .foregroundStyle(.white)
+                .onChange(of: subtitlesEnabled) { _, value in
+                    UserDefaults.standard.set(
+                        value, forKey: "sd.ui.subtitles")
+                }
+        }
+        .padding(18)
+        .frame(width: metrics.panelWidth, alignment: .leading)
+        .background(.black.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 16))
+    }
+
     private func statsPanel(metrics: MenuMetrics) -> some View {
-        // Player-facing stats only; mesh/texture/FPS counters
-        // live in the dev menu, not in the menu.
+        // Real save values only; no invented face percentage.
         VStack(alignment: .leading, spacing: 8) {
             Text(locDE(0x02C2D888, "STATISTIK"))
                 .font(.headline).foregroundStyle(Color.orange)
-            statsRow("Geld", "HK$ \(input.money)")
-            statsRow("Gesundheit", "\(Int(input.playerHealth))")
-            statsRow("Ansehen",
-                     "\(Int(input.faceProgress * 100)) %")
+            if hasSave {
+                statsRow("Geld", "HK$ \(saveField(4))")
+                statsRow("Triaden-EP", "\(saveField(5))")
+                statsRow("Polizei-EP", "\(saveField(6))")
+                statsRow("Ansehen-EP", "\(saveField(7))")
+                statsRow(locDE(0x52370A41, "MISSIONEN"),
+                         "\(saveField(0).nonzeroBitCount) / 12")
+                statsRow("Ziel", storyObjectiveText)
+            } else {
+                Text(locDE(0xDFB1916A, "LEER"))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
             statsRow("Stadtteil", input.districtName)
-            statsRow("Mission", input.missionText)
         }
         .font(.callout)
         .foregroundStyle(.white)
@@ -800,10 +1165,12 @@ struct ContentView: View {
                         HStack(spacing: 16) {
                             pauseInfo("ICON_GLOBAL_MONEY",
                                       "HK$ \(input.money)")
+                            // Face/police are XP meters in the
+                            // original, not HP (Teil C fix).
                             pauseInfo("ICON_PAUSE_FACE",
-                                      "\(Int(input.faceProgress * 100)) %")
+                                      "\(saveField(7))")
                             pauseInfo("ICON_PAUSE_POLICE",
-                                      "HP \(Int(input.playerHealth))")
+                                      "\(saveField(6))")
                             Spacer(minLength: 0)
                         }
                         .frame(width: metrics.slotWidth,
@@ -861,25 +1228,7 @@ struct ContentView: View {
                         if menuPanel == "options" {
                             optionsPanel(metrics: metrics)
                         } else if menuPanel == "missions" {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(locDE(0x52370A41, "MISSIONEN"))
-                                    .font(.headline)
-                                    .foregroundStyle(Color.orange)
-                                Text(input.missionText)
-                                    .foregroundStyle(.white)
-                                    .fixedSize(horizontal: false,
-                                               vertical: true)
-                                Text("Ziel \(Int(simdLength(input.playerPosition, input.targetPosition))) m · \(input.districtName)")
-                                    .foregroundStyle(
-                                        .white.opacity(0.85))
-                            }
-                            .padding(18)
-                            .frame(width: metrics.panelWidth,
-                                   alignment: .leading)
-                            .background(
-                                .black.opacity(0.6),
-                                in: RoundedRectangle(
-                                    cornerRadius: 16))
+                            missionsPanel(metrics: metrics)
                         } else if menuPanel == "upgrades" {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(locDE(0x596BEACE, "UPGRADES"))
@@ -889,7 +1238,7 @@ struct ContentView: View {
                                     .foregroundStyle(.white)
                                     .fixedSize(horizontal: false,
                                                vertical: true)
-                                Text("Ansehen: \(Int(input.faceProgress * 100))% · HP \(Int(input.playerHealth))")
+                                Text("Triaden \(saveField(5)) · Polizei \(saveField(6)) · Ansehen \(saveField(7))")
                                     .foregroundStyle(
                                         .white.opacity(0.85))
                             }
@@ -914,6 +1263,62 @@ struct ContentView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
+    }
+
+    /// Mission list in real chain order with save state
+    /// (locked / available / active / completed from core).
+    private func missionsPanel(metrics: MenuMetrics) -> some View {
+        let count = Int(sdieStoryMissionCount())
+        let order = (0..<count).sorted {
+            sdieStoryChainRank(Int32($0)) <
+                sdieStoryChainRank(Int32($1))
+        }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 7) {
+                Text(locDE(0x52370A41, "MISSIONEN"))
+                    .font(.headline)
+                    .foregroundStyle(Color.orange)
+                if hasSave && !introDone {
+                    Text(storyObjectiveText)
+                        .font(.callout.bold())
+                        .foregroundStyle(.white)
+                }
+                ForEach(order, id: \.self) { index in
+                    HStack(spacing: 8) {
+                        Text(missionStateSymbol(index))
+                            .foregroundStyle(.white.opacity(0.8))
+                        Text(missionTitle(index))
+                            .foregroundStyle(
+                                missionStateSymbol(index) == "🔒"
+                                    ? .white.opacity(0.45) : .white)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if let slice = sdieStoryGamesliceId(
+                            Int32(index)) {
+                            Text(String(cString: slice))
+                                .font(.caption2)
+                                .foregroundStyle(
+                                    .white.opacity(0.5))
+                        }
+                    }
+                    .font(.callout)
+                }
+            }
+            .padding(18)
+            .frame(width: metrics.panelWidth, alignment: .leading)
+        }
+        .frame(height: 380)
+        .background(.black.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func missionStateSymbol(_ index: Int) -> String {
+        if saveField(0) & (1 << index) != 0 { return "✓" }
+        if saveField(1) == index { return "▶" }
+        let available = sdieStoryIsAvailable(
+            UInt32(saveField(0)), UInt32(saveField(8)),
+            Int32(index)) == 1
+        return available ? "●" : "🔒"
     }
 
     private func pauseInfo(_ icon: String, _ value: String) -> some View {
@@ -942,6 +1347,40 @@ struct ContentView: View {
         return "HUD_REGION_NP"
     }
 
+    /// Bearing of the story marker relative to the camera, for
+    /// the objective arrow. Zero when no marker is known.
+    private var objectiveArrowAngle: Double {
+        guard let marker = storyMarker ?? waypointGamePosition
+        else { return 0 }
+        let dx = Double(marker.x - input.playerGamePosition.x)
+        let dy = Double(marker.y - input.playerGamePosition.y)
+        guard dx != 0 || dy != 0 else { return 0 }
+        let bearing = atan2(dx, dy)
+        return bearing - Double(input.cameraYaw)
+    }
+
+    private var objectiveDistanceText: String {
+        if let marker = storyMarker ?? waypointGamePosition {
+            let dx = marker.x - input.playerGamePosition.x
+            let dy = marker.y - input.playerGamePosition.y
+            let metres = Int(sqrt(dx * dx + dy * dy))
+            return "\(metres) m · \(input.districtName)"
+        }
+        return input.districtName
+    }
+
+    /// Subtitle with speaker from the real NIS cue label when
+    /// dialogue audio is playing (cue label carries the
+    /// speaker, e.g. NIS_VENDOR_EXTORTION_INTRO_WINSTON_1).
+    private var subtitleDisplayText: String {
+        let label = gameAudio.dialogueCueLabel
+        guard !label.isEmpty else { return input.subtitleText }
+        let parts = label.split(separator: "_")
+        guard parts.count >= 2 else { return input.subtitleText }
+        let speaker = parts[parts.count - 2].capitalized
+        return "\(speaker): \(input.subtitleText)"
+    }
+
     private var gameHUD: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 14) {
@@ -950,28 +1389,32 @@ struct ContentView: View {
                     if let arrow = uiImage("ICON_HUD_OBJECTIVEARROW") {
                         arrow.resizable().scaledToFit()
                             .frame(width: 38, height: 38)
+                            .rotationEffect(.radians(
+                                objectiveArrowAngle))
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(input.missionText)
+                        // Real story objective from the save;
+                        // the gameplay slice text is only the
+                        // fallback before a save exists.
+                        Text(hasSave ? storyObjectiveText
+                                     : input.missionText)
                             .font(.headline)
                             .foregroundStyle(.white)
                             .shadow(color: .black, radius: 4)
                             .lineLimit(2)
-                        Text("\(Int(simdLength(input.playerPosition, input.targetPosition))) m · \(input.districtName)")
+                        Text(objectiveDistanceText)
                             .font(.callout.bold())
                             .foregroundStyle(Color(red: 0.55, green: 1, blue: 0.55))
                             .shadow(color: .black, radius: 4)
                         if input.counterPrompt {
-                            Text("JETZT BLOCK = KONTER!")
-                                .font(.headline)
+                            // Original tutorial string, not an
+                            // invented shout.
+                            Text(locDE(0x8561ACEF, "Kontern Sie, wenn über einem Gegner das Alarmsymbol erscheint."))
+                                .font(.caption.bold())
                                 .foregroundStyle(.red)
                                 .shadow(color: .black, radius: 4)
-                        }
-                        if !input.enemyHealthText.isEmpty {
-                            Text(input.enemyHealthText)
-                                .font(.callout)
-                                .foregroundStyle(.white.opacity(0.9))
-                                .shadow(color: .black, radius: 4)
+                                .frame(maxWidth: 300,
+                                       alignment: .leading)
                         }
                     }
                 }
@@ -1019,8 +1462,9 @@ struct ContentView: View {
                     .padding(.bottom, 150)
                 Spacer()
                 VStack(alignment: .trailing, spacing: 10) {
-                    if !input.subtitleText.isEmpty {
-                        Text(input.subtitleText)
+                    if subtitlesEnabled &&
+                        !input.subtitleText.isEmpty {
+                        Text(subtitleDisplayText)
                             .font(.headline)
                             .multilineTextAlignment(.center)
                             .padding(10)
@@ -1056,8 +1500,18 @@ struct ContentView: View {
     /// 1 px = 1 m formula put Night Market in the harbour and the
     /// Ferry Terminal off-canvas (2.2 "empty minimap").
     private var playerMapPixel: (x: Float, y: Float) {
-        (0.66252 * input.playerGamePosition.x + 1536.11,
-         1503.41 - 0.66267 * input.playerGamePosition.y)
+        // Transform lives in core (host-tested) now.
+        var out = [Float](repeating: 0, count: 2)
+        sdieMinimapPixel(input.playerGamePosition.x,
+                         input.playerGamePosition.y, &out)
+        return (out[0], out[1])
+    }
+
+    private func mapPixel(gameX: Float,
+                          gameY: Float) -> (x: Float, y: Float) {
+        var out = [Float](repeating: 0, count: 2)
+        sdieMinimapPixel(gameX, gameY, &out)
+        return (out[0], out[1])
     }
 
     private func chipName(_ chipX: Int, _ chipY: Int) -> String {
@@ -1095,15 +1549,12 @@ struct ContentView: View {
         let scale = size / 256
         let pixel = playerMapPixel
         let center = centerChip
-        // Objective blip, clamped to the ring edge.
-        // Objective blip: render-space delta (x east, z south)
-        // in metres -> map px (0.6625 px/m) -> points.
-        let objDX = CGFloat(input.targetPosition.x - input.playerPosition.x)
-            * 0.6625 * scale
-        let objDY = CGFloat(input.targetPosition.z - input.playerPosition.z)
-            * 0.6625 * scale
-        let objLength = max(1, sqrt(objDX * objDX + objDY * objDY))
-        let objClamp = min(1, 78 / objLength)
+        // Objective blip from the real story marker (or the
+        // player waypoint), clamped to the ring edge. No blip
+        // when no marker is known (intro slices).
+        let blip = blipOffset(for: storyMarker, scale: scale)
+        let waypointBlip = blipOffset(for: waypointGamePosition,
+                                      scale: scale)
         return ZStack {
             Circle()
                 .fill(Color(red: 0.04, green: 0.09, blue: 0.16)
@@ -1146,17 +1597,38 @@ struct ContentView: View {
                 north.resizable().frame(width: 20, height: 20)
                     .offset(y: -size / 2 - 2)
             }
-            if let marker = uiImage("ICON_GLOBAL_MINIMAP_MISSIONMARKER") {
+            if let blip,
+               let marker = uiImage(
+                   "ICON_GLOBAL_MINIMAP_MISSIONMARKER") {
                 marker.resizable().scaledToFit()
                     .frame(width: 30, height: 30)
-                    .offset(x: objDX * objClamp, y: objDY * objClamp)
+                    .offset(x: blip.x, y: blip.y)
+            }
+            if let waypointBlip,
+               let marker = uiImage(
+                   "ICON_GLOBAL_MINIMAP_SECONDARYMARKER") {
+                marker.resizable().scaledToFit()
+                    .frame(width: 26, height: 26)
+                    .offset(x: waypointBlip.x, y: waypointBlip.y)
             }
             // Wei, centre arrow rotated with the camera.
-            Image(systemName: "location.north.fill")
-                .font(.title3)
-                .foregroundStyle(Color(red: 0.5, green: 1, blue: 0.5))
-                .shadow(color: .black, radius: 3)
-                .rotationEffect(.radians(Double(-input.cameraYaw)))
+            // Original MG_PLAYER_ARROW texture when decoded,
+            // SF Symbol only as fallback.
+            if let arrow = uiImage("MG_PLAYER_ARROW") {
+                arrow.resizable().scaledToFit()
+                    .frame(width: 30, height: 30)
+                    .shadow(color: .black, radius: 3)
+                    .rotationEffect(
+                        .radians(Double(-input.cameraYaw)))
+            } else {
+                Image(systemName: "location.north.fill")
+                    .font(.title3)
+                    .foregroundStyle(
+                        Color(red: 0.5, green: 1, blue: 0.5))
+                    .shadow(color: .black, radius: 3)
+                    .rotationEffect(
+                        .radians(Double(-input.cameraYaw)))
+            }
             // Health (left, mirrored red meter) / Face (right).
             meterArc(fraction: CGFloat(min(1, max(0, input.playerHealth / 100))),
                      mirrored: true, tint: Color(red: 1, green: 0.25, blue: 0.2))
@@ -1169,6 +1641,22 @@ struct ContentView: View {
         .onChange(of: center.x) { _, _ in loadMinimapTiles() }
         .onChange(of: center.y) { _, _ in loadMinimapTiles() }
         .onTapGesture { showMap = true }
+    }
+
+    private func blipOffset(
+        for target: SIMD2<Float>?,
+        scale: CGFloat) -> (x: CGFloat, y: CGFloat)? {
+        guard let target else { return nil }
+        let player = playerMapPixel
+        let targetPixel = mapPixel(gameX: target.x, gameY: target.y)
+        var dx = CGFloat(targetPixel.x - player.x) * scale
+        var dy = CGFloat(targetPixel.y - player.y) * scale
+        let length = sqrt(dx * dx + dy * dy)
+        if length > 78 {
+            dx *= 78 / length
+            dy *= 78 / length
+        }
+        return (dx, dy)
     }
 
     private func meterArc(fraction: CGFloat, mirrored: Bool,
@@ -1247,26 +1735,104 @@ struct ContentView: View {
                             }
                         }
                     }
-                    Image(systemName: "location.north.fill")
-                        .font(.title2)
-                        .foregroundStyle(Color(red: 0.5, green: 1, blue: 0.5))
-                        .shadow(color: .black, radius: 3)
+                    if let marker = storyMarker,
+                       let icon = uiImage(
+                           "ICON_GLOBAL_MINIMAP_MISSIONMARKER") {
+                        let mp = mapPixel(gameX: marker.x,
+                                          gameY: marker.y)
+                        icon.resizable().scaledToFit()
+                            .frame(width: 36, height: 36)
+                            .offset(
+                                x: (CGFloat(mp.x) -
+                                    CGFloat(pixel.x)) * scale,
+                                y: (CGFloat(mp.y) -
+                                    CGFloat(pixel.y)) * scale)
+                    }
+                    if let waypoint = waypointGamePosition,
+                       let icon = uiImage(
+                           "ICON_GLOBAL_MINIMAP_SECONDARYMARKER") {
+                        let wp = mapPixel(gameX: waypoint.x,
+                                          gameY: waypoint.y)
+                        icon.resizable().scaledToFit()
+                            .frame(width: 32, height: 32)
+                            .offset(
+                                x: (CGFloat(wp.x) -
+                                    CGFloat(pixel.x)) * scale,
+                                y: (CGFloat(wp.y) -
+                                    CGFloat(pixel.y)) * scale)
+                    }
+                    if let arrow = uiImage("MG_PLAYER_ARROW") {
+                        arrow.resizable().scaledToFit()
+                            .frame(width: 34, height: 34)
+                            .shadow(color: .black, radius: 3)
+                            .rotationEffect(.radians(
+                                Double(-input.cameraYaw)))
+                    } else {
+                        Image(systemName: "location.north.fill")
+                            .font(.title2)
+                            .foregroundStyle(
+                                Color(red: 0.5, green: 1,
+                                      blue: 0.5))
+                            .shadow(color: .black, radius: 3)
+                    }
                     if let north = uiImage("ICON_NORTH") {
                         north.resizable().frame(width: 24, height: 24)
                             .offset(y: -size / 2 + 20)
                     }
                 }
                 .frame(width: size, height: size)
+                .contentShape(Rectangle())
+                .onTapGesture { location in
+                    // Tap sets the waypoint (WorldMap
+                    // "Waypoint" export). Inverse of the core
+                    // minimap transform; no GPS route is
+                    // claimed until a road graph exists.
+                    let mapPx = Float(pixel.x) +
+                        Float(location.x - size / 2) / Float(scale)
+                    let mapPy = Float(pixel.y) +
+                        Float(location.y - size / 2) / Float(scale)
+                    waypointGamePosition = SIMD2(
+                        (mapPx - 1536.11) / 0.66252,
+                        (1503.41 - mapPy) / 0.66267)
+                    gameAudio.playCue(.uiClick)
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18)
                     .stroke(Color.orange.opacity(0.8), lineWidth: 2))
-                Text("\(input.districtName) · \(input.missionText) · Ziel \(Int(simdLength(input.playerPosition, input.targetPosition))) m")
+                Text("\(input.districtName) · \(hasSave ? storyObjectiveText : input.missionText) · \(objectiveDistanceText)")
                     .font(.headline)
                     .foregroundStyle(.white)
+                HStack(spacing: 18) {
+                    mapLegend("ICON_GLOBAL_MINIMAP_MISSIONMARKER",
+                              "Mission")
+                    mapLegend("ICON_GLOBAL_MINIMAP_CASEMARKER",
+                              "Fall")
+                    mapLegend("ICON_GLOBAL_MINIMAP_SAFEHOUSE",
+                              "Versteck")
+                    mapLegend("ICON_GLOBAL_MINIMAP_RACE",
+                              "Rennen")
+                    mapLegend("ICON_GLOBAL_MINIMAP_FAVOR",
+                              "Gefallen")
+                    mapLegend("ICON_GLOBAL_MINIMAP_SECONDARYMARKER",
+                              "Wegpunkt")
+                }
             }
             .padding(28)
         }
         .onAppear { loadMinimapTiles() }
+    }
+
+    private func mapLegend(_ icon: String,
+                           _ title: String) -> some View {
+        HStack(spacing: 5) {
+            if let image = uiImage(icon) {
+                image.resizable().scaledToFit()
+                    .frame(width: 22, height: 22)
+            }
+            Text(title)
+                .font(.caption.bold())
+                .foregroundStyle(.white.opacity(0.9))
+        }
     }
 
     // MARK: - Dev menu (only place for debug/diagnostics)
@@ -1328,11 +1894,52 @@ struct ContentView: View {
             HStack(spacing: 10) {
                 smallMenuButton("Texturen") { isTextureGalleryVisible = true }
                 smallMenuButton("Game Data") { isGameDataPanelVisible = true }
-                smallMenuButton("Audio: Musik") {
+                smallMenuButton("Menümusik") {
                     gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
-                    gameAudio.playMusic()
+                    gameAudio.startMenuMusic()
                 }
+                smallMenuButton("Ambient") {
+                    gameAudio.startCityAmbient()
+                }
+                smallMenuButton("Score") {
+                    gameAudio.playLongForm(.scoreA)
+                }
+                smallMenuButton("Radio") { gameAudio.startRadio() }
                 smallMenuButton("Audio stoppen") { gameAudio.stopAll() }
+            }
+            HStack(spacing: 10) {
+                smallMenuButton("Dialog VE-Intro") {
+                    gameAudio.attach(folderURL: gameDataImporter.resolveGameFolderURL())
+                    gameAudio.playDialogueStream(streamId: 440435669)
+                }
+                smallMenuButton(input.isNight ? "Tag" : "Nacht") {
+                    input.isNight.toggle()
+                }
+                smallMenuButton("Intro-Slice weiter") {
+                    devAdvanceIntroSlice()
+                }
+                smallMenuButton("Spielstand löschen") {
+                    saveData = nil
+                    introSlice = 0
+                    persistStorySave()
+                }
+            }
+            Text("Audio: \(gameAudio.status)")
+            if !gameAudio.dialogueCueLabel.isEmpty {
+                Text("Dialog-Cue: \(gameAudio.dialogueCueLabel)")
+            }
+            Text("Story: Slice \(introSlice), Intro-Maske \(saveField(8)), Ziel: \(storyObjectiveText)")
+            Text("Komponenten (FOUND/EXTRACTED/CONVERTED/INTEGRATED/FUNCTIONAL/HOST-TESTED/VERIFIED):")
+                .font(.caption.bold())
+            ForEach(0..<Int(sdieIntroStatusCount()), id: \.self) {
+                index in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(statusLine(index))
+                    if let gap = sdieIntroStatusGap(Int32(index)) {
+                        Text(String(cString: gap))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                }
             }
         }
         .font(.system(.caption, design: .monospaced))
@@ -1340,6 +1947,20 @@ struct ContentView: View {
         .padding(12)
         .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
         .frame(maxWidth: 560, alignment: .leading)
+    }
+
+    private func statusLine(_ index: Int) -> String {
+        let name = sdieIntroStatusName(Int32(index))
+            .map { String(cString: $0) } ?? "?"
+        let flags = sdieIntroStatusFlags(Int32(index))
+        let labels: [(UInt32, String)] = [
+            (1, "FOUND"), (2, "EXTRACTED"), (4, "CONVERTED"),
+            (8, "INTEGRATED"), (16, "FUNCTIONAL"),
+            (256, "HOST-TESTED"), (32, "VERIFIED"),
+        ]
+        let parts = labels.filter { flags & $0.0 != 0 }
+            .map { $0.1 }
+        return "\(name): \(parts.joined(separator: " · "))"
     }
 
     private var characterLine: String {

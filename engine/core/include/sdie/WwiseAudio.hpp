@@ -155,6 +155,20 @@ struct WwiseWemInfo {
     // Text labels from LIST/adtl `labl`/`note` subchunks, in file order.
     std::vector<std::string> labels;
 
+    // Dialogue cue points (Teil C): RIFF `cue ` chunk entries
+    // joined with their LIST/adtl labels by cue id. NIS dialogue
+    // streams carry one cue per spoken line
+    // (NIS_<SCENE>_<SPEAKER>_<n>) with the exact sample position
+    // -- this is the real subtitle/dialogue sync data. Before
+    // Teil C only label texts were kept and cue positions/ids
+    // were discarded, so subtitle timing had to be invented.
+    struct Cue {
+        std::uint32_t id = 0;
+        std::uint32_t sampleOffset = 0; // in sample frames
+        std::string label;              // "" when unlabelled
+    };
+    std::vector<Cue> cues; // sorted by sampleOffset
+
     [[nodiscard]] bool isVorbis() const noexcept {
         return formatTag == wwiseFormatVorbis;
     }

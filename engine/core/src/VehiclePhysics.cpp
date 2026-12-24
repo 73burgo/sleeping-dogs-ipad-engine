@@ -13,6 +13,68 @@ float clampf(float value, float low, float high) {
     return std::min(high, std::max(low, value));
 }
 
+float finiteOr(float value, float fallback) {
+    return std::isfinite(value) ? value : fallback;
+}
+
+// Caller params are normally the decoded table, but a zero/NaN
+// field must degrade to sane values, not divide by zero.
+Params sanitized(const Params& in) {
+    Params p = in;
+    p.wheelBase = clampf(finiteOr(p.wheelBase, 2.85f), 0.8f, 6.0f);
+    p.topSpeed = clampf(finiteOr(p.topSpeed, 38.0f), 5.0f, 60.0f);
+    p.boostTopSpeed = clampf(
+        finiteOr(p.boostTopSpeed, p.topSpeed * 1.18f), p.topSpeed,
+        70.0f);
+    p.reverseTopSpeed =
+        clampf(finiteOr(p.reverseTopSpeed, 9.0f), 2.0f, 15.0f);
+    p.maxSteerLowSpeed =
+        clampf(finiteOr(p.maxSteerLowSpeed, 0.62f), 0.05f, 1.2f);
+    p.maxSteerHighSpeed = clampf(
+        finiteOr(p.maxSteerHighSpeed, 0.15f), 0.02f,
+        p.maxSteerLowSpeed);
+    p.engineAccel = clampf(finiteOr(p.engineAccel, 11.5f), 1.0f, 25.0f);
+    p.brakeDecel = clampf(finiteOr(p.brakeDecel, 15.0f), 1.0f, 30.0f);
+    p.handbrakeDecel =
+        clampf(finiteOr(p.handbrakeDecel, 8.5f), 0.5f, 30.0f);
+    p.gripNormal = clampf(finiteOr(p.gripNormal, 9.0f), 0.5f, 20.0f);
+    p.gripHandbrake =
+        clampf(finiteOr(p.gripHandbrake, 2.1f), 0.2f, 20.0f);
+    p.maxLateralAccel =
+        clampf(finiteOr(p.maxLateralAccel, 11.0f), 2.0f, 25.0f);
+    p.driftLateralAccel =
+        clampf(finiteOr(p.driftLateralAccel, 15.0f), 2.0f, 30.0f);
+    p.maxYawRate = clampf(finiteOr(p.maxYawRate, 2.6f), 0.5f, 5.0f);
+    p.massKg = clampf(finiteOr(p.massKg, 2000.0f), 100.0f, 40000.0f);
+    p.rollingDrag = clampf(finiteOr(p.rollingDrag, 0.55f), 0.0f, 3.0f);
+    p.aeroDrag = clampf(finiteOr(p.aeroDrag, 0.003f), 0.0f, 0.02f);
+    p.steerAttackRate =
+        clampf(finiteOr(p.steerAttackRate, 5.5f), 0.5f, 20.0f);
+    p.steerReturnRate =
+        clampf(finiteOr(p.steerReturnRate, 7.5f), 0.5f, 20.0f);
+    p.driftYawBoost =
+        clampf(finiteOr(p.driftYawBoost, 1.55f), 1.0f, 3.0f);
+    p.boostAccelScale =
+        clampf(finiteOr(p.boostAccelScale, 1.35f), 1.0f, 2.5f);
+    p.collisionRestitution =
+        clampf(finiteOr(p.collisionRestitution, 0.16f), 0.0f, 0.6f);
+    p.collisionBounceMinSpeed =
+        clampf(finiteOr(p.collisionBounceMinSpeed, 3.5f), 0.0f, 20.0f);
+    return p;
+}
+
+void sanitizeState(State& s) {
+    s.x = finiteOr(s.x, 0.0f);
+    s.z = finiteOr(s.z, 0.0f);
+    s.yaw = finiteOr(s.yaw, 0.0f);
+    s.velX = finiteOr(s.velX, 0.0f);
+    s.velZ = finiteOr(s.velZ, 0.0f);
+    s.steerAngle = clampf(finiteOr(s.steerAngle, 0.0f), -1.2f, 1.2f);
+    s.driftTime = std::max(0.0f, finiteOr(s.driftTime, 0.0f));
+    s.impactShake =
+        clampf(finiteOr(s.impactShake, 0.0f), 0.0f, 1.0f);
+}
+
 float approach(float value, float target, float maxDelta) {
     if (value < target) {
         return std::min(target, value + maxDelta);
@@ -214,14 +276,25 @@ Params paramsForVehicleName(std::string_view name) {
     return paramsForClass(classForVehicleName(name));
 }
 
-StepResult step(State& s, const Params& p, const Input& in, float dt) {
+StepResult step(State& s, const Params& rawParams, const Input& in,
+                float dt) {
     StepResult result{};
-    if (dt <= 0.0f) {
+    const Params p = sanitized(rawParams);
+    sanitizeState(s);
+    // NaN throttle/steer are NEUTRAL. clampf alone mapped NaN to
+    // the low bound: full brake/reverse and full left lock.
+    const float throttle =
+        clampf(finiteOr(in.throttle, 0.0f), -1.0f, 1.0f);
+    const float steerInput =
+        clampf(finiteOr(in.steer, 0.0f), -1.0f, 1.0f);
+    if (!std::isfinite(dt) || dt <= 0.0f) {
+        // Report the real current speed; returning 0 made the
+        // HUD/audio speed flicker to zero on a zero-dt frame.
+        result.speed = s.velX * std::sin(s.yaw) +
+                       s.velZ * std::cos(s.yaw);
         return result;
     }
     dt = std::min(dt, 0.05f);
-    const float throttle = clampf(in.throttle, -1.0f, 1.0f);
-    const float steerInput = clampf(in.steer, -1.0f, 1.0f);
 
     const float forwardX = std::sin(s.yaw);
     const float forwardZ = std::cos(s.yaw);
@@ -283,9 +356,21 @@ StepResult step(State& s, const Params& p, const Input& in, float dt) {
     accel -= std::copysign(
         std::min(std::abs(drag), std::abs(forwardSpeed) / dt),
         forwardSpeed);
+    // Overspeed (boost just released, downhill, collision bounce)
+    // decays through drag instead of a hard clamp: releasing
+    // Turbo used to cut ~7 m/s in a single frame. Only an
+    // absolute sanity cap remains.
+    if (forwardSpeed > topSpeed) {
+        accel -= std::min((forwardSpeed - topSpeed) / dt,
+                          3.0f + (forwardSpeed - topSpeed) * 0.8f);
+    } else if (forwardSpeed < -p.reverseTopSpeed) {
+        accel += std::min((-p.reverseTopSpeed - forwardSpeed) / dt,
+                          3.0f + (-p.reverseTopSpeed - forwardSpeed) *
+                                     0.8f);
+    }
     forwardSpeed += accel * dt;
-    forwardSpeed = clampf(forwardSpeed, -p.reverseTopSpeed,
-                          topSpeed + 2.0f);
+    forwardSpeed = clampf(forwardSpeed, -(p.reverseTopSpeed + 4.0f),
+                          p.boostTopSpeed + 2.0f);
     if (throttle == 0.0f && !in.handbrake &&
         std::abs(forwardSpeed) < 0.08f) {
         forwardSpeed = 0.0f;
@@ -309,6 +394,11 @@ StepResult step(State& s, const Params& p, const Input& in, float dt) {
         latAccelCap / std::max(std::abs(forwardSpeed), 1.0f));
     yawRate = clampf(yawRate, -yawCap, yawCap);
     s.yaw += yawRate * dt;
+    // Keep yaw bounded: after an hour of turning, an unbounded
+    // float yaw loses the precision sin/cos need and steering
+    // goes vague. Callers treat yaw as an angle, wrap-safe.
+    while (s.yaw > 3.14159265f) s.yaw -= 6.28318531f;
+    while (s.yaw < -3.14159265f) s.yaw += 6.28318531f;
     s.driftTime = drifting ? s.driftTime + dt : 0.0f;
 
     // Tyre grip, in world space: rebuild velocity along the OLD
@@ -341,29 +431,39 @@ StepResult step(State& s, const Params& p, const Input& in, float dt) {
         ? std::atan2(std::abs(lateralSpeed), std::abs(forwardSpeed))
         : 0.0f;
     result.drifting = drifting || result.slipAngle > 0.28f;
-    result.fovKick = clampf(
-        (std::abs(forwardSpeed) - 14.0f) / (topSpeed - 14.0f),
-        0.0f, 1.0f);
+    result.fovKick =
+        topSpeed > 15.0f
+            ? clampf((std::abs(forwardSpeed) - 14.0f) /
+                         (topSpeed - 14.0f),
+                     0.0f, 1.0f)
+            : clampf(std::abs(forwardSpeed) / topSpeed, 0.0f, 1.0f);
     result.engineLoad = clampf(
         0.25f + 0.75f * speedFactor + (throttle > 0.0f ? 0.15f : 0.0f),
         0.0f, 1.0f);
     return result;
 }
 
-float applyCollision(State& s, const Params& p, float intendedX,
-                     float intendedZ, float actualX, float actualZ,
-                     float dt) {
-    if (dt <= 0.0f) {
-        return 0.0f;
+float applyCollision(State& s, const Params& rawParams,
+                     float intendedX, float intendedZ, float actualX,
+                     float actualZ, float dt) {
+    const Params p = sanitized(rawParams);
+    sanitizeState(s);
+    if (!std::isfinite(dt) || dt <= 0.0f ||
+        !std::isfinite(intendedX) || !std::isfinite(intendedZ) ||
+        !std::isfinite(actualX) || !std::isfinite(actualZ)) {
+        return 0.0f; // NaN displacement must not poison velocity
     }
     const float blockedX = intendedX - actualX;
     const float blockedZ = intendedZ - actualZ;
     const float blocked = std::hypot(blockedX, blockedZ);
     const float intended = std::hypot(intendedX, intendedZ);
-    // Small corrections are the capsule sliding along a wall, not an
-    // impact; only react when a real share of the move was blocked.
-    if (blocked < 0.02f || intended < 0.001f ||
-        blocked < intended * 0.25f) {
+    // Any real blocked displacement removes the into-wall
+    // velocity component, however shallow the scrape: the old
+    // "blocked share < 25% = ignore" rule let the car slide
+    // along walls at full speed with its velocity still pointing
+    // into the wall every frame. Bounce/shake below stay gated
+    // on impact speed, so scrapes stay scrapes.
+    if (blocked < 0.02f || intended < 0.001f) {
         return 0.0f;
     }
     // Obstacle normal points from the wall toward the car, opposite

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace sdie {
 
@@ -81,6 +82,15 @@ LevelOfDetail WorldStreaming::lodForCell(CellCoord coord, float worldX, float wo
 
 float sceneBBoxDistance(const SceneCell& cell, float playerX,
                         float playerY) noexcept {
+    // A non-finite bbox/player position must never sort as
+    // "nearest": NaN distances made the planner comparator
+    // violate strict weak ordering (undefined sort) and a NaN
+    // bbox compared as wanted everywhere.
+    if (!std::isfinite(playerX) || !std::isfinite(playerY) ||
+        !std::isfinite(cell.bbox[0]) || !std::isfinite(cell.bbox[1]) ||
+        !std::isfinite(cell.bbox[3]) || !std::isfinite(cell.bbox[4])) {
+        return std::numeric_limits<float>::max();
+    }
     const float dx = std::max({cell.bbox[0] - playerX, 0.0F,
                                playerX - cell.bbox[3]});
     const float dy = std::max({cell.bbox[1] - playerY, 0.0F,
@@ -88,10 +98,42 @@ float sceneBBoxDistance(const SceneCell& cell, float playerX,
     return std::sqrt(dx * dx + dy * dy);
 }
 
+namespace {
+// Sanitised budget: negative/NaN caps or radii from a caller must
+// degrade to "load nothing / no hysteresis", never to UB or to a
+// planner that activates everything.
+StreamingBudget sanitiseBudget(const StreamingBudget& budget) noexcept {
+    StreamingBudget out = budget;
+    auto radius = [](float value, float fallback) {
+        return std::isfinite(value) ? std::max(value, 0.0F) : fallback;
+    };
+    out.loadRadius = radius(budget.loadRadius, 0.0F);
+    out.unloadRadius = std::max(radius(budget.unloadRadius, out.loadRadius),
+                                out.loadRadius);
+    out.nearRadius = radius(budget.nearRadius, 0.0F);
+    out.mediumRadius = std::max(radius(budget.mediumRadius, out.nearRadius),
+                                out.nearRadius);
+    out.maxActiveScenes = std::max(budget.maxActiveScenes, 0);
+    out.maxActiveInstances = std::max(budget.maxActiveInstances, 0);
+    return out;
+}
+
+float bboxArea(const SceneCell& cell) noexcept {
+    const float width = cell.bbox[3] - cell.bbox[0];
+    const float height = cell.bbox[4] - cell.bbox[1];
+    if (!std::isfinite(width) || !std::isfinite(height) ||
+        width < 0.0F || height < 0.0F) {
+        return std::numeric_limits<float>::max();
+    }
+    return width * height;
+}
+} // namespace
+
 StreamingPlan planSceneStreaming(const std::vector<SceneCell>& cells,
                                  const std::vector<bool>& wasActive,
                                  float playerX, float playerY,
                                  const StreamingBudget& budget) {
+    const StreamingBudget clean = sanitiseBudget(budget);
     StreamingPlan plan;
     plan.entries.resize(cells.size());
     std::vector<int> order(cells.size());
@@ -101,44 +143,63 @@ StreamingPlan planSceneStreaming(const std::vector<SceneCell>& cells,
         plan.entries[i].bboxDistance =
             sceneBBoxDistance(cells[i], playerX, playerY);
     }
-    // Nearest first; ties (overlapping city bboxes are the norm)
-    // go to the scene with more instances, so tiny/global layers
-    // cannot starve the district cell out of the budget.
+    // Nearest first. Ties are the norm (hundreds of overlapping
+    // bboxes contain the player, distance 0): the old tie-break
+    // "most instances first" let huge regional shells eat the
+    // 28-scene / 70k-instance budget and culled the small detail
+    // scene Wei stands in (the empty-city picture). Local cells
+    // (small bbox area) win ties now; instance count and index
+    // only make the order deterministic.
     std::sort(order.begin(), order.end(), [&](int a, int b) {
-        const float da = plan.entries[static_cast<std::size_t>(a)].bboxDistance;
-        const float db = plan.entries[static_cast<std::size_t>(b)].bboxDistance;
+        const auto ua = static_cast<std::size_t>(a);
+        const auto ub = static_cast<std::size_t>(b);
+        const float da = plan.entries[ua].bboxDistance;
+        const float db = plan.entries[ub].bboxDistance;
         if (da != db) return da < db;
-        return cells[static_cast<std::size_t>(a)].instanceCount >
-               cells[static_cast<std::size_t>(b)].instanceCount;
+        const float areaA = bboxArea(cells[ua]);
+        const float areaB = bboxArea(cells[ub]);
+        if (areaA != areaB) return areaA < areaB;
+        if (cells[ua].instanceCount != cells[ub].instanceCount) {
+            return cells[ua].instanceCount > cells[ub].instanceCount;
+        }
+        return a < b;
     });
     for (int index : order) {
         const auto i = static_cast<std::size_t>(index);
         auto& entry = plan.entries[i];
         const bool was = i < wasActive.size() && wasActive[i];
-        const float radius = was ? budget.unloadRadius : budget.loadRadius;
+        const float radius = was ? clean.unloadRadius : clean.loadRadius;
         // Sentinel bboxes (+-100000 in the original data) would be
         // "inside" everywhere; they are never streamable cells.
+        // Inverted/non-finite bboxes are not cells either.
         const bool sentinel = cells[i].bbox[3] - cells[i].bbox[0] > 10000.0F ||
-                              cells[i].bbox[4] - cells[i].bbox[1] > 10000.0F;
+                              cells[i].bbox[4] - cells[i].bbox[1] > 10000.0F ||
+                              cells[i].bbox[3] < cells[i].bbox[0] ||
+                              cells[i].bbox[4] < cells[i].bbox[1] ||
+                              entry.bboxDistance ==
+                                  std::numeric_limits<float>::max();
         const bool wanted = !sentinel && entry.bboxDistance <= radius;
+        const int instances = std::max(cells[i].instanceCount, 0);
         // The nearest wanted scene (in particular the cell Wei
         // stands in, bbox distance 0) always activates even if
         // it alone exceeds the instance budget; culling it left
-        // a hole in the ground under the player. The budget
-        // bounds every additional scene.
-        const bool fits = plan.activeScenes == 0 ||
-            (plan.activeScenes < budget.maxActiveScenes &&
-             plan.activeInstances + cells[i].instanceCount <=
-                 budget.maxActiveInstances);
+        // a hole in the ground under the player. The scene cap
+        // itself is still honoured (maxActiveScenes == 0 loads
+        // nothing), and the instance budget bounds every
+        // additional scene.
+        const bool fits = plan.activeScenes < clean.maxActiveScenes &&
+            (plan.activeScenes == 0 ||
+             plan.activeInstances + instances <=
+                 clean.maxActiveInstances);
         if (wanted && fits) {
-            entry.lod = entry.bboxDistance <= budget.nearRadius
+            entry.lod = entry.bboxDistance <= clean.nearRadius
                 ? LevelOfDetail::Near
-                : entry.bboxDistance <= budget.mediumRadius
+                : entry.bboxDistance <= clean.mediumRadius
                     ? LevelOfDetail::Medium
                     : LevelOfDetail::Far;
             entry.load = !was;
             plan.activeScenes += 1;
-            plan.activeInstances += cells[i].instanceCount;
+            plan.activeInstances += instances;
         } else {
             entry.lod = LevelOfDetail::Culled;
             entry.unload = was;

@@ -1,6 +1,7 @@
 #include "sdie/CombatAI.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace sdie::combat {
 namespace {
@@ -13,6 +14,13 @@ constexpr float kHitStunTime = 0.45f;
 constexpr float kAttackCooldown = 1.6f;
 constexpr float kApproachSpeed = 3.1f;
 constexpr float kCircleSpeed = 1.15f;
+// A second hit landing inside this window is the same swing
+// reported twice, not a new combo step (clips run ~0.75 s).
+constexpr float kHitStunIFrame = 0.05f;
+
+float finiteOr(float value, float fallback) {
+    return std::isfinite(value) ? value : fallback;
+}
 } // namespace
 
 float comboDamage(int comboIndex) {
@@ -26,7 +34,24 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
                      bool attackSlotFree, float playerHitDamage,
                      bool countered) {
     StepResult result{};
-    if (e.state == EnemyState::KnockedOut) {
+    // Sanitise: a NaN dt/distance/health (frame hitch, bad bridge
+    // array) must never poison the state or skip a telegraph.
+    dt = std::clamp(finiteOr(dt, 0.0f), 0.0f, 0.1f);
+    distance = std::max(0.0f, finiteOr(distance, kLeashDistance + 1.0f));
+    playerHitDamage =
+        std::clamp(finiteOr(playerHitDamage, 0.0f), 0.0f, 1000.0f);
+    e.health = finiteOr(e.health, 100.0f);
+    e.stateTime = std::max(0.0f, finiteOr(e.stateTime, 0.0f));
+    e.cooldown = std::max(0.0f, finiteOr(e.cooldown, 0.0f));
+    if (static_cast<int>(e.state) < 0 ||
+        static_cast<int>(e.state) >
+            static_cast<int>(EnemyState::KnockedOut)) {
+        e.state = EnemyState::Idle;
+        e.stateTime = 0.0f;
+    }
+    if (e.state == EnemyState::KnockedOut || e.health <= 0.0f) {
+        e.health = 0.0f;
+        e.state = EnemyState::KnockedOut;
         result.state = e.state;
         return result;
     }
@@ -39,8 +64,23 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
         e.strikeLanded = false;
     };
 
-    // Wei's hit interrupts everything except a strike already landing.
-    if (playerHitDamage > 0.0f || countered) {
+    const bool escaped = distance > kLeashDistance;
+
+    // A counter flag on a peaceful civilian is a caller bug, not
+    // a fight: ignore it (Wei actually hitting him still staggers
+    // him via playerHitDamage, then he stands down, never aggro).
+    if (countered && !aggro && e.state == EnemyState::Idle &&
+        playerHitDamage <= 0.0f) {
+        countered = false;
+    }
+
+    // Wei's hit interrupts everything, including a strike that
+    // has not landed yet (that is the reward for hitting first);
+    // a strike that already landed still dealt its damage.
+    const bool duplicateHit =
+        e.state == EnemyState::HitStun && !countered &&
+        e.stateTime < kHitStunIFrame;
+    if ((playerHitDamage > 0.0f || countered) && !duplicateHit) {
         e.health -= countered ? kCounterDamage : playerHitDamage;
         if (e.health <= 0.0f) {
             e.health = 0.0f;
@@ -53,20 +93,31 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
         e.cooldown = std::max(e.cooldown, 0.8f);
     }
 
+    // Losing aggro stands the enemy down from any state: a
+    // mission ending (or Wei escaping past the leash) mid-
+    // telegraph/strike must not still land the attack. Wei's hit
+    // above still staggers him first; HitStun then stands down.
+    if ((!aggro || escaped) && e.state != EnemyState::Idle &&
+        e.state != EnemyState::HitStun) {
+        enter(EnemyState::Idle);
+        result.state = e.state;
+        return result;
+    }
+
     switch (e.state) {
     case EnemyState::Idle:
         // Proximity alone never aggros: civilians must not attack
         // Wei for walking past. Only an explicit mission/story
         // aggro flag (or Wei hitting a designated enemy, handled
-        // above via HitStun) starts a fight.
-        if (aggro) {
+        // above via HitStun) starts a fight. An aggro flag from
+        // beyond the leash does not start a cross-city chase.
+        if (aggro && !escaped) {
             enter(EnemyState::Approach);
             result.advance = 1.0f;
             result.speed = kApproachSpeed;
         }
         break;
     case EnemyState::Approach:
-        if (!aggro) { enter(EnemyState::Idle); break; }
         result.advance = 1.0f;
         result.speed = kApproachSpeed;
         if (distance <= kFightDistance + 0.25f) {
@@ -74,7 +125,6 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
         }
         break;
     case EnemyState::Circle:
-        if (!aggro) { enter(EnemyState::Idle); break; }
         result.strafe = e.strafeDir;
         result.speed = kCircleSpeed;
         if (distance > kFightDistance + 0.9f) {
@@ -122,9 +172,9 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
         result.advance = -0.7f; // knocked back a step
         result.speed = 1.8f;
         if (e.stateTime >= kHitStunTime) {
-            // Hit without mission aggro: stagger, then stand
-            // down (civilian), never start attacking Wei.
-            enter(!aggro ? EnemyState::Idle
+            // Hit without mission aggro (or Wei escaped): stagger,
+            // then stand down (civilian), never start attacking.
+            enter((!aggro || escaped) ? EnemyState::Idle
                   : distance > kFightDistance + 0.9f
                       ? EnemyState::Approach
                       : EnemyState::Circle);
@@ -139,12 +189,98 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
     return result;
 }
 
+ShotResult stepWeapon(WeaponState& w, const WeaponParams& p, float dt,
+                      bool triggerHeld, bool reloadPressed,
+                      float targetDistance, float targetAngleRad,
+                      float targetRadius, float random01) {
+    ShotResult result{};
+    dt = std::clamp(finiteOr(dt, 0.0f), 0.0f, 0.1f);
+    // Undecoded weapon (zero params): completely inert, no fake gun.
+    if (p.magazineSize <= 0 || p.damage <= 0.0f || p.range <= 0.0f ||
+        p.fireInterval <= 0.0f) {
+        w.triggerWasHeld = triggerHeld;
+        return result;
+    }
+    w.ammoInMagazine =
+        std::clamp(w.ammoInMagazine, 0, p.magazineSize);
+    w.reserveAmmo = std::max(0, w.reserveAmmo);
+    w.cooldown = std::max(0.0f, finiteOr(w.cooldown, 0.0f) - dt);
+
+    if (w.reloadRemaining > 0.0f) {
+        w.reloadRemaining -= dt;
+        if (w.reloadRemaining <= 0.0f) {
+            w.reloadRemaining = 0.0f;
+            const int moved =
+                std::min(p.magazineSize - w.ammoInMagazine,
+                         w.reserveAmmo);
+            w.ammoInMagazine += moved;
+            w.reserveAmmo -= moved;
+            result.reloadFinished = true;
+        }
+        w.triggerWasHeld = triggerHeld;
+        return result; // cannot fire mid-reload
+    }
+
+    const bool wantsReload =
+        reloadPressed && w.ammoInMagazine < p.magazineSize &&
+        w.reserveAmmo > 0;
+    const bool triggerEdge = triggerHeld && !w.triggerWasHeld;
+    const bool wantsFire = p.automatic ? triggerHeld : triggerEdge;
+    w.triggerWasHeld = triggerHeld;
+
+    if (wantsReload ||
+        (wantsFire && w.ammoInMagazine == 0 && w.reserveAmmo > 0)) {
+        w.reloadRemaining = std::max(0.0f, finiteOr(p.reloadTime, 0.0f));
+        result.reloadStarted = true;
+        if (w.reloadRemaining <= 0.0f) { // instant-reload params
+            const int moved =
+                std::min(p.magazineSize - w.ammoInMagazine,
+                         w.reserveAmmo);
+            w.ammoInMagazine += moved;
+            w.reserveAmmo -= moved;
+            result.reloadFinished = true;
+        }
+        return result;
+    }
+    if (!wantsFire || w.cooldown > 0.0f) {
+        return result;
+    }
+    if (w.ammoInMagazine == 0) {
+        result.emptyClick = true;
+        w.cooldown = p.fireInterval; // no click-spam every frame
+        return result;
+    }
+    w.ammoInMagazine -= 1;
+    w.cooldown = p.fireInterval;
+    result.fired = true;
+    // Hit test: aim angle plus deterministic spread deviation
+    // against the target disc's angular radius.
+    if (std::isfinite(targetDistance) && targetDistance > 0.0f &&
+        targetDistance <= p.range && std::isfinite(targetAngleRad)) {
+        const float spread = std::max(0.0f, finiteOr(p.spreadRad, 0.0f));
+        const float deviation =
+            spread * (2.0f * std::clamp(finiteOr(random01, 0.5f),
+                                         0.0f, 1.0f) -
+                      1.0f);
+        const float discAngle = std::atan2(
+            std::max(0.0f, finiteOr(targetRadius, 0.0f)),
+            targetDistance);
+        result.hit =
+            std::abs(targetAngleRad + deviation) <= discAngle;
+        result.damage = result.hit ? p.damage : 0.0f;
+    }
+    return result;
+}
+
 } // namespace sdie::combat
 
 extern "C" void sdie_combat_step(const float* in, float dt, float distance,
                                  int aggro, int attackSlotFree,
                                  float playerHitDamage, int countered,
                                  float* out) {
+    if (in == nullptr || out == nullptr) {
+        return;
+    }
     using namespace sdie::combat;
     Enemy enemy;
     enemy.health = in[0];
@@ -152,7 +288,8 @@ extern "C" void sdie_combat_step(const float* in, float dt, float distance,
     enemy.stateTime = in[2];
     enemy.cooldown = in[3];
     enemy.strafeDir = in[4] < 0.0f ? -1.0f : 1.0f;
-    enemy.attackIndex = static_cast<int>(in[5]);
+    enemy.attackIndex =
+        std::isfinite(in[5]) ? std::max(0, static_cast<int>(in[5])) : 0;
     enemy.strikeLanded = in[6] > 0.5f;
     const StepResult r = stepEnemy(enemy, dt, distance, aggro != 0,
                                    attackSlotFree != 0, playerHitDamage,
@@ -174,4 +311,45 @@ extern "C" void sdie_combat_step(const float* in, float dt, float distance,
 
 extern "C" float sdie_combo_damage(int comboIndex) {
     return sdie::combat::comboDamage(comboIndex);
+}
+
+extern "C" void sdie_weapon_step(float* state, const float* params,
+                                 float dt, int triggerHeld,
+                                 int reloadPressed,
+                                 float targetDistance,
+                                 float targetAngleRad,
+                                 float targetRadius, float random01,
+                                 float* out) {
+    if (state == nullptr || params == nullptr || out == nullptr) {
+        return;
+    }
+    using namespace sdie::combat;
+    WeaponState weapon;
+    weapon.ammoInMagazine = static_cast<int>(state[0]);
+    weapon.reserveAmmo = static_cast<int>(state[1]);
+    weapon.cooldown = state[2];
+    weapon.reloadRemaining = state[3];
+    weapon.triggerWasHeld = state[4] > 0.5f;
+    WeaponParams p;
+    p.damage = params[0];
+    p.range = params[1];
+    p.fireInterval = params[2];
+    p.magazineSize = static_cast<int>(params[3]);
+    p.reloadTime = params[4];
+    p.spreadRad = params[5];
+    p.automatic = params[6] > 0.5f;
+    const ShotResult r = stepWeapon(
+        weapon, p, dt, triggerHeld != 0, reloadPressed != 0,
+        targetDistance, targetAngleRad, targetRadius, random01);
+    state[0] = static_cast<float>(weapon.ammoInMagazine);
+    state[1] = static_cast<float>(weapon.reserveAmmo);
+    state[2] = weapon.cooldown;
+    state[3] = weapon.reloadRemaining;
+    state[4] = weapon.triggerWasHeld ? 1.0f : 0.0f;
+    out[0] = r.fired ? 1.0f : 0.0f;
+    out[1] = r.hit ? 1.0f : 0.0f;
+    out[2] = r.damage;
+    out[3] = r.reloadStarted ? 1.0f : 0.0f;
+    out[4] = r.reloadFinished ? 1.0f : 0.0f;
+    out[5] = r.emptyClick ? 1.0f : 0.0f;
 }

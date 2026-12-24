@@ -614,4 +614,26 @@ std::uint32_t sdie_wwise_id_hash(const char* name) {
     return name == nullptr ? 0 : sdie::wwiseIdHash(name);
 }
 
+int sdie_hirc_event_action_types(void* index, const char* name,
+                                 std::uint8_t* outTypes, int maxOut) {
+    if (index == nullptr || name == nullptr || maxOut < 0) {
+        return -1;
+    }
+    const auto* hirc = static_cast<sdie::WwiseHircIndex*>(index);
+    const sdie::HircEventResolution resolution =
+        hirc->resolveEventNamed(name, 1);
+    if (!resolution.found) {
+        return 0;
+    }
+    if (outTypes != nullptr && maxOut > 0) {
+        const std::size_t writeCount = std::min<std::size_t>(
+            resolution.nonPlayActionTypes.size(),
+            static_cast<std::size_t>(maxOut));
+        for (std::size_t i = 0; i < writeCount; ++i) {
+            outTypes[i] = resolution.nonPlayActionTypes[i];
+        }
+    }
+    return static_cast<int>(resolution.nonPlayActionTypes.size());
+}
+
 } // extern "C"

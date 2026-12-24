@@ -3068,6 +3068,18 @@ WwiseWemInfo parseWwiseWem(const std::uint8_t* data, std::size_t dataSize) {
                 info.loopStart = readU32(payload + 36 + 8);
                 info.loopEnd = readU32(payload + 36 + 12);
             }
+        } else if (fourCcEquals(chunk, "cue ") && available >= 4) {
+            const std::uint32_t cueCount = readU32(payload);
+            // Each cue point is 24 bytes: id, position, data
+            // chunk id, chunk start, block start, sample offset.
+            for (std::uint32_t i = 0; i < cueCount; ++i) {
+                const std::size_t at = 4 + static_cast<std::size_t>(i) * 24;
+                if (at + 24 > available) break;
+                WwiseWemInfo::Cue cue;
+                cue.id = readU32(payload + at);
+                cue.sampleOffset = readU32(payload + at + 20);
+                info.cues.push_back(cue);
+            }
         } else if (fourCcEquals(chunk, "LIST") && available >= 4 &&
                    fourCcEquals(payload, "adtl")) {
             std::size_t sub = 4;
@@ -3087,6 +3099,14 @@ WwiseWemInfo parseWwiseWem(const std::uint8_t* data, std::size_t dataSize) {
                         label.pop_back();
                     }
                     if (!label.empty()) {
+                        // First u32 of labl/note is the cue id.
+                        const std::uint32_t cueId =
+                            readU32(subChunk + 8);
+                        for (auto& cue : info.cues) {
+                            if (cue.id == cueId && cue.label.empty()) {
+                                cue.label = label;
+                            }
+                        }
                         info.labels.push_back(std::move(label));
                     }
                 }
@@ -3099,6 +3119,11 @@ WwiseWemInfo parseWwiseWem(const std::uint8_t* data, std::size_t dataSize) {
         offset += 8ULL + chunkSize + (chunkSize & 1U);
     }
 
+    std::sort(info.cues.begin(), info.cues.end(),
+              [](const WwiseWemInfo::Cue& a,
+                 const WwiseWemInfo::Cue& b) {
+                  return a.sampleOffset < b.sampleOffset;
+              });
     if (fmt == nullptr || fmtSize < 16) {
         info.error = "WEM has no usable fmt chunk";
         return info;

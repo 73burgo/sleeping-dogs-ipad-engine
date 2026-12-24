@@ -25,7 +25,18 @@
 // offset, choose a continuation segment at junctions (preferring
 // to go straight), pause occasionally, sidestep each other and
 // the player, and flee from combat / fast vehicles / gunshots
-// before rejoining the nearest segment. Segments far outside the
+// before rejoining the nearest segment. Full-repair pass
+// (Teil B): all inputs sanitised against NaN, spawn position/
+// heading already include the lateral flow offset (no sideways
+// pop on the first step), walk speed derives from a per-ped
+// base speed (segment kind no longer compounds/averages it),
+// combat outer-ring panic is decided once per cooldown instead
+// of re-rolled every frame (which made everyone flee), vehicle
+// panic jumps perpendicular out of the car's path instead of
+// fleeing along it, fleeing peds keep their own ground height
+// instead of lerping to Wei's, density counts only the segment
+// length actually inside the spawn ring, and separation
+// steering is budgeted nearest-first. Segments far outside the
 // despawn radius lose their pedestrians; the population is topped
 // up to the density target every step, hard-capped for the iPad
 // frame budget (full steering near, cheap steering far).
@@ -126,8 +137,10 @@ struct Ped {
     float along = 0.0F;   // metres along segment from a
     int direction = 1;    // +1 a->b, -1 b->a
     float lateral = 0.0F; // lateral offset from segment centreline
-    float walkSpeed = 1.35F;
+    float walkSpeed = 1.35F;  // current, kind-scaled
+    float baseWalkSpeed = 1.35F; // per-ped pace before kind factor
     float stateTime = 0.0F;
+    float threatCooldown = 0.0F; // panic re-decision timer
     Vec2 fleeDir;
 };
 
@@ -176,6 +189,7 @@ class Crowd {
     int targetPopulation(Vec2 playerPos) const;
     int nextSegment(int current, Vec2 at, Vec2 headingDir);
     void enterFlee(Ped& ped, Vec2 awayFrom, float seconds);
+    void enterFleeDir(Ped& ped, Vec2 direction, float seconds);
 
     Config config_;
     std::vector<Segment> segments_;

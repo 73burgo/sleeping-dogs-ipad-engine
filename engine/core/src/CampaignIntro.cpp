@@ -18,52 +18,53 @@ constexpr std::size_t countOf(const T (&)[N]) {
 
 const SubsystemStatus kStatuses[] = {
     {"campaign order M_STARTER->M_WTHK->M_GU->M_VE->M_NMC",
-     StatusFound | StatusExtracted | StatusConverted | StatusVerified,
+     StatusFound | StatusExtracted | StatusConverted | StatusHostTested,
      "Global.big entry 406 dependency graph (666 items) + definition XML",
-     "app does not start at M_STARTER; it spawns in Night Market slice"},
+     "sequencer + save intro mask exist (Teil C); PlayableGameView still spawns in Night Market slice, WTHK/GU gameplay missing"},
     {"gameslice children + restore markers + force time/weather",
-     StatusFound | StatusExtracted | StatusConverted | StatusVerified,
+     StatusFound | StatusExtracted | StatusConverted | StatusHostTested,
      "Global.big entry 406 definition XML for the five missions",
      "checkpoint flags only verified for M_STARTER/M_GU children"},
     {"objectives WTHK (3) + GU (29) with blip/corona indicators",
-     StatusFound | StatusExtracted | StatusConverted | StatusVerified,
+     StatusFound | StatusExtracted | StatusConverted | StatusHostTested,
      "Global.big entry 406 objectives XML, XML order",
      "caption $-keys not resolvable to u32 loc keys (hash OPEN); "
      "activation order/timing is Skookum bytecode (OPEN)"},
     {"objectives VE (23) + NMC (10)",
-     StatusFound | StatusExtracted | StatusConverted | StatusVerified,
+     StatusFound | StatusExtracted | StatusConverted | StatusHostTested,
      "skookum::missionBindings() objectives XML lists",
      "same caption-hash and bytecode gaps as above"},
     {"NIS scenes WTHK/GU/VE/NMC (20) entry/duration/marker",
-     StatusFound | StatusExtracted | StatusConverted | StatusVerified,
+     StatusFound | StatusExtracted | StatusConverted | StatusHostTested,
      "AnimationNIS.big clip scan + entry 404 markers; Skookum NIS literals",
      "scene->gameslice assignment inferred (Placeholder); exact trigger "
      "timing, spawn poses, camera/lightrig/face playback not functional"},
     {"NIS dialogue audio streams + cue timing",
-     StatusFound | StatusExtracted | StatusConverted | StatusVerified,
+     StatusFound | StatusExtracted | StatusConverted |
+         StatusIntegrated | StatusHostTested,
      "SFX.pck stream index + RIFF cue/LIST labels (6ch/32kHz)",
-     "not played in app; cue label -> german_NIS subtitle key mapping OPEN; "
-     "UNDERCOVER_DOOR stream not found"},
+     "GameAudio plays dialogue streams downmixed with cue timing (Teil C); cue label -> german_NIS subtitle key mapping OPEN; UNDERCOVER_DOOR stream not found"},
     {"dialogue tables german_WTHK_*/GU_*/VE_*/NMC_* + german_NIS",
-     StatusFound | StatusExtracted | StatusConverted | StatusVerified,
+     StatusFound | StatusExtracted | StatusConverted | StatusHostTested,
      "UI.big chunk 0x90CE6B7A scan (entry + string count)",
-     "only german_NIS/GameplayAct1 loaded by app; line order in tables "
-     "is key-sorted, not dialogue order"},
+     "app loads 5 tables flat; named-table bridge exists (Teil C) but GameDataImport does not extract dialogue tables yet; line order is key-sorted, not dialogue order"},
     {"audio events Play_* per mission",
-     StatusFound | StatusExtracted | StatusConverted | StatusVerified,
+     StatusFound | StatusExtracted | StatusConverted |
+         StatusIntegrated | StatusHostTested,
      "Skookum literals (937/149/372/220) + HIRC Event existence in SFX.pck",
-     "fire timing/conditions are bytecode semantics (OPEN); "
-     "music state machine (mus_score_*) not modelled"},
+     "fire timing/conditions are bytecode semantics (OPEN); mus_score_a..e + menu/loading/ambient events verified in SFX.pck and wired in GameAudio (Teil C), state machine not modelled"},
     {"original HUD/minimap textures",
      StatusFound | StatusExtracted | StatusConverted | StatusIntegrated |
-         StatusFunctional,
+         StatusHostTested | StatusFunctional,
      "UI.big entry 526 etc.; ContentView decodes ring/meter/region/icons "
      "and MMAP_CHIP tiles at runtime from user files",
      "SwiftUI layout sizes are guesses (Placeholder); no GFx renderer; "
-     "health/face values invented; no GPS route/police blips; "
-     "north fixed, player arrow is an SF Symbol"},
+     "health/face values are gameplay RAM, not save; no GPS route/"
+     "police blips; north fixed; MG_PLAYER_ARROW texture with SF "
+     "Symbol fallback (minigame provenance, not proven minimap)"},
     {"minimap world->pixel transform",
-     StatusConverted | StatusIntegrated | StatusFunctional |
+     StatusConverted | StatusIntegrated | StatusHostTested |
+         StatusFunctional |
          StatusPlaceholder,
      "offline template-match fit, residual < 0.01 px (ContentView)",
      "fitted formula, not the original GFx formula (OPEN)"},
@@ -73,10 +74,43 @@ const SubsystemStatus kStatuses[] = {
      "FEHLT: no WTHK/GU gameplay, no objective activation, no fail/"
      "checkpoint/save, rewards/radii/markers invented"},
     {"subtitle timing for NIS dialogue",
-     StatusOpen | StatusPlaceholder,
-     "cue sample positions extracted per stream (this module)",
-     "app shows 3 VE lines switching at invented 35s/70s; "
-     "cue->subtitle-key mapping OPEN"},
+     StatusFound | StatusExtracted | StatusConverted |
+         StatusIntegrated | StatusHostTested | StatusOpen,
+     "WEM cue chunk parsed in core (sample positions + speaker "
+     "labels, verified on NIS streams in SFX.pck); GameAudio "
+     "reports cue times while dialogue plays",
+     "cue label -> german_NIS subtitle key mapping OPEN; "
+     "PlayableGameView still switches 3 VE lines at invented "
+     "35s/70s until it consumes cue times"},
+    {"original GFx movies + fonts (88 movies, GfxFontLib)",
+     StatusFound | StatusExtracted | StatusConverted |
+         StatusHostTested | StatusOpen,
+     "CFX container decoded in core (zlib SWF tags: exports, "
+     "DefineFont3 glyphs/advances, edit-text fields, placements); "
+     "fonts are DINCondensedTT/Proxima Nova Lt Cyr/Magistral "
+     "Medium from the user's UI.big entries 135/1986",
+     "no GFx/ActionScript renderer; GameDataImport does not "
+     "extract GFx chunks yet, so SwiftUI still uses system font "
+     "and hand-placed layout (not original)"},
+    {"audio settings + 3D attenuation + categories",
+     StatusConverted | StatusIntegrated | StatusHostTested |
+         StatusPlaceholder,
+     "original option labels MUSIK-/DIALOG-/SPEZIALEFFEKT-/"
+     "RADIO-LAUTSTAERKE from german_Front-End; settings model, "
+     "distance gain and pan host-tested in core, sliders in "
+     "ContentView options, applied per category in GameAudio",
+     "attenuation curve is engine design; Wwise attenuation "
+     "objects (type 14, 1315 in SFX.pck) and RTPC/state curves "
+     "not decoded; radio station switch event not found"},
+    {"save / checkpoint (story progress)",
+     StatusConverted | StatusIntegrated | StatusHostTested |
+         StatusOpen,
+     "versioned 64-byte save (v2 intro mask) host-tested; "
+     "ContentView persists it and gates WEITERSPIELEN/SPIEL "
+     "LADEN on a real save instead of always offering continue",
+     "PlayableGameView does not read/write the save yet "
+     "(position/money/objective in RAM only); checkpoint is "
+     "mission start, restore markers not wired"},
 };
 
 const MissionStep kMissions[] = {
@@ -490,6 +524,113 @@ const char* minimapChipPattern() {
     return "MMAP_CHIP_%d_%d_WORLDMAP";
 }
 
+const Slice* currentSlice(const IntroProgress& progress) {
+    if (progress.finished ||
+        progress.sliceIndex >= countOf(kSlices)) {
+        return nullptr;
+    }
+    return &kSlices[progress.sliceIndex];
+}
+
+bool advanceSlice(IntroProgress& progress) {
+    if (progress.finished) return false;
+    if (progress.sliceIndex + 1 >= countOf(kSlices)) {
+        progress.sliceIndex = countOf(kSlices);
+        progress.finished = true;
+        return true;
+    }
+    ++progress.sliceIndex;
+    return true;
+}
+
+std::uint32_t introMaskFor(const IntroProgress& progress) {
+    // Bits mirror story::kIntro*Done (kept as literals here to
+    // avoid a header cycle; host test pins the values).
+    std::uint32_t mask = 0;
+    const std::size_t done =
+        progress.finished ? countOf(kSlices) : progress.sliceIndex;
+    for (std::size_t i = 0; i < done && i < countOf(kSlices); ++i) {
+        const char* mission = kSlices[i].mission;
+        // A mission counts done once its last slice is behind us.
+        const bool lastOfMission =
+            i + 1 >= countOf(kSlices) ||
+            std::strcmp(kSlices[i + 1].mission, mission) != 0;
+        if (!lastOfMission) continue;
+        if (std::strcmp(mission, "M_STARTER") == 0) mask |= 1U << 0;
+        if (std::strcmp(mission, "M_WTHK") == 0) mask |= 1U << 1;
+        if (std::strcmp(mission, "M_GU") == 0) mask |= 1U << 2;
+    }
+    return mask;
+}
+
+std::size_t sceneCountForSlice(const char* sliceName) {
+    if (sliceName == nullptr) return 0;
+    std::size_t count = 0;
+    for (const NisScene& scene : kNisScenes) {
+        if (std::strcmp(scene.sliceGuess, sliceName) == 0) ++count;
+    }
+    return count;
+}
+
+const NisScene* sceneForSlice(const char* sliceName, std::size_t n) {
+    if (sliceName == nullptr) return nullptr;
+    for (const NisScene& scene : kNisScenes) {
+        if (std::strcmp(scene.sliceGuess, sliceName) == 0) {
+            if (n == 0) return &scene;
+            --n;
+        }
+    }
+    return nullptr;
+}
+
+std::uint32_t dialogueStreamForScene(const char* sceneName) {
+    if (sceneName == nullptr) return 0;
+    for (const NisScene& scene : kNisScenes) {
+        if (std::strcmp(scene.scene, sceneName) == 0) {
+            return scene.dialogueStreamId;
+        }
+    }
+    return 0;
+}
+
+void worldToMapPixel(float gameX, float gameY, float& outPx,
+                     float& outPy) {
+    const MinimapTransform t = minimapTransform();
+    outPx = t.pxPerMetreX * gameX + t.offsetX;
+    outPy = t.offsetY - t.pxPerMetreY * gameY;
+}
+
+void chipOriginForPixel(float px, float py, int& outChipX,
+                        int& outChipY) {
+    const MinimapTransform t = minimapTransform();
+    const auto origin = [&](float pixel, int canvas) {
+        int chip = static_cast<int>(std::floor(pixel / 256.0F)) * 256;
+        if (chip < 0) chip = 0;
+        if (chip > canvas - t.chipPixels) chip = canvas - t.chipPixels;
+        return chip;
+    };
+    outChipX = origin(px, t.canvasWidth);
+    outChipY = origin(py, t.canvasHeight);
+}
+
+bool clampBlipOffset(float dx, float dy, float ringRadius,
+                     float& outDx, float& outDy) {
+    const float length = std::sqrt(dx * dx + dy * dy);
+    if (!(length > 0.0F) || !(ringRadius > 0.0F)) {
+        outDx = 0.0F;
+        outDy = 0.0F;
+        return false;
+    }
+    if (length <= ringRadius) {
+        outDx = dx;
+        outDy = dy;
+        return false;
+    }
+    outDx = dx / length * ringRadius;
+    outDy = dy / length * ringRadius;
+    return true;
+}
+
 bool validateCampaignIntro() {
     std::size_t count = 0;
     const MissionStep* missions = introMissions(count);
@@ -586,12 +727,18 @@ bool validateCampaignIntro() {
         }
     }
     const SubsystemStatus* statuses = subsystemStatuses(count);
-    if (count != 12) return false;
+    if (count != 15) return false;
     for (std::size_t i = 0; i < count; ++i) {
-        // NO-FAKE invariant: nothing may claim FUNCTIONAL
-        // without INTEGRATED, and every claim needs evidence.
+        // NO-FAKE invariant: FUNCTIONAL requires INTEGRATED +
+        // host evidence; VERIFIED is device-only and no current
+        // subsystem may claim it (last device build 2.2.0/29
+        // predates all of this; 2.5.0/32 was never on device).
         if ((statuses[i].status & StatusFunctional) != 0 &&
-            (statuses[i].status & StatusIntegrated) == 0) {
+            ((statuses[i].status & StatusIntegrated) == 0 ||
+             (statuses[i].status & StatusHostTested) == 0)) {
+            return false;
+        }
+        if ((statuses[i].status & StatusVerified) != 0) {
             return false;
         }
         if (!nonEmpty(statuses[i].evidence)) return false;
@@ -626,5 +773,77 @@ int sdie_intro_nis_count() {
 }
 int sdie_intro_validate() {
     return sdie::intro::validateCampaignIntro() ? 1 : 0;
+}
+int sdie_intro_status_count() {
+    std::size_t count = 0;
+    (void)sdie::intro::subsystemStatuses(count);
+    return static_cast<int>(count);
+}
+const char* sdie_intro_status_name(int index) {
+    std::size_t count = 0;
+    const sdie::intro::SubsystemStatus* all =
+        sdie::intro::subsystemStatuses(count);
+    if (index < 0 || static_cast<std::size_t>(index) >= count) {
+        return nullptr;
+    }
+    return all[index].subsystem;
+}
+std::uint32_t sdie_intro_status_flags(int index) {
+    std::size_t count = 0;
+    const sdie::intro::SubsystemStatus* all =
+        sdie::intro::subsystemStatuses(count);
+    if (index < 0 || static_cast<std::size_t>(index) >= count) {
+        return 0;
+    }
+    return all[index].status;
+}
+const char* sdie_intro_status_evidence(int index) {
+    std::size_t count = 0;
+    const sdie::intro::SubsystemStatus* all =
+        sdie::intro::subsystemStatuses(count);
+    if (index < 0 || static_cast<std::size_t>(index) >= count) {
+        return nullptr;
+    }
+    return all[index].evidence;
+}
+const char* sdie_intro_status_gap(int index) {
+    std::size_t count = 0;
+    const sdie::intro::SubsystemStatus* all =
+        sdie::intro::subsystemStatuses(count);
+    if (index < 0 || static_cast<std::size_t>(index) >= count) {
+        return nullptr;
+    }
+    return all[index].gap;
+}
+const char* sdie_intro_slice_mission(int sliceIndex) {
+    std::size_t count = 0;
+    const sdie::intro::Slice* all = sdie::intro::introSlices(count);
+    if (sliceIndex < 0 ||
+        static_cast<std::size_t>(sliceIndex) >= count) {
+        return nullptr;
+    }
+    return all[sliceIndex].mission;
+}
+const char* sdie_intro_slice_name(int sliceIndex) {
+    std::size_t count = 0;
+    const sdie::intro::Slice* all = sdie::intro::introSlices(count);
+    if (sliceIndex < 0 ||
+        static_cast<std::size_t>(sliceIndex) >= count) {
+        return nullptr;
+    }
+    return all[sliceIndex].slice;
+}
+std::uint32_t sdie_intro_mask_for_slice(int sliceIndex) {
+    sdie::intro::IntroProgress progress;
+    if (sliceIndex < 0) return 0;
+    progress.sliceIndex = static_cast<std::size_t>(sliceIndex);
+    std::size_t count = 0;
+    (void)sdie::intro::introSlices(count);
+    progress.finished = progress.sliceIndex >= count;
+    return sdie::intro::introMaskFor(progress);
+}
+void sdie_minimap_pixel(float gameX, float gameY, float* out) {
+    if (out == nullptr) return;
+    sdie::intro::worldToMapPixel(gameX, gameY, out[0], out[1]);
 }
 }

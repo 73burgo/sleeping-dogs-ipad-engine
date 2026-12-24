@@ -213,11 +213,15 @@ int main() {
                     "not ping objectives are real M_PB objectives");
     passed &= check(kRewardsArePlaceholders,
                     "rewards marked as engine placeholders");
-    // Availability follows the dependency graph: fresh save can
-    // only start Vendor Extortion; Amanda needs Popstar, Mrs.
-    // Chu needs Wedding+Hotshot.
+    // Availability follows the dependency graph: a fresh save
+    // starts in the intro chain (M_STARTER -> M_WTHK -> M_GU);
+    // Vendor Extortion unlocks only after it (Teil C). Amanda
+    // needs Popstar, Mrs. Chu needs Wedding+Hotshot.
     {
         SaveState save;
+        passed &= check(!isAvailable(save, 0),
+                        "fresh save: intro chain before vendor");
+        save.introCompletedMask = kIntroAllDone;
         passed &= check(isAvailable(save, 0) && !isAvailable(save, 3) &&
                             !isAvailable(save, 1) &&
                             !isAvailable(save, 4),
@@ -240,6 +244,7 @@ int main() {
                         brideSteps == 9,
                     "bride script steps");
     SaveState fresh;
+    fresh.introCompletedMask = kIntroAllDone;
     passed &= check(!isAvailable(fresh, 9) && isAvailable(fresh, 0),
                     "bride locked on a fresh save");
     passed &= check(rewardFor("the-wedding").cashHkd > 0 &&

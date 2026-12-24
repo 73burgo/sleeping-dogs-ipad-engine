@@ -189,8 +189,21 @@ struct MissionProgress {
 // Whole-game save state: fixed layout, serialisable to a flat byte
 // buffer with version + checksum so the Swift layer can store it
 // in the app container and survive app updates.
+// Intro-chain completion bits (SaveState::introCompletedMask):
+// the real opening order M_STARTER -> M_WTHK -> M_GU must finish
+// before Vendor Extortion unlocks (dependency graph, Global.big
+// entry 406). Before Teil C nothing enforced this, so a new game
+// could start at M_VE and skip the whole opening.
+inline constexpr std::uint32_t kIntroStarterDone = 1U << 0;
+inline constexpr std::uint32_t kIntroWthkDone = 1U << 1;
+inline constexpr std::uint32_t kIntroGuDone = 1U << 2;
+inline constexpr std::uint32_t kIntroAllDone =
+    kIntroStarterDone | kIntroWthkDone | kIntroGuDone;
+
 struct SaveState {
-    std::uint32_t version = 1;
+    // v2 (Teil C): bytes 60..63 carry introCompletedMask.
+    // deserializeSave still accepts v1 (intro mask = 0).
+    std::uint32_t version = 2;
     std::uint32_t completedMask = 0; // bit per missions() index
     std::int32_t activeMission = -1;
     std::int32_t activeStep = 0;
@@ -201,6 +214,7 @@ struct SaveState {
     std::int32_t faceXp = 0;
     float playerPos[3] = {0.0F, 0.0F, 0.0F};
     float playSeconds = 0.0F;
+    std::uint32_t introCompletedMask = 0; // kIntro*Done bits
 };
 
 inline constexpr std::size_t kSaveStateBytes = 64;
@@ -213,19 +227,52 @@ bool deserializeSave(const std::uint8_t* data, std::size_t size,
 
 // A mission is available when its in-set prerequisites
 // (Mission::prerequisiteMask, from the real dependency graph)
-// are completed and it is not completed itself. External
-// prerequisites are documented but not enforced yet.
+// are completed and it is not completed itself. The intro
+// prerequisite of Vendor Extortion (M_GU) IS enforced via
+// SaveState::introCompletedMask; other external prerequisites
+// (M_MB, M_CK1..3, ...) are documented in
+// Mission::externalPrerequisites and not enforced until those
+// missions exist as playable entries.
 bool isAvailable(const SaveState& save, int missionIndex);
 MissionState missionState(const SaveState& save, int missionIndex);
 // Starts a mission if available; fills progress. False otherwise.
+// NOTE: this overload cannot record the active mission in the
+// save; prefer the SaveState& overload below (Teil C root cause:
+// missionState() never reported Active and advanceObjective()
+// could not sync step/counter into the save).
 bool startMission(const SaveState& save, int missionIndex,
                   MissionProgress& progress);
+// Starts a mission and records it as the save's active mission
+// (step 0, counter 0). False when locked/completed/already active
+// with a different mission.
+bool startMission(SaveState& save, int missionIndex,
+                  MissionProgress& progress);
+// Marks the active mission failed: progress state Failed, save
+// active slot cleared, no reward, mission stays available for a
+// restart from step 0 (checkpoint = mission start until real
+// restore markers are wired). False when nothing is active.
+bool failMission(SaveState& save, MissionProgress& progress);
+// First available mission by chainRank (real play order), or
+// nullptr when every mission is locked/completed. This is what
+// the HUD marker / pause menu should point at, never storage
+// order.
+const Mission* nextAvailableMission(const SaveState& save);
+// Objective (loc key + german_* table) of the current script
+// step, for HUD text resolved through the named loc table.
+bool currentObjective(const MissionProgress& progress,
+                      std::uint32_t& outLocKey,
+                      const char*& outLocTable);
 
 // Event fed by gameplay when something objective-relevant happens.
 struct ObjectiveEvent {
     ObjectiveKind kind = ObjectiveKind::Reach;
     float playerPos[3] = {0.0F, 0.0F, 0.0F};
     int amount = 1; // Defeat: opponents beaten by this event
+    // Chase/Escape/Race: gameplay must report success explicitly;
+    // a matching event with succeeded=false (caught, lost the
+    // race, timer out) never advances the step. Before Teil C
+    // any matching event anywhere completed these steps.
+    bool succeeded = true;
 };
 
 enum class AdvanceResult {
@@ -234,10 +281,13 @@ enum class AdvanceResult {
     MissionComplete, // reward applied to save, next unlocked
 };
 
-// Advances the active mission. Reach/Talk/Collect/Photo steps
-// complete when the event kind matches and the player is inside
-// the marker radius; Defeat counts opponents; Chase/Escape/Race
-// complete on a matching event (gameplay decides success).
+// Advances the active mission. Reach/Talk/Collect/Photo/Defeat
+// steps only count while the player is inside the marker radius
+// (Defeat KOs across the map used to advance the step);
+// Chase/Escape/Race need a matching event with succeeded=true.
+// A mission already marked completed in the save never pays its
+// reward twice, and counters/rewards saturate instead of
+// overflowing.
 AdvanceResult advanceObjective(SaveState& save,
                                MissionProgress& progress,
                                const ObjectiveEvent& event);
@@ -268,4 +318,39 @@ int sdie_story_script_step_count(int missionIndex);
 int sdie_story_script_step(int missionIndex, int stepIndex, float* out);
 // out: [cashHkd, triadXp, copXp, faceXp]
 int sdie_story_reward(int missionIndex, int* out);
+// Mission metadata for menus/HUD (Teil C): chain rank (play
+// order), gameslice id, title loc key, prerequisite mask.
+// -1 / 0 / nullptr on bad index.
+int sdie_story_chain_rank(int missionIndex);
+const char* sdie_story_gameslice_id(int missionIndex);
+std::uint32_t sdie_story_title_key(int missionIndex);
+std::uint32_t sdie_story_prerequisite_mask(int missionIndex);
+// Objective loc key + table of a script step (table name is
+// static storage, e.g. "german_GameplayAct1").
+std::uint32_t sdie_story_step_objective_key(int missionIndex,
+                                            int stepIndex);
+const char* sdie_story_step_objective_table(int missionIndex,
+                                            int stepIndex);
+// Save bridge: fixed 64-byte blob the Swift layer persists.
+// sdie_story_save_new writes a fresh v2 save; _validate returns
+// 1 when deserializeSave accepts the blob; _field reads one
+// field by index (0 completedMask, 1 activeMission, 2 activeStep,
+// 3 activeCounter, 4 cash, 5 triadXp, 6 copXp, 7 faceXp,
+// 8 introCompletedMask) or INT32_MIN on a bad blob/index.
+int sdie_story_save_new(std::uint8_t* out, int capacity);
+int sdie_story_save_validate(const std::uint8_t* data, int size);
+int sdie_story_save_field(const std::uint8_t* data, int size,
+                          int field);
+// Availability of a mission given completed + intro masks
+// (1 = available). Lets the menu grey out locked missions
+// without duplicating the dependency rules in Swift.
+// Returns a copy of the save blob with introCompletedMask set
+// (validated; 1 on success). Used when an intro slice finishes.
+int sdie_story_save_with_intro_mask(const std::uint8_t* data,
+                                    int size,
+                                    std::uint32_t introMask,
+                                    std::uint8_t* out, int capacity);
+int sdie_story_is_available(std::uint32_t completedMask,
+                            std::uint32_t introCompletedMask,
+                            int missionIndex);
 }

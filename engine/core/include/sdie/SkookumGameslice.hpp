@@ -46,6 +46,9 @@ enum class LiteralKind {
     NisPath,    // \\Global\\NIS\\... scene path
     SpawnName,  // SP_* spawn-set name
     Settings,   // Settings_* scene-settings name
+    TitleKey,   // $SGTITLE_* mission title key (Teil C)
+    GlobalKey,  // $GLOBAL_* tutorial/UI key (Teil C)
+    AudioEvent, // Play_*/play_*/Stop_*/stop_* Wwise event (Teil C)
 };
 
 struct GamesliceLiteral {
@@ -61,6 +64,7 @@ struct GamesliceBinary {
     std::vector<GamesliceLiteral> literals; // in file order
     std::size_t missionKeyCount = 0;
     std::size_t nisPathCount = 0;
+    std::size_t audioEventCount = 0; // Play_*/Stop_* literals
     std::string error;
 };
 
@@ -68,6 +72,10 @@ struct GamesliceBinary {
 // Global.big entry payload). Bounds-checked; never reads past
 // dataSize. Literal texts are returned to the caller (they come
 // from the user's own files at runtime, nothing is embedded).
+// Teil C hardening: class count must be in the verified 1..15
+// range (the entry-97 main hierarchy has a different header and
+// is rejected instead of being misparsed), literal count is
+// capped, and a literal must not run into the 8-byte header.
 GamesliceBinary parseGamesliceBinary(const std::uint8_t* data,
                                      std::size_t dataSize);
 
@@ -172,4 +180,11 @@ int sdie_skookum_binding_count();
 int sdie_skookum_binding_entry(int bindingIndex);
 int sdie_skookum_binding_objective_count(int bindingIndex);
 int sdie_skookum_binding_nis_count(int bindingIndex);
+// Definition metadata for menus (Teil C): name, gameslice
+// children count, prerequisite count/name (dependency graph).
+const char* sdie_skookum_definition_name(int definitionIndex);
+int sdie_skookum_definition_child_count(int definitionIndex);
+int sdie_skookum_definition_prereq_count(int definitionIndex);
+const char* sdie_skookum_definition_prereq(int definitionIndex,
+                                           int prereqIndex);
 }

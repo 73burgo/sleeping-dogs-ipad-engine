@@ -136,6 +136,7 @@ private func sdiePlanEntryStreaming(
     _ meshEntries: UnsafePointer<Int32>?,
     _ meshIdCount: Int32,
     _ wasActive: UnsafePointer<UInt8>?,
+    _ sceneIsVariant: UnsafePointer<UInt8>?,
     _ residentEntries: UnsafePointer<Int32>?,
     _ residentCount: Int32,
     _ playerX: Float, _ playerY: Float,
@@ -302,6 +303,28 @@ struct PlayableGameView: UIViewRepresentable {
         private var catalogRefIds: [UInt32] = []
         private var catalogMeshIds: [UInt32] = []
         private var catalogMeshEntries: [Int32] = []
+        /// __NIGHT/__FESTIVAL scenes whose base scene exists in
+        /// the catalog. Names do not cross the C bridge, so the
+        /// flag is computed here; without it the entry planner
+        /// activated variants (double-placed props, starved
+        /// real cells) even though the C++ name logic was right.
+        private var catalogVariantFlags: [UInt8] = []
+        /// Entries whose textures could not enter the pool
+        /// (full/LRU-blocked). Their attempted-wanted mark is
+        /// cleared when a slot frees, so the diffuse streams in
+        /// later instead of staying a grey slab forever.
+        private var entriesWithMissingTextures = Set<Int>()
+        /// Approximate GPU bytes per texture slot + streamed
+        /// total, for a byte budget next to the slot-count cap
+        /// (1600 large BC3 textures would be >1 GB).
+        private var textureSlotBytes: [Int] = []
+        private var streamedTextureBytes = 0
+        /// Player game position at the last static rebuild.
+        /// Collision triangles/placed reach are centred on it;
+        /// walking far inside one active set must rebuild even
+        /// when no LOD tier changed.
+        private var lastStaticRebuildGamePos =
+            SIMD2<Float>(1e9, 1e9)
         private var residentEntries = Set<Int>()
         private var pendingEntries = Set<Int>()
         /// Mesh ids already requested per resident entry. An
@@ -368,6 +391,11 @@ struct PlayableGameView: UIViewRepresentable {
             var start: Int
             var count: Int
             var minDistance: Float
+            /// Largest angular radius (rad) of an instance in
+            /// this range around its sector centre direction.
+            /// Sector culling by centre alone made wide geo/
+            /// building instances vanish at screen edges.
+            var angularSlack: Float = 0
         }
         private struct InstanceDraw {
             var mesh: InstancedMesh
@@ -411,6 +439,13 @@ struct PlayableGameView: UIViewRepresentable {
         private var triangleGrid: [Int: [Int]] = [:]
         private var boxGrid: [Int: [Int]] = [:]
         private var groundGrid: [Int: [Int]] = [:]
+        /// Shapes too wide for the 4 m grid (merged-geo ground
+        /// triangles span whole cells). They used to be dropped
+        /// from collision entirely = holes in the ground and
+        /// walk-through walls; now always checked (few).
+        private var overflowTriangles: [Int] = []
+        private var overflowBoxes: [Int] = []
+        private var overflowGroundBoxes: [Int] = []
         private var shadowPipeline: MTLRenderPipelineState?
         private var shadowDepthState: MTLDepthStencilState?
         // Directional shadow map + normal mapping (2.3.0 graphics):
@@ -695,7 +730,7 @@ struct PlayableGameView: UIViewRepresentable {
                 constexpr sampler linearSampler(
                     mag_filter::linear, min_filter::linear,
                     address::repeat);
-                if (in.colorAlpha < 0.5 &&
+                if (in.colorAlpha < 0.1 &&
                     image.sample(linearSampler, in.uv).a < 0.3) {
                     discard_fragment();
                 }
@@ -866,7 +901,7 @@ struct PlayableGameView: UIViewRepresentable {
                 // jacket (stripes in the 1.6.1 preview). Only
                 // flagged alpha-test materials (color.a < 0.5:
                 // foliage/fence/hair) punch through.
-                if (in.color.a < 0.5 && tex.a < 0.3) discard_fragment();
+                if (in.color.a < 0.1 && tex.a < 0.3) discard_fragment();
                 // Original 2012 grade (2.5 Teil C): the old flat
                 // 0.52 ambient x blue hemisphere washed the whole
                 // city blue-grey and killed texture contrast.
@@ -939,8 +974,14 @@ struct PlayableGameView: UIViewRepresentable {
                     uniforms.cameraPosition - in.world);
                 float3 halfDir = normalize(
                     normalize(uniforms.lightDirection) + viewDir0);
+                // No specular on alpha-test foliage/fences:
+                // their diffuse alpha is coverage, not the
+                // specular mask, and leaves glinted like foil.
+                float specMask = in.color.a < 0.5 &&
+                        in.color.a > 0.1 ? 1.0
+                    : in.color.a < 0.5 ? 0.0 : tex.a;
                 float spec = pow(max(dot(n, halfDir), 0.0), 42.0) *
-                    tex.a * 0.22 * shadowFactor *
+                    specMask * 0.22 * shadowFactor *
                     mix(1.0, 1.7, uniforms.night);
                 rgb += spec * mix(float3(1.0, 0.95, 0.85),
                                   float3(0.65, 0.8, 1.0),
@@ -1025,6 +1066,31 @@ struct PlayableGameView: UIViewRepresentable {
                 float2 uv = in.position.xy / uniforms.viewport;
                 float vignette = 1.0 - 0.20 * pow(length(uv - 0.5) * 1.35, 2.0);
                 rgb *= clamp(vignette, 0.55, 1.0);
+                // Water surfaces encode color.a = 0.25: real
+                // SRF_WATER diffuse plus animated fresnel so
+                // the harbour reads as water, not static
+                // ground. Opaque pass (no transparent sort),
+                // matching the original's mostly opaque look
+                // at glancing angles.
+                if (in.color.a > 0.1 && in.color.a < 0.5) {
+                    float3 viewDirW = normalize(
+                        uniforms.cameraPosition - in.world);
+                    float fresnelW = pow(1.0 - max(
+                        dot(geometricNormal, viewDirW), 0.0), 3.0);
+                    float ripple = 0.5 + 0.5 * sin(
+                        uniforms.time * 1.7 +
+                        in.world.x * 0.8 + in.world.z * 0.6) *
+                        sin(uniforms.time * 1.1 -
+                            in.world.z * 0.9);
+                    rgb = mix(rgb, mix(
+                        float3(0.03, 0.10, 0.13),
+                        float3(0.10, 0.22, 0.26),
+                        uniforms.night),
+                        0.35 + 0.45 * fresnelW);
+                    rgb += float3(0.10, 0.16, 0.18) *
+                        fresnelW * ripple *
+                        mix(1.0, 0.6, uniforms.night);
+                }
                 // Soft contact shadow discs encode alpha in
                 // color.a 0.5...0.9 (drawn last, blended, no
                 // depth write); everything else is opaque.
@@ -1258,13 +1324,13 @@ struct PlayableGameView: UIViewRepresentable {
                 return out;
             }
             // Inverse of this engine's projection: stored depth d
-            // satisfies d = ((far+near) - 2*far*near/eye)/(far-near)
-            // for eye distance along the view axis.
+            // Inverse of the Metal projection (perspective()):
+            // d = far*(eye-near)/((far-near)*eye).
             static float linearDepth(float d, float nearPlane,
                                      float farPlane) {
-                return 2.0 * farPlane * nearPlane / max(
-                    (farPlane + nearPlane) -
-                        d * (farPlane - nearPlane), 0.0001);
+                return farPlane * nearPlane / max(
+                    farPlane - d * (farPlane - nearPlane),
+                    0.0001);
             }
             // Half-res SSAO from the MSAA depth buffer (sample 0).
             // View position from depth + fov, normal from screen
@@ -1671,6 +1737,10 @@ struct PlayableGameView: UIViewRepresentable {
             }
             streamedTextureSlots = [:]
             freeTextureSlots = []
+            textureSlotBytes = [Int](
+                repeating: 0, count: metalTextures.count)
+            streamedTextureBytes = 0
+            entriesWithMissingTextures = []
             // Streamed texture slots were just wiped; resident
             // entries must decode again or their meshes keep a
             // dead diffuse slot forever.
@@ -1871,9 +1941,16 @@ struct PlayableGameView: UIViewRepresentable {
         {
             guard index >= 0, index < textureScores.count,
                   index < textureNames.count,
-                  textureScores[index] >= 65,
                   isDiffuseName(textureNames[index])
             else { return false }
+            // Score gate only for name-based picks. An
+            // id-matched diffuse is the mesh's own texture by
+            // construction; rejecting it for score 60-64 (the
+            // importer's own validated threshold is 60) left
+            // grey slabs where the real texture was resident.
+            if diffuseId == 0 && textureScores[index] < 65 {
+                return false
+            }
             // Index alone is not identity: pool churn / the
             // 576-slot initial cap can leave a mesh index
             // pointing at a procedural or foreign slot (red
@@ -2222,6 +2299,18 @@ struct PlayableGameView: UIViewRepresentable {
             catalogCounts = catalog.scenes.map {
                 Int32(clamping: $0.instanceCount)
             }
+            let baseNames = Set(catalog.scenes.map { $0.name }
+                .filter { !$0.hasSuffix("__NIGHT") &&
+                    !$0.hasSuffix("__FESTIVAL") })
+            catalogVariantFlags = catalog.scenes.map { scene in
+                for suffix in ["__NIGHT", "__FESTIVAL"]
+                where scene.name.hasSuffix(suffix) {
+                    let base = String(
+                        scene.name.dropLast(suffix.count))
+                    if baseNames.contains(base) { return 1 }
+                }
+                return 0
+            }
             catalogRefOffsets = [0]
             catalogRefIds = []
             for scene in catalog.scenes {
@@ -2263,7 +2352,8 @@ struct PlayableGameView: UIViewRepresentable {
             let resident = residentEntries.sorted().map {
                 Int32(clamping: $0)
             }
-            let active = catalogSceneEntries.withUnsafeBufferPointer { entriesPtr in
+            let active = catalogVariantFlags.withUnsafeBufferPointer { variantPtr in
+              catalogSceneEntries.withUnsafeBufferPointer { entriesPtr in
                 catalogBBoxes.withUnsafeBufferPointer { bboxPtr in
                     catalogCounts.withUnsafeBufferPointer { countsPtr in
                         catalogRefOffsets.withUnsafeBufferPointer { offsetsPtr in
@@ -2286,6 +2376,7 @@ struct PlayableGameView: UIViewRepresentable {
                                                                 meshEntriesPtr.baseAddress,
                                                                 Int32(catalogMeshIds.count),
                                                                 wasPtr.baseAddress,
+                                                                variantPtr.baseAddress,
                                                                 residentPtr.baseAddress,
                                                                 Int32(resident.count),
                                                                 gamePos.x, gamePos.y,
@@ -2305,6 +2396,7 @@ struct PlayableGameView: UIViewRepresentable {
                         }
                     }
                 }
+              }
             }
             guard active >= 0 else { return }
             if lod != catalogLod {
@@ -2424,6 +2516,44 @@ struct PlayableGameView: UIViewRepresentable {
             }
         }
 
+        /// Coalesced replan after streaming state changes
+        /// (drain finished, texture slot freed, ...).
+        private func scheduleStreamReplan() {
+            guard !streamDrainScheduled else { return }
+            streamDrainScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                [weak self] in
+                guard let self else { return }
+                self.streamDrainScheduled = false
+                self.replanStreaming(force: true)
+            }
+        }
+
+        /// A texture slot just freed: entries whose diffuse
+        /// could not enter the pool get their attempted mark
+        /// cleared and stream again on the next plan.
+        private func noteTextureSlotFreed() {
+            if !entriesWithMissingTextures.isEmpty {
+                for entry in entriesWithMissingTextures {
+                    attemptedWantedByEntry.removeValue(forKey: entry)
+                }
+                entriesWithMissingTextures = []
+            }
+            scheduleStreamReplan()
+        }
+
+        /// Normal-slot cache invalidation without wiping every
+        /// pairing on each streamed entry (that made rebuilds
+        /// rescan the whole texture name list per group).
+        /// evictedSlot >= 0 drops pairings pointing at it;
+        /// negative results always drop (a _N may have arrived).
+        private func invalidateNormalSlotCache(evictedSlot: Int = -1) {
+            normalSlotCache = normalSlotCache.filter {
+                $0.value >= 0 && $0.value != evictedSlot &&
+                $0.key != evictedSlot
+            }
+        }
+
         /// Merges one decoded entry: textures into the slot pool,
         /// meshes/scenes into residency. Main thread only.
         private func mergeStreamedEntry(
@@ -2444,6 +2574,7 @@ struct PlayableGameView: UIViewRepresentable {
                     .hasSuffix("_N") ? 1 : 0
                 return leftNormal < rightNormal
             }
+            var missingTexture = false
             for texture in orderedTextures
             where texture.resourceId != 0 &&
                 textureSlotByResourceId[texture.resourceId] == nil {
@@ -2451,7 +2582,19 @@ struct PlayableGameView: UIViewRepresentable {
                     textureSlotByResourceId[texture.resourceId] = slot
                     streamedTextureSlots[slot] = (
                         texture.resourceId, streamed.entryIndex)
+                } else if texture.width >= 4 && texture.height >= 4 &&
+                            texture.width <= 2048 &&
+                            texture.height <= 2048 {
+                    // Valid texture, pool full: retry when a
+                    // slot frees instead of marking attempted
+                    // and keeping the grey fallback forever.
+                    missingTexture = true
                 }
+            }
+            if missingTexture {
+                entriesWithMissingTextures.insert(streamed.entryIndex)
+            } else {
+                entriesWithMissingTextures.remove(streamed.entryIndex)
             }
             for var mesh in streamed.meshes {
                 let key = "\(mesh.archivePath)#\(mesh.entryIndex)#\(mesh.name)#\(mesh.resourceId)"
@@ -2474,7 +2617,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
             syncSceneLodFromCatalog()
             staticDirty = true
-            normalSlotCache = [:]
+            invalidateNormalSlotCache()
         }
 
         /// Evicts one far-away entry: its scenes, game meshes and
@@ -2501,7 +2644,15 @@ struct PlayableGameView: UIViewRepresentable {
             let evictedSlots = streamedTextureSlots.filter {
                 $0.value.entryIndex == entryIndex
             }
+            if !evictedSlots.isEmpty {
+                noteTextureSlotFreed()
+            }
             for (slot, info) in evictedSlots {
+                if slot < textureSlotBytes.count {
+                    streamedTextureBytes -= textureSlotBytes[slot]
+                    textureSlotBytes[slot] = 0
+                }
+                invalidateNormalSlotCache(evictedSlot: slot)
                 if let placeholder = makeSolidTexture(
                     red: 128, green: 128, blue: 128),
                    slot < metalTextures.count {
@@ -2521,7 +2672,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
             syncSceneLodFromCatalog()
             staticDirty = true
-            normalSlotCache = [:]
+            invalidateNormalSlotCache()
         }
 
         /// Recycles the least-recently-drawn streamed slot.
@@ -2563,6 +2714,11 @@ struct PlayableGameView: UIViewRepresentable {
             textureSlotByResourceId.removeValue(
                 forKey: info.resourceId)
             streamedTextureSlots.removeValue(forKey: slot)
+            if slot < textureSlotBytes.count {
+                streamedTextureBytes -= textureSlotBytes[slot]
+                textureSlotBytes[slot] = 0
+            }
+            invalidateNormalSlotCache(evictedSlot: slot)
             // diffuseSlot(for:) validates by resource id, so
             // meshes pointing at this recycled slot fall back
             // safely without an O(n) scan here.
@@ -2573,17 +2729,11 @@ struct PlayableGameView: UIViewRepresentable {
             if residentEntries.contains(info.entryIndex),
                !pendingEntries.contains(info.entryIndex) {
                 residentEntries.remove(info.entryIndex)
-                if !streamDrainScheduled {
-                    streamDrainScheduled = true
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.4) { [weak self] in
-                        guard let self else { return }
-                        self.streamDrainScheduled = false
-                        self.replanStreaming(force: true)
-                    }
-                }
             }
-            normalSlotCache = [:]
+            // The freed slot is reused immediately by the
+            // caller; entries waiting for a diffuse retry on
+            // the next plan (their attempted mark is cleared).
+            noteTextureSlotFreed()
             staticDirty = true
             return slot
         }
@@ -2600,6 +2750,25 @@ struct PlayableGameView: UIViewRepresentable {
             }
             let isNormal = preview.name.uppercased()
                 .hasSuffix("_N")
+            // Byte budget next to the slot-count cap: BC1
+            // ~0.5 B/px, BC3/BC7 ~1 B/px, RGBA 4 B/px, plus
+            // the mip chain. 1600 slots alone could exceed
+            // 1 GB with large BC3 maps; over budget the LRU
+            // slot is recycled, and a texture that still does
+            // not fit reports missing and retries when slots
+            // free (mergeStreamedEntry) instead of forcing
+            // memory pressure / jetsam.
+            let halfBytesPerPixel: Int
+            if let bc = preview.bcData, !bc.isEmpty {
+                halfBytesPerPixel = preview.bcFormat == 1 ? 1 : 2
+            } else if preview.bc7Data != nil {
+                halfBytesPerPixel = 2
+            } else {
+                halfBytesPerPixel = 8
+            }
+            let approxBytes = preview.width * preview.height *
+                halfBytesPerPixel / 2 * 4 / 3
+            let byteBudget = 640 * 1024 * 1024
             func install(_ slot: Int) -> Int {
                 metalTextures[slot] = uploaded.texture
                 textureNames[slot] = preview.name.uppercased()
@@ -2611,21 +2780,34 @@ struct PlayableGameView: UIViewRepresentable {
                     textureLastUsedFrame[slot] =
                         textureFrameCounter
                 }
+                while textureSlotBytes.count <= slot {
+                    textureSlotBytes.append(0)
+                }
+                streamedTextureBytes += approxBytes -
+                    textureSlotBytes[slot]
+                textureSlotBytes[slot] = approxBytes
                 return slot
             }
             if let slot = freeTextureSlots.popLast(),
                slot < metalTextures.count {
-                return install(slot)
+                if streamedTextureBytes + approxBytes <=
+                        byteBudget || isNormal {
+                    return install(slot)
+                }
+                freeTextureSlots.append(slot)
             }
             // BC-native textures cost 4-8x less GPU memory than
             // the old RGBA pool, so the cap can grow; beyond it
             // LRU recycling replaces first-come starvation.
-            if metalTextures.count < 1600 {
+            if metalTextures.count < 1600 &&
+                streamedTextureBytes + approxBytes <= byteBudget {
                 metalTextures.append(uploaded.texture)
                 textureNames.append(preview.name.uppercased())
                 textureScores.append(preview.validationScore)
                 textureResourceIds.append(preview.resourceId)
                 textureLastUsedFrame.append(textureFrameCounter)
+                textureSlotBytes.append(approxBytes)
+                streamedTextureBytes += approxBytes
                 return metalTextures.count - 1
             }
             if let slot = evictLeastRecentlyUsedTexture(
@@ -2981,19 +3163,53 @@ struct PlayableGameView: UIViewRepresentable {
         // MARK: - Real collision / ground (2.0.0)
 
         private func gridKey(_ x: Float, _ z: Float) -> Int {
-            let gx = Int(floor(x / 4)) + 4096
-            let gz = Int(floor(z / 4)) + 4096
+            // Clamp before Int(): a non-finite or far-out
+            // position must not trap the conversion.
+            let gx = Int(min(4000, max(-4000,
+                floor((x.isFinite ? x : 0) / 4)))) + 4096
+            let gz = Int(min(4000, max(-4000,
+                floor((z.isFinite ? z : 0) / 4)))) + 4096
             return gx * 16384 + gz
+        }
+
+        /// Grid cells overlapped by a capsule of `radius` at
+        /// (x, z): centre cell plus neighbours. Querying only
+        /// the centre cell missed walls whose footprint ends
+        /// across a cell boundary within the capsule radius
+        /// (walk-through at every 4 m grid line).
+        private func gridKeysAround(x: Float, z: Float,
+                                    radius: Float) -> [Int] {
+            var keys: [Int] = []
+            let reach = max(radius, 0.01)
+            for sampleX in [x - reach, x + reach] {
+                for sampleZ in [z - reach, z + reach] {
+                    let key = gridKey(sampleX, sampleZ)
+                    if !keys.contains(key) { keys.append(key) }
+                }
+            }
+            let centre = gridKey(x, z)
+            if !keys.contains(centre) { keys.append(centre) }
+            return keys
         }
 
         private func rebuildCollisionGrids() {
             triangleGrid = [:]; boxGrid = [:]; groundGrid = [:]
+            overflowTriangles = []
+            overflowBoxes = []
+            overflowGroundBoxes = []
             for (index, tri) in collisionTriangles.enumerated() {
                 let loX = min(tri.a.x, tri.b.x, tri.c.x)
                 let hiX = max(tri.a.x, tri.b.x, tri.c.x)
                 let loZ = min(tri.a.z, tri.b.z, tri.c.z)
                 let hiZ = max(tri.a.z, tri.b.z, tri.c.z)
-                guard hiX - loX < 40, hiZ - loZ < 40 else { continue }
+                guard loX.isFinite, hiX.isFinite,
+                      loZ.isFinite, hiZ.isFinite else { continue }
+                if hiX - loX >= 40 || hiZ - loZ >= 40 ||
+                    abs(loX) > 16000 || abs(hiX) > 16000 ||
+                    abs(loZ) > 16000 || abs(hiZ) > 16000 {
+                    overflowTriangles.append(index)
+                    continue
+                }
                 for gx in Int(floor(loX / 4))...Int(floor(hiX / 4)) {
                     for gz in Int(floor(loZ / 4))...Int(floor(hiZ / 4)) {
                         triangleGrid[(gx + 4096) * 16384 + gz + 4096,
@@ -3002,10 +3218,21 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
             func fill(_ boxes: [CollisionBox],
-                      into grid: inout [Int: [Int]]) {
+                      into grid: inout [Int: [Int]],
+                      overflow: inout [Int]) {
                 for (index, box) in boxes.enumerated() {
-                    guard box.max.x - box.min.x < 120,
-                          box.max.y - box.min.y < 120 else { continue }
+                    guard box.min.x.isFinite, box.max.x.isFinite,
+                          box.min.y.isFinite, box.max.y.isFinite
+                    else { continue }
+                    if box.max.x - box.min.x >= 120 ||
+                        box.max.y - box.min.y >= 120 ||
+                        abs(box.min.x) > 16000 ||
+                        abs(box.max.x) > 16000 ||
+                        abs(box.min.y) > 16000 ||
+                        abs(box.max.y) > 16000 {
+                        overflow.append(index)
+                        continue
+                    }
                     for gx in Int(floor(box.min.x / 4))...Int(floor(box.max.x / 4)) {
                         for gz in Int(floor(box.min.y / 4))...Int(floor(box.max.y / 4)) {
                             grid[(gx + 4096) * 16384 + gz + 4096,
@@ -3014,8 +3241,10 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                 }
             }
-            fill(collisionBoxes, into: &boxGrid)
-            fill(groundBoxes, into: &groundGrid)
+            fill(collisionBoxes, into: &boxGrid,
+                 overflow: &overflowBoxes)
+            fill(groundBoxes, into: &groundGrid,
+                 overflow: &overflowGroundBoxes)
         }
 
         /// Highest walkable surface under (x,z) from real scene
@@ -3025,11 +3254,21 @@ struct PlayableGameView: UIViewRepresentable {
         private func groundHeightAt(x: Float, z: Float,
                                     referenceY: Float) -> Float? {
             guard sceneActive else { return 0 }
-            let cacheKey = ((Int(floor(x)) + 8192) * 16384 +
-                            (Int(floor(z)) + 8192)) * 128 +
-                min(127, max(0, Int((referenceY + 32) * 2)))
+            guard x.isFinite, z.isFinite, referenceY.isFinite
+            else { return nil }
+            // Half-metre cells (1 m cells made crowd/Wei pop
+            // on slopes and kerbs) and a reference bucket that
+            // does not saturate at district heights. NaN in
+            // the cache is a negative entry: off-geometry
+            // queries used to rescan the grid every frame.
+            let cacheKey = ((Int(min(7000, max(-7000,
+                                floor(x * 2)))) + 8192) * 16384 +
+                            (Int(min(7000, max(-7000,
+                                floor(z * 2)))) + 8192)) * 1024 +
+                min(1023, max(0, Int(
+                    (min(255, max(-256, referenceY)) + 256) * 2)))
             if let cached = groundHeightCache[cacheKey] {
-                return cached
+                return cached.isNaN ? nil : cached
             }
             // Step-up is 0.45 m from the feet, never a ratchet:
             // the old reference=max(feet,lastGround-0.35) with a
@@ -3043,14 +3282,16 @@ struct PlayableGameView: UIViewRepresentable {
                     if best == nil || y > best! { best = y }
                 }
             }
-            for index in groundGrid[gridKey(x, z)] ?? [] {
+            for index in (groundGrid[gridKey(x, z)] ?? []) +
+                    overflowGroundBoxes {
                 let box = groundBoxes[index]
                 if x >= box.min.x && x <= box.max.x &&
                     z >= box.min.y && z <= box.max.y {
                     consider(box.top)
                 }
             }
-            for index in triangleGrid[gridKey(x, z)] ?? [] {
+            for index in (triangleGrid[gridKey(x, z)] ?? []) +
+                    overflowTriangles {
                 let tri = collisionTriangles[index]
                 guard tri.ground else { continue }
                 let a = tri.a, b = tri.b, c = tri.c
@@ -3071,12 +3312,10 @@ struct PlayableGameView: UIViewRepresentable {
                     consider(w0 * a.y + w1 * b.y + w2 * c.y)
                 }
             }
-            if let best {
-                if groundHeightCache.count > 4096 {
-                    groundHeightCache = [:]
-                }
-                groundHeightCache[cacheKey] = best
+            if groundHeightCache.count > 4096 {
+                groundHeightCache = [:]
             }
+            groundHeightCache[cacheKey] = best ?? .nan
             return best
         }
 
@@ -3089,10 +3328,23 @@ struct PlayableGameView: UIViewRepresentable {
             _ position: SIMD3<Float>, radius: Float) -> SIMD3<Float>
         {
             guard sceneActive else { return position }
+            guard position.x.isFinite, position.y.isFinite,
+                  position.z.isFinite, radius.isFinite,
+                  radius > 0 else { return position }
             var pos = position
             for _ in 0..<3 {
                 var moved = false
-                for index in boxGrid[gridKey(pos.x, pos.z)] ?? [] {
+                var seenBoxes = Set<Int>()
+                var boxIndices: [Int] = []
+                for key in gridKeysAround(x: pos.x, z: pos.z,
+                                          radius: radius) {
+                    for index in boxGrid[key] ?? []
+                    where seenBoxes.insert(index).inserted {
+                        boxIndices.append(index)
+                    }
+                }
+                boxIndices.append(contentsOf: overflowBoxes)
+                for index in boxIndices {
                     let box = collisionBoxes[index]
                     // Above the feet + step-up, or below the head:
                     // not a wall for this capsule.
@@ -3126,7 +3378,18 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                     moved = true
                 }
-                for index in triangleGrid[gridKey(pos.x, pos.z)] ?? [] {
+                var seenTriangles = Set<Int>()
+                var triangleIndices: [Int] = []
+                for key in gridKeysAround(x: pos.x, z: pos.z,
+                                          radius: radius) {
+                    for index in triangleGrid[key] ?? []
+                    where seenTriangles.insert(index).inserted {
+                        triangleIndices.append(index)
+                    }
+                }
+                triangleIndices.append(
+                    contentsOf: overflowTriangles)
+                for index in triangleIndices {
                     let tri = collisionTriangles[index]
                     guard tri.solid else { continue }
                     // Wide steep panels are canopy/awning/
@@ -3169,7 +3432,50 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                     let delta = p - closest
                     let dist = simd_length(delta)
-                    if dist < radius && dist > 0.0001 {
+                    // Inside the projected triangle the closest
+                    // edge point lies outward: pushing along
+                    // delta would push Wei further in. Exit
+                    // through the nearest edge instead.
+                    func cross2(_ u: SIMD2<Float>,
+                                _ v: SIMD2<Float>) -> Float {
+                        u.x * v.y - u.y * v.x
+                    }
+                    let sign0 = cross2(b - a, p - a)
+                    let sign1 = cross2(c - b, p - b)
+                    let sign2 = cross2(a - c, p - c)
+                    let inside = (sign0 >= 0 && sign1 >= 0 &&
+                                  sign2 >= 0) ||
+                        (sign0 <= 0 && sign1 <= 0 && sign2 <= 0)
+                    if inside {
+                        let edges: [(SIMD2<Float>, SIMD2<Float>)] =
+                            [(a, b), (b, c), (c, a)]
+                        var bestExit: SIMD2<Float>?
+                        var bestDist = Float.greatestFiniteMagnitude
+                        for (e0, e1) in edges {
+                            let edge = e1 - e0
+                            let edgeLength = simd_length(edge)
+                            guard edgeLength > 0.0001 else {
+                                continue
+                            }
+                            let normal = SIMD2<Float>(
+                                edge.y, -edge.x) / edgeLength
+                            let signed = simd_dot(p - e0, normal)
+                            let exitPoint = p +
+                                normal * ((signed >= 0 ? 1 : -1) *
+                                          radius - signed)
+                            let exitDist = simd_length(
+                                exitPoint - p)
+                            if exitDist < bestDist {
+                                bestDist = exitDist
+                                bestExit = exitPoint
+                            }
+                        }
+                        if let bestExit, bestDist < 2.0 {
+                            pos.x = bestExit.x
+                            pos.z = bestExit.y
+                            moved = true
+                        }
+                    } else if dist < radius && dist > 0.0001 {
                         let pushed = closest + delta / dist * radius
                         pos.x = pushed.x; pos.z = pushed.y
                         moved = true
@@ -3187,8 +3493,14 @@ struct PlayableGameView: UIViewRepresentable {
             radius: Float) -> SIMD3<Float>
         {
             var pos = start
+            guard delta.x.isFinite, delta.y.isFinite,
+                  start.x.isFinite, start.z.isFinite
+            else { return start }
             let distance = simd_length(delta)
-            let steps = max(1, Int(ceil(distance / 0.15)))
+            // Cap substeps: a teleport-sized delta must not
+            // turn into thousands of grid scans in one frame.
+            let steps = max(1, min(128,
+                Int(ceil(distance / 0.15))))
             for _ in 0..<steps {
                 pos.x += delta.x / Float(steps)
                 pos.z += delta.y / Float(steps)
@@ -3495,6 +3807,16 @@ struct PlayableGameView: UIViewRepresentable {
                 let gamePos = playerGamePosition()
                 if simd_length(gamePos - lastPlanGamePos) > 25 {
                     replanStreaming(force: false)
+                }
+                // Placed reach (340 m), sector near ring and
+                // collision triangles (55 m) are centred on
+                // the last rebuild position. Walking inside
+                // one active set changed no LOD tier, so no
+                // rebuild ever happened and Wei walked out of
+                // his collision/ground window.
+                if simd_length(gamePos -
+                        lastStaticRebuildGamePos) > 30 {
+                    staticDirty = true
                 }
             }
             carZ += dt * 11
@@ -4236,7 +4558,11 @@ struct PlayableGameView: UIViewRepresentable {
                         }
                     }
                 }
-                floorY = sampled ?? max(groundY, lastGroundY - 0.5)
+                // No geometry: fall to the street-level
+                // estimate. The old lastGroundY-0.5 fallback
+                // ratcheted an invisible floor down 0.5 m
+                // per frame over streaming holes.
+                floorY = sampled ?? groundY
             } else {
                 floorY = 0
             }
@@ -4244,6 +4570,12 @@ struct PlayableGameView: UIViewRepresentable {
                 floorY > player.y - 1.25 && floorY < player.y + 0.5 {
                 player.y = floorY
                 velocityY = 0
+            } else if grounded && velocityY <= 0 &&
+                        floorY < player.y - 1.25 {
+                // Walked off a ledge: grounded stayed true
+                // while falling (jump allowed mid-air,
+                // footsteps continued).
+                grounded = false
             }
             if player.y <= floorY + 0.02 {
                 player.y = floorY
@@ -4517,7 +4849,9 @@ struct PlayableGameView: UIViewRepresentable {
                 decodedFloatsKey = meshKey
             }
             let key = "\(mesh.archivePath)#\(mesh.entryIndex)#" +
-                "\(mesh.name)#\(mesh.resourceId)#\(mesh.vertexCount)"
+                "\(mesh.name)#\(mesh.resourceId)#\(mesh.materialId)#" +
+                "\(mesh.vertexCount)#\(mesh.indices.count)#" +
+                "\(mesh.vertexData.count)"
             if let cached = decodedFloatsCache[key] { return cached }
             var floats = [Float](repeating: 0,
                                   count: mesh.vertexData.count / 4)
@@ -5669,15 +6003,20 @@ struct PlayableGameView: UIViewRepresentable {
         /// culling per frame. Worst-case in-frustum load at the
         /// spawns is 0.8-1.3M tris, well inside M4 headroom.
         private func rebuildStaticBatches() {
+            // Guard BEFORE clearing: a transient empty mesh
+            // set used to wipe the city + collision and mark
+            // the rebuild done, leaving holes until the next
+            // unrelated dirty flag.
+            guard sceneActive, !realMeshes.isEmpty, let device
+            else { return }
             staticDirty = false
             lastStaticRebuildAt = elapsed
+            lastStaticRebuildGamePos = playerGamePosition()
             instanceDraws = []
             collisionBoxes = []
             groundBoxes = []
             collisionTriangles = []
             groundHeightCache = [:]
-            guard sceneActive, !realMeshes.isEmpty, let device
-            else { return }
             var meshesById: [UInt32: [RealMesh]] = [:]
             for mesh in realMeshes where mesh.resourceId != 0 {
                 meshesById[mesh.resourceId, default: []].append(mesh)
@@ -5692,10 +6031,15 @@ struct PlayableGameView: UIViewRepresentable {
                 var groundSurface: Bool
                 var solidSurface: Bool
                 var foliage: Bool
+                var radius: Float
+            }
+            struct PlacedDedupKey: Hashable {
+                var modelId: UInt32
+                var quantized: [Int32]
             }
             var placed: [Placed] = []
             var activeScenes = 0
-            var seenInstances = Set<String>()
+            var seenInstances = Set<PlacedDedupKey>()
             // Ground height estimate: histogram of instance
             // translation z within 60 m (offline-verified at all
             // district spawns; the mode is the street level).
@@ -5712,7 +6056,9 @@ struct PlayableGameView: UIViewRepresentable {
                     let dx = instance.matrix[12] - gamePos.x
                     let dy = instance.matrix[13] - gamePos.y
                     let distance = sqrt(dx * dx + dy * dy)
-                    if distance < 60 {
+                    if distance < 60,
+                       instance.matrix[14].isFinite,
+                       abs(instance.matrix[14]) < 1000 {
                         let bin = Int(instance.matrix[14].rounded())
                         groundBins[bin, default: 0] +=
                             1 / (1 + distance * 0.05)
@@ -5732,10 +6078,15 @@ struct PlayableGameView: UIViewRepresentable {
             // entry planner already excludes them, this covers
             // the extracted-cells path). Base + emissive signs
             // carry the night look.
-            let baseSceneNames = Set(allScenes.map { $0.name }.filter {
-                !$0.hasSuffix("__NIGHT") &&
-                !$0.hasSuffix("__FESTIVAL")
-            })
+            // Base names from the catalog as well as resident
+            // scenes: a variant whose base has not streamed
+            // into allScenes yet must still not double-place.
+            let baseSceneNames = Set(
+                (allScenes.map { $0.name } +
+                 catalog.scenes.map { $0.name }).filter {
+                    !$0.hasSuffix("__NIGHT") &&
+                    !$0.hasSuffix("__FESTIVAL")
+                })
             for (cellIndex, cell) in allScenes.enumerated() {
                 let lod: UInt8 = cellIndex < sceneLod.count
                     ? sceneLod[cellIndex] : 3
@@ -5778,6 +6129,10 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                     let center = (lo + hi) / 2
                     let extent = hi - lo
+                    guard center.x.isFinite, center.y.isFinite,
+                          center.z.isFinite, extent.x.isFinite,
+                          extent.y.isFinite, extent.z.isFinite
+                    else { continue }
                     let distance = simd_length(
                         SIMD2(center.x - gamePos.x, center.y - gamePos.y))
                     let reach = distance -
@@ -5819,10 +6174,16 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                     // Overlapping cells repeat some instances
                     // verbatim; draw each placement once.
-                    let dedupKey = "\(ref.modelId)|" +
-                        instance.matrix.map {
-                            String(Int(($0 * 50).rounded()))
-                        }.joined(separator: ",")
+                    // Hashable struct key instead of building a
+                    // 16-number string per instance per rebuild.
+                    let dedupKey = PlacedDedupKey(
+                        modelId: ref.modelId,
+                        quantized: instance.matrix.map {
+                            Int32(min(2_000_000_000, max(
+                                -2_000_000_000,
+                                (($0.isFinite ? $0 : 0) * 50)
+                                    .rounded())))
+                        })
                     guard seenInstances.insert(dedupKey).inserted
                     else { continue }
                     // Role classification (Wei-im-Baum fix):
@@ -5834,7 +6195,15 @@ struct PlayableGameView: UIViewRepresentable {
                         "TRUNK", "BRANCH", "BUSH", "IVY", "GRASS",
                         "FLOWER", "PLANT", "HEDGE"]
                         .contains { name.contains($0) }
-                    let nonSolid = foliage ||
+                    // Real water surfaces (SRF_WATER001,
+                    // WATERGROUND/WATERSURFACE in Game.big)
+                    // are neither ground nor wall: Wei must
+                    // not walk on the harbour. WATERFRONT
+                    // roads/geo deliberately do not match.
+                    let isWater = ["SRF_WATER", "WATERSURFACE",
+                                   "WATERGROUND", "WATERLEVEL"]
+                        .contains { name.contains($0) }
+                    let nonSolid = foliage || isWater ||
                         ["SGN_", "SIGN", "LAMP", "LIGHT",
                          "LANTERN", "DECAL", "BLOB", "WIRE",
                          "CABLE", "BANNER", "FLAG", "AWNING",
@@ -5846,7 +6215,7 @@ struct PlayableGameView: UIViewRepresentable {
                         "ASPHALT", "MARKETFLOOR", "GEO", "CELL_",
                         "TERRAIN", "LAWN"]
                         .contains { name.contains($0) }
-                    let groundSurface = !foliage &&
+                    let groundSurface = !foliage && !isWater &&
                         (isGeo || groundName ||
                          (extent.z < 0.55 &&
                           lo.z <= groundZ + 1.0 && !nonSolid))
@@ -5856,7 +6225,8 @@ struct PlayableGameView: UIViewRepresentable {
                         center: center,
                         groundSurface: groundSurface,
                         solidSurface: !nonSolid,
-                        foliage: foliage))
+                        foliage: foliage,
+                        radius: diag / 2))
                     // Real collision (2.0.0): every solid instance
                     // near the player, buildings included.
                     // Foliage/signs/lamps do not block; merged geo
@@ -5893,10 +6263,16 @@ struct PlayableGameView: UIViewRepresentable {
                 var texture: Int
                 var color: SIMD4<Float>
                 var items: [(sector: Int, distance: Float,
+                             slack: Float,
                              data: InstanceData)] = []
             }
             var groups: [String: Group] = [:]
             var totalTriangles = 0
+            // Triangle budget: instance-count cap alone let a
+            // stack of merged-geo cells exceed any frame
+            // budget. Placed is nearest-first, so the budget
+            // drops far silhouettes, never the street at Wei.
+            let triangleBudget = 2_400_000
             for item in placed {
                 let renderCenter = gameToRender(item.center)
                 let dx = renderCenter.x - player.x
@@ -5905,11 +6281,24 @@ struct PlayableGameView: UIViewRepresentable {
                 let sector = centerDistance < 35 ? -1
                     : Int((atan2(dz, dx) / (Float.pi / 4)).rounded())
                         & 7
+                let itemTriangles = item.meshes.reduce(0) {
+                    $0 + $1.indices.count / 3
+                }
+                if totalTriangles + itemTriangles >
+                        triangleBudget && item.distance > 60 {
+                    continue
+                }
+                totalTriangles += itemTriangles
+                let slack: Float = centerDistance > 1
+                    ? asin(min(1, item.radius / centerDistance))
+                    : .pi / 2
                 let model = instanceModel(matrix: item.instance.matrix)
                 for mesh in item.meshes {
-                    let key = "\(mesh.entryIndex)#\(mesh.name)#" +
-                        "\(mesh.materialId)#\(mesh.indices.count)#" +
+                    let key = "\(mesh.archivePath)#\(mesh.entryIndex)#" +
+                        "\(mesh.name)#\(mesh.materialId)#" +
+                        "\(mesh.vertexCount)#\(mesh.indices.count)#" +
                         "\(mesh.indices.first ?? 0)#" +
+                        "\(mesh.indices.last ?? 0)#" +
                         "\(mesh.diffuseTextureId)"
                     if groups[key] == nil {
                         let material = sceneMeshMaterial(mesh)
@@ -5923,10 +6312,10 @@ struct PlayableGameView: UIViewRepresentable {
                     let groupColor = groups[key]!.color
                     groups[key]?.items.append((
                         sector: sector, distance: item.distance,
+                        slack: slack,
                         data: InstanceData(
                             model: model,
                             color: groupColor)))
-                    totalTriangles += mesh.indices.count / 3
                 }
             }
             var instanceData: [InstanceData] = []
@@ -5949,12 +6338,15 @@ struct PlayableGameView: UIViewRepresentable {
                         last.count += 1
                         last.minDistance = min(
                             last.minDistance, item.distance)
+                        last.angularSlack = max(
+                            last.angularSlack, item.slack)
                         ranges[ranges.count - 1] = last
                     } else {
                         ranges.append(InstanceRange(
                             sector: item.sector,
                             start: instanceData.count, count: 1,
-                            minDistance: item.distance))
+                            minDistance: item.distance,
+                            angularSlack: item.slack))
                     }
                     instanceData.append(item.data)
                 }
@@ -6006,12 +6398,31 @@ struct PlayableGameView: UIViewRepresentable {
                         }
                         i += 3
                         guard corners.count == 3 else { continue }
-                        let center = (corners[0] + corners[1] +
-                            corners[2]) / 3
-                        if abs(center.x - player.x) > 55 ||
-                            abs(center.z - player.z) > 55 ||
-                            center.y < player.y - 6 ||
-                            center.y > player.y + 8 { continue }
+                        // BBox overlap with the collision
+                        // window, not centre distance: a large
+                        // merged-geo ground triangle covering
+                        // Wei has its centre far away and was
+                        // dropped, leaving a ground hole.
+                        let triLo = SIMD3<Float>(
+                            min(corners[0].x, corners[1].x,
+                                corners[2].x),
+                            min(corners[0].y, corners[1].y,
+                                corners[2].y),
+                            min(corners[0].z, corners[1].z,
+                                corners[2].z))
+                        let triHi = SIMD3<Float>(
+                            max(corners[0].x, corners[1].x,
+                                corners[2].x),
+                            max(corners[0].y, corners[1].y,
+                                corners[2].y),
+                            max(corners[0].z, corners[1].z,
+                                corners[2].z))
+                        if triHi.x < player.x - 55 ||
+                            triLo.x > player.x + 55 ||
+                            triHi.z < player.z - 55 ||
+                            triLo.z > player.z + 55 ||
+                            triHi.y < player.y - 6 ||
+                            triLo.y > player.y + 8 { continue }
                         // Trunk/root triangles near street
                         // level still block (narrow-filtered in
                         // resolveCollisions); canopy above
@@ -6155,10 +6566,22 @@ struct PlayableGameView: UIViewRepresentable {
             let tint: Float = isSign ? 1.9
                 : isGround ? (mapped ? 1.30 : 1.25)
                 : mapped ? 1.15 : 0.98
-            let alphaTest: Float = ["FOL_", "LEAV", "IVY", "CHAINLINK",
-                "FENCE", "GRASS", "PALM", "BARBWIRE", "FLOWERBED"]
+            // Instance colour alpha encodes the material
+            // class for the fragment shader: 0 = alpha-test
+            // (foliage/fence), 0.25 = water surface, 1 =
+            // opaque. Water is the real SRF_WATER diffuse /
+            // WATERGROUND geo, shaded with animated fresnel
+            // in the shader instead of as static ground.
+            let isWater = ["SRF_WATER", "WATERSURFACE",
+                           "WATERGROUND", "WATERLEVEL"]
                 .contains { texName.contains($0) ||
-                    upperName.contains($0) } ? 0 : 1
+                    upperName.contains($0) }
+            let alphaTest: Float = isWater ? 0.25
+                : ["FOL_", "LEAV", "IVY", "CHAINLINK",
+                   "FENCE", "GRASS", "PALM", "BARBWIRE",
+                   "FLOWERBED"]
+                    .contains { texName.contains($0) ||
+                        upperName.contains($0) } ? 0 : 1
             return (textureIndex, tint, alphaTest)
         }
 
@@ -6172,19 +6595,30 @@ struct PlayableGameView: UIViewRepresentable {
             if let cached = instancedMeshCache[key] { return cached }
             guard let device, mesh.vertexCount > 0,
                   mesh.indices.count >= 3 else { return nil }
+            // Out-of-range indices read garbage GPU memory
+            // (streaks/lines across the city); reject the
+            // submesh instead of drawing undefined geometry.
+            guard mesh.indices.allSatisfy({
+                Int($0) < mesh.vertexCount
+            }) else { return nil }
             let floats = decodedFloats(mesh)
             guard floats.count >= mesh.vertexCount * 8 else { return nil }
+            func finite(_ value: Float, _ fallback: Float) -> Float {
+                value.isFinite ? value : fallback
+            }
             var vertices: [Vertex] = []
             vertices.reserveCapacity(mesh.vertexCount)
             for vertex in 0..<mesh.vertexCount {
                 let base = vertex * 8
                 vertices.append(Vertex(
-                    px: floats[base], py: floats[base + 1],
-                    pz: floats[base + 2],
-                    nx: floats[base + 5], ny: floats[base + 6],
-                    nz: floats[base + 7],
-                    u: floats[base + 3],
-                    v: floats[base + 4], // v=0 top, no flip (2.3.0)
+                    px: finite(floats[base], 0),
+                    py: finite(floats[base + 1], 0),
+                    pz: finite(floats[base + 2], 0),
+                    nx: finite(floats[base + 5], 0),
+                    ny: finite(floats[base + 6], 1),
+                    nz: finite(floats[base + 7], 0),
+                    u: finite(floats[base + 3], 0),
+                    v: finite(floats[base + 4], 0),
                     r: 1, g: 1, b: 1, a: 1))
             }
             guard let vertexBuffer = device.makeBuffer(
@@ -6698,10 +7132,15 @@ struct PlayableGameView: UIViewRepresentable {
                   let descriptor = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable
             else { return }
-            _ = semaphore.wait(timeout: .now() + 0.1)
+            // A timed-out wait means all 3 vertex buffers are
+            // still in flight; overwriting one corrupts the
+            // frame on screen (streaks). Skip this frame.
+            guard semaphore.wait(timeout: .now() + 0.1) ==
+                    .success else { return }
             let now = CACurrentMediaTime()
-            let dt = lastTime == 0 ? Float(1.0 / 60.0)
-                : Float(min(max(now - lastTime, 0.001), 0.05))
+            let rawDt = lastTime == 0 ? 1.0 / 60.0
+                : min(max(now - lastTime, 0.001), 1.0)
+            let dt = Float(min(rawDt, 0.05))
             lastTime = now
             if !input.isPaused {
                 update(dt: dt)
@@ -6709,7 +7148,10 @@ struct PlayableGameView: UIViewRepresentable {
 
             frameCount += 1
             textureFrameCounter += 1
-            fpsAccumulator += Double(dt)
+            // Governor sees the real frame time, not the
+            // gameplay-clamped dt (a 100 ms frame used to
+            // report as 50 ms / 20 FPS floor).
+            fpsAccumulator += rawDt
             if frameCount >= 30 {
                 let fps = Double(frameCount) / max(fpsAccumulator, 0.001)
                 frameCount = 0
@@ -6804,22 +7246,27 @@ struct PlayableGameView: UIViewRepresentable {
             // already contain the target are ignored so Wei
             // standing close to a prop cannot collapse the camera.
             var allowedDistance = cameraDistanceSmooth
-            if sceneActive && !collisionBoxes.isEmpty {
+            if sceneActive && (!collisionBoxes.isEmpty ||
+                    !groundBoxes.isEmpty) {
                 let steps = max(1, Int(cameraDistanceSmooth / 0.35))
                 for step in 1...steps {
                     let distance = min(cameraDistanceSmooth,
                                        Float(step) * 0.35)
                     let point = target + orbitDirection * distance
                     var blocked = false
-                    for index in boxGrid[gridKey(point.x, point.z)]
-                        ?? [] {
-                        let box = collisionBoxes[index]
+                    // Collision boxes plus geo/ground boxes:
+                    // merged building shells live in the
+                    // latter, so the camera used to orbit
+                    // straight through buildings.
+                    func boxBlocks(_ box: CollisionBox) -> Bool {
                         guard point.x >= box.min.x - 0.25,
                               point.x <= box.max.x + 0.25,
                               point.z >= box.min.y - 0.25,
                               point.z <= box.max.y + 0.25,
                               point.y > box.bottom,
-                              point.y < box.top else { continue }
+                              point.y < box.top else {
+                            return false
+                        }
                         let targetInside =
                             target.x >= box.min.x &&
                             target.x <= box.max.x &&
@@ -6827,7 +7274,34 @@ struct PlayableGameView: UIViewRepresentable {
                             target.z <= box.max.y &&
                             target.y > box.bottom &&
                             target.y < box.top
-                        if !targetInside { blocked = true; break }
+                        return !targetInside
+                    }
+                    let cellKey = gridKey(point.x, point.z)
+                    for index in boxGrid[cellKey] ?? []
+                    where boxBlocks(collisionBoxes[index]) {
+                        blocked = true
+                        break
+                    }
+                    if !blocked {
+                        for index in groundGrid[cellKey] ?? []
+                        where boxBlocks(groundBoxes[index]) {
+                            blocked = true
+                            break
+                        }
+                    }
+                    if !blocked {
+                        for index in overflowBoxes
+                        where boxBlocks(collisionBoxes[index]) {
+                            blocked = true
+                            break
+                        }
+                    }
+                    if !blocked {
+                        for index in overflowGroundBoxes
+                        where boxBlocks(groundBoxes[index]) {
+                            blocked = true
+                            break
+                        }
                     }
                     if blocked {
                         allowedDistance = max(0.7, distance - 0.45)
@@ -7071,20 +7545,29 @@ struct PlayableGameView: UIViewRepresentable {
                 // near ring always drawn. Camera forward in
                 // render xz is -(sin yaw, cos yaw).
                 let forwardAngle = atan2(-cos(yaw), -sin(yaw))
-                func sectorVisible(_ sector: Int) -> Bool {
-                    if sector < 0 { return true }
-                    var diff = Float(sector) * Float.pi / 4 -
+                // Horizontal half-FOV from the actual
+                // projection, plus the sector half-width and
+                // the widest instance's angular radius in the
+                // range. The fixed 72-degree centre test
+                // culled wide geo/buildings at screen edges
+                // and was wrong in portrait.
+                let halfFov = atan(tan(fovY * 0.5) * aspect)
+                func sectorVisible(_ range: InstanceRange)
+                    -> Bool {
+                    if range.sector < 0 { return true }
+                    var diff = Float(range.sector) * Float.pi / 4 -
                         forwardAngle
                     while diff > Float.pi { diff -= 2 * Float.pi }
                     while diff < -Float.pi { diff += 2 * Float.pi }
-                    return abs(diff) < 1.26 // ~72 degrees
+                    return abs(diff) < halfFov + Float.pi / 8 +
+                        range.angularSlack
                 }
                 encoder.setRenderPipelineState(instancedPipeline)
                 encoder.setVertexBuffer(
                     instanceBuffer, offset: 0, index: 2)
                 for draw in instanceDraws {
                     let ranges = draw.ranges.filter {
-                        sectorVisible($0.sector)
+                        sectorVisible($0)
                     }
                     guard !ranges.isEmpty else { continue }
                     touchTextureSlot(draw.texture)
@@ -7184,12 +7667,16 @@ struct PlayableGameView: UIViewRepresentable {
         {
             let yScale = 1 / tan(fovY * 0.5)
             let xScale = yScale / aspect
-            let zRange = far - near
+            // Metal clip space is z in [0, 1], not OpenGL
+            // [-1, 1]: the old matrix clipped everything
+            // closer than ~2*near (camera near walls / Wei's
+            // head) and wasted half the depth range.
+            let zScale = far / (near - far)
             return simd_float4x4(columns: (
                 SIMD4<Float>(xScale, 0, 0, 0),
                 SIMD4<Float>(0, yScale, 0, 0),
-                SIMD4<Float>(0, 0, -(far + near) / zRange, -1),
-                SIMD4<Float>(0, 0, -2 * far * near / zRange, 0)))
+                SIMD4<Float>(0, 0, zScale, -1),
+                SIMD4<Float>(0, 0, near * zScale, 0)))
         }
 
         private func lookAt(

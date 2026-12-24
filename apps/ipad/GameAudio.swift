@@ -62,6 +62,84 @@ private func sdieAudioCueMinInterval(_ cue: Int32) -> Float
 private func sdieAudioEngineEvent(
     _ vehicleClass: UnsafePointer<CChar>?) -> UnsafePointer<CChar>?
 
+// Teil C bridges: HIRC lifecycle/stop actions, long-form music/
+// ambient catalog, categories, 3D gain/pan, stereo downmix and
+// NIS dialogue cue timing (all verified in core host tests).
+@_silgen_name("sdie_hirc_destroy")
+private func sdieHircDestroy(_ index: UnsafeMutableRawPointer?)
+
+@_silgen_name("sdie_hirc_event_action_types")
+private func sdieHircEventActionTypes(
+    _ index: UnsafeMutableRawPointer?, _ name: UnsafePointer<CChar>?,
+    _ outTypes: UnsafeMutablePointer<UInt8>?, _ maxOut: Int32) -> Int32
+
+@_silgen_name("sdie_audio_longform_event")
+private func sdieAudioLongformEvent(_ kind: Int32) -> UnsafePointer<CChar>?
+
+@_silgen_name("sdie_audio_longform_stop_event")
+private func sdieAudioLongformStopEvent(
+    _ kind: Int32) -> UnsafePointer<CChar>?
+
+@_silgen_name("sdie_audio_longform_category")
+private func sdieAudioLongformCategory(_ kind: Int32) -> Int32
+
+@_silgen_name("sdie_audio_cue_category")
+private func sdieAudioCueCategory(_ cue: Int32) -> Int32
+
+@_silgen_name("sdie_audio_spatial")
+private func sdieAudioSpatial(
+    _ listenerPos: UnsafePointer<Float>?,
+    _ listenerForward: UnsafePointer<Float>?,
+    _ sourcePos: UnsafePointer<Float>?,
+    _ minDistance: Float, _ maxDistance: Float,
+    _ out: UnsafeMutablePointer<Float>?)
+
+@_silgen_name("sdie_audio_downmix_stereo")
+private func sdieAudioDownmixStereo(
+    _ interleaved: UnsafePointer<Float>?, _ frames: Int,
+    _ channels: UInt32,
+    _ outStereo: UnsafeMutablePointer<Float>?) -> Int
+
+@_silgen_name("sdie_wem_cue_times")
+private func sdieWemCueTimes(
+    _ wem: UnsafePointer<UInt8>?, _ size: Int,
+    _ outSeconds: UnsafeMutablePointer<Float>?, _ maxOut: Int32) -> Int32
+
+@_silgen_name("sdie_wem_cue_label")
+private func sdieWemCueLabel(
+    _ wem: UnsafePointer<UInt8>?, _ size: Int,
+    _ cueIndex: Int32) -> UnsafePointer<CChar>?
+
+/// Original audio option categories (german_Front-End:
+/// MUSIK-/DIALOG-/SPEZIALEFFEKT-/RADIO-LAUTSTAERKE). Raw values
+/// match sdie::AudioCategory. Master is an engine addition; the
+/// original has no master slider.
+enum GameAudioCategory: Int32 {
+    case music = 0
+    case dialogue
+    case sfx
+    case radio
+}
+
+/// Long-form music/ambient kinds. Raw values match
+/// sdie::LongFormAudio; every event name was verified against
+/// the real SFX.pck HIRC index. Radio has no verified start
+/// event (mus_radio_station_%d is a switch name), so it stays
+/// silent instead of inventing a sound.
+enum GameLongFormAudio: Int32 {
+    case menuMusic = 0
+    case pauseMusic
+    case loadingLoop
+    case scoreA
+    case scoreB
+    case scoreC
+    case scoreD
+    case scoreE
+    case cityAmbient
+    case wind
+    case radio
+}
+
 /// Gameplay sound cues (2.5.0). Raw values match the C++ catalog;
 /// every event was verified against the real SFX.pck banks and a
 /// cue that does not resolve at runtime is a graceful no-op.
@@ -87,6 +165,28 @@ final class GameAudioPlayer: ObservableObject {
     /// ContentView owns it as a StateObject and attaches the folder.
     static let shared = GameAudioPlayer()
     @Published var status = "Audio: noch nicht geladen"
+    // Persisted audio settings (original categories + master).
+    @Published var masterVolume: Float = 1 {
+        didSet { persistSettings(); applyCategoryVolumes() }
+    }
+    @Published var musicVolume: Float = 1 {
+        didSet { persistSettings(); applyCategoryVolumes() }
+    }
+    @Published var dialogueVolume: Float = 1 {
+        didSet { persistSettings(); applyCategoryVolumes() }
+    }
+    @Published var sfxVolume: Float = 1 {
+        didSet { persistSettings(); applyCategoryVolumes() }
+    }
+    @Published var radioVolume: Float = 1 {
+        didSet { persistSettings(); applyCategoryVolumes() }
+    }
+    /// Current NIS dialogue cue (speaker line label + index),
+    /// driven by the real WEM cue sample positions. The German
+    /// subtitle text mapping (cue -> german_NIS key) is still
+    /// open, so no subtitle text is invented here.
+    @Published var dialogueCueLabel = ""
+    @Published var dialogueCueIndex = -1
     private let engine = AVAudioEngine()
     private let musicNode = AVAudioPlayerNode()
     private let sfxNode = AVAudioPlayerNode()
@@ -100,28 +200,112 @@ final class GameAudioPlayer: ObservableObject {
     private var hircLoadedForFolder: URL?
     private var bankOffsets: [UInt32: UInt32] = [:]
     private var eventSeed: UInt32 = 1
-    private var bufferCache: [UInt32: AVAudioPCMBuffer] = [:]
+    // Cache key includes stream type + bank: the same media id
+    // can exist embedded in several banks with different bodies
+    // (Teil C root cause for wrong-variant sounds).
+    private var bufferCache: [String: AVAudioPCMBuffer] = [:]
+    private var nodeEventName: [ObjectIdentifier: String] = [:]
+    private var nodeCategory: [ObjectIdentifier: GameAudioCategory] = [:]
+    private var nodeBaseVolume: [ObjectIdentifier: Float] = [:]
+    private let dialogueNode = AVAudioPlayerNode()
+    private var dialogueCueWork: [DispatchWorkItem] = []
+    private var musicDucked = false
     // Pool so layered event sounds (blend/actor-mixer children, gun
     // shot + tail, ...) play simultaneously instead of queueing.
     private let eventNodes = (0..<8).map { _ in AVAudioPlayerNode() }
     private var nextEventNode = 0
     // Vehicle engine blend loop (2.5.0): one layer of the verified
     // play_<class>_engine event, looped, pitch/volume follow speed.
-    private let engineNode = AVAudioPlayerNode()
-    private let enginePitch = AVAudioUnitTimePitch()
+    // Engine blend layers: the verified play_<class>_engine
+    // event resolves to 5-15 layered loops; all of them loop
+    // (capped at the pool size), each through its own pitch
+    // unit, instead of the old single-layer loop.
+    private let engineLayers: [(node: AVAudioPlayerNode,
+                                pitch: AVAudioUnitTimePitch)] =
+        (0..<8).map { _ in (AVAudioPlayerNode(),
+                            AVAudioUnitTimePitch()) }
     private var engineRunning = false
     private var engineSpeed: Float = -1
     private var lastCueAt: [Int32: Date] = [:]
 
-    // Verified offline against the user's files: stereo music stream in
-    // SFX.pck, Wei voice line in English(US).pck, mono SFX stream.
-    private let musicId: UInt32 = 2180253
-    private let voiceId: UInt32 = 100753
-    private let sfxId: UInt32 = 129282
+    init() {
+        let defaults = UserDefaults.standard
+        func stored(_ key: String) -> Float {
+            defaults.object(forKey: key) == nil
+                ? 1 : defaults.float(forKey: key)
+        }
+        masterVolume = stored("sd.audio.master")
+        musicVolume = stored("sd.audio.music")
+        dialogueVolume = stored("sd.audio.dialogue")
+        sfxVolume = stored("sd.audio.sfx")
+        radioVolume = stored("sd.audio.radio")
+        // Phone call / Siri interruption: pause the engine and
+        // resume afterwards instead of staying silent forever.
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] notification in
+            guard let self,
+                  let raw = notification.userInfo?[
+                    AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(
+                    rawValue: raw) else { return }
+            Task { @MainActor in
+                if type == .began {
+                    self.engine.pause()
+                } else if self.started {
+                    try? AVAudioSession.sharedInstance()
+                        .setActive(true)
+                    try? self.engine.start()
+                }
+            }
+        }
+    }
+
+    private func persistSettings() {
+        let defaults = UserDefaults.standard
+        defaults.set(masterVolume, forKey: "sd.audio.master")
+        defaults.set(musicVolume, forKey: "sd.audio.music")
+        defaults.set(dialogueVolume, forKey: "sd.audio.dialogue")
+        defaults.set(sfxVolume, forKey: "sd.audio.sfx")
+        defaults.set(radioVolume, forKey: "sd.audio.radio")
+    }
+
+    func gain(for category: GameAudioCategory) -> Float {
+        let categoryGain: Float
+        switch category {
+        case .music: categoryGain = musicVolume
+        case .dialogue: categoryGain = dialogueVolume
+        case .sfx: categoryGain = sfxVolume
+        case .radio: categoryGain = radioVolume
+        }
+        return min(1, max(0, masterVolume)) *
+            min(1, max(0, categoryGain))
+    }
+
+    private func applyCategoryVolumes() {
+        for node in eventNodes + [musicNode, sfxNode, dialogueNode] {
+            let key = ObjectIdentifier(node)
+            guard let category = nodeCategory[key] else { continue }
+            var volume = (nodeBaseVolume[key] ?? 1) *
+                gain(for: category)
+            if node === musicNode && musicDucked { volume *= 0.35 }
+            node.volume = volume
+        }
+        for layer in engineLayers {
+            layer.node.volume = engineBaseVolume *
+                gain(for: .sfx)
+        }
+    }
+    private var engineBaseVolume: Float = 0.35
 
     func attach(folderURL: URL?) {
         guard let folderURL, self.folderURL != folderURL else { return }
+        stopAll()
         self.folderURL = folderURL
+        // Destroy the old HIRC index instead of leaking it on
+        // every folder change (Teil C).
+        if let hircIndex { sdieHircDestroy(hircIndex) }
         hircIndex = nil
         hircLoadedForFolder = nil
         bankOffsets.removeAll()
@@ -144,11 +328,16 @@ final class GameAudioPlayer: ObservableObject {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: nil)
         }
-        engine.attach(engineNode)
-        engine.attach(enginePitch)
-        engine.connect(engineNode, to: enginePitch, format: nil)
-        engine.connect(enginePitch, to: engine.mainMixerNode,
+        engine.attach(dialogueNode)
+        engine.connect(dialogueNode, to: engine.mainMixerNode,
                        format: nil)
+        for layer in engineLayers {
+            engine.attach(layer.node)
+            engine.attach(layer.pitch)
+            engine.connect(layer.node, to: layer.pitch, format: nil)
+            engine.connect(layer.pitch, to: engine.mainMixerNode,
+                           format: nil)
+        }
         }
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback,
@@ -222,19 +411,27 @@ final class GameAudioPlayer: ObservableObject {
             return nil
         }
         defer { sdieAudioFree(samples) }
-        let useChannels = min(Int(channels), 2)
+        // Always stereo via the core downmix: NIS dialogue is
+        // 6ch/5.1 and the voice sits in the centre channel,
+        // which the old first-two-channels copy dropped.
         guard let format = AVAudioFormat(
                 standardFormatWithSampleRate: Double(rate),
-                channels: AVAudioChannelCount(useChannels)),
+                channels: 2),
               let buffer = AVAudioPCMBuffer(
                 pcmFormat: format,
-                frameCapacity: AVAudioFrameCount(frames)) else { return nil }
+                frameCapacity: AVAudioFrameCount(frames)),
+              let left = buffer.floatChannelData?[0],
+              let right = buffer.floatChannelData?[1] else { return nil }
         buffer.frameLength = AVAudioFrameCount(frames)
-        for channel in 0..<useChannels {
-            guard let dst = buffer.floatChannelData?[channel] else { continue }
-            for frame in 0..<frames {
-                dst[frame] = samples[frame * Int(channels) + channel]
-            }
+        var interleaved = [Float](repeating: 0, count: frames * 2)
+        let written = interleaved.withUnsafeMutableBufferPointer { out in
+            sdieAudioDownmixStereo(samples, frames, channels,
+                                   out.baseAddress)
+        }
+        guard written == frames else { return nil }
+        for frame in 0..<frames {
+            left[frame] = interleaved[frame * 2]
+            right[frame] = interleaved[frame * 2 + 1]
         }
         return buffer
     }
@@ -366,6 +563,7 @@ final class GameAudioPlayer: ObservableObject {
             }
         }
         guard added > 0 else {
+            sdieHircDestroy(index)
             status = "Audio: HIRC-Index leer"
             return false
         }
@@ -388,7 +586,8 @@ final class GameAudioPlayer: ObservableObject {
                                      mediaSize: UInt32)
         -> AVAudioPCMBuffer?
     {
-        if let cached = bufferCache[mediaId] { return cached }
+        let cacheKey = "\(streamType)-\(bankId)-\(mediaId)"
+        if let cached = bufferCache[cacheKey] { return cached }
         let buffer: AVAudioPCMBuffer?
         if streamType == 0 {
             guard let bankOffset = bankOffsets[bankId],
@@ -407,7 +606,7 @@ final class GameAudioPlayer: ObservableObject {
         }
         if let buffer {
             if bufferCache.count > 128 { bufferCache.removeAll() }
-            bufferCache[mediaId] = buffer
+            bufferCache[cacheKey] = buffer
         }
         return buffer
     }
@@ -418,12 +617,36 @@ final class GameAudioPlayer: ObservableObject {
     /// per call, layered children play simultaneously. Events without
     /// a Play action (stop_*, set_state_*) produce no sound here.
     func playEvent(named name: String) {
-        _ = playEvent(named: name, maxSounds: 16, volume: 1)
+        _ = playEvent(named: name, maxSounds: 16, volume: 1,
+                      category: .sfx, pan: 0, loops: false,
+                      dedicatedNode: nil)
+    }
+
+    /// Stops every node currently playing an event whose name
+    /// ends with the given suffix (stop_mus_score stops
+    /// Play_mus_score_a..e, Stop_mus_fe_lic stops
+    /// PLAY_MUS_FE_LIC). Returns how many nodes stopped.
+    @discardableResult
+    func stopEvents(matchingSuffix suffix: String) -> Int {
+        let needle = suffix.lowercased()
+        var stopped = 0
+        for node in eventNodes + [musicNode, sfxNode] {
+            let key = ObjectIdentifier(node)
+            guard let event = nodeEventName[key],
+                  event.lowercased().hasSuffix(needle) else { continue }
+            node.stop()
+            nodeEventName.removeValue(forKey: key)
+            stopped += 1
+        }
+        return stopped
     }
 
     @discardableResult
     private func playEvent(named name: String, maxSounds: Int,
-                           volume: Float) -> Bool {
+                           volume: Float,
+                           category: GameAudioCategory,
+                           pan: Float, loops: Bool,
+                           dedicatedNode: AVAudioPlayerNode?) -> Bool {
         guard ensureEngine(), loadHircEvents(), let hircIndex else {
             return false
         }
@@ -440,6 +663,22 @@ final class GameAudioPlayer: ObservableObject {
                                      &offsets, &sizes, Int32(capacity))
         }
         guard count > 0 else {
+            // Honour Stop actions (action type 1): stop_mus_*
+            // events resolve to no media but must stop playback.
+            var actionTypes = [UInt8](repeating: 0, count: 8)
+            let actionCount = name.withCString { cName in
+                sdieHircEventActionTypes(hircIndex, cName,
+                                         &actionTypes, 8)
+            }
+            if actionCount > 0 &&
+                actionTypes.prefix(Int(min(actionCount, 8)))
+                    .contains(1) {
+                let suffix = name.lowercased()
+                    .replacingOccurrences(of: "stop_", with: "")
+                let stopped = stopEvents(matchingSuffix: suffix)
+                status = "Audio: Stop-Event \(name) (\(stopped) gestoppt)"
+                return stopped > 0
+            }
             status = "Audio: Event \(name) ohne Sound"
             return false
         }
@@ -449,10 +688,27 @@ final class GameAudioPlayer: ObservableObject {
                     mediaId: mediaIds[i], streamType: streamTypes[i],
                     bankId: bankIds[i], offsetInBank: offsets[i],
                     mediaSize: sizes[i]) else { continue }
-            let node = eventNodes[nextEventNode % eventNodes.count]
-            nextEventNode += 1
-            node.volume = volume
-            guard schedule(buffer, on: node) else { continue }
+            let node: AVAudioPlayerNode
+            if let dedicatedNode, i == 0 {
+                node = dedicatedNode
+            } else {
+                node = eventNodes[nextEventNode % eventNodes.count]
+                nextEventNode += 1
+            }
+            // Stop before reuse: scheduling on a playing node
+            // queues the buffer after the current sound, which
+            // made rapid cues play late/duplicated (Teil C).
+            node.stop()
+            let key = ObjectIdentifier(node)
+            nodeEventName[key] = name
+            nodeCategory[key] = category
+            nodeBaseVolume[key] = volume
+            node.volume = volume * gain(for: category) *
+                (node === musicNode && musicDucked ? 0.35 : 1)
+            node.pan = min(1, max(-1, pan))
+            guard schedule(buffer, on: node, loops: loops) else {
+                continue
+            }
             node.play()
             played += 1
         }
@@ -476,8 +732,272 @@ final class GameAudioPlayer: ObservableObject {
         }
         guard let event = sdieAudioCueEvent(cue.rawValue) else { return }
         lastCueAt[cue.rawValue] = now
+        let category = GameAudioCategory(
+            rawValue: sdieAudioCueCategory(cue.rawValue)) ?? .sfx
         _ = playEvent(named: String(cString: event), maxSounds: 4,
-                      volume: volume)
+                      volume: volume, category: category, pan: 0,
+                      loops: false, dedicatedNode: nil)
+    }
+
+    /// 3D cue: distance gain + equal-power pan from core
+    /// (engine curve; original Wwise attenuation/RTPC curves
+    /// are not decoded yet). Positions are game space
+    /// (x east, y north, z up) or any consistent ground plane.
+    func playCue(_ cue: GameAudioCue,
+                 listenerPosition: SIMD3<Float>,
+                 listenerForward: SIMD3<Float>,
+                 sourcePosition: SIMD3<Float>,
+                 minDistance: Float = 2, maxDistance: Float = 60) {
+        var listener = [listenerPosition.x, listenerPosition.y,
+                        listenerPosition.z]
+        var forward = [listenerForward.x, listenerForward.y,
+                       listenerForward.z]
+        var source = [sourcePosition.x, sourcePosition.y,
+                      sourcePosition.z]
+        var out = [Float](repeating: 0, count: 4)
+        sdieAudioSpatial(&listener, &forward, &source,
+                         minDistance, maxDistance, &out)
+        guard out[0] > 0.001 else { return }
+        let now = Date()
+        let interval = sdieAudioCueMinInterval(cue.rawValue)
+        if interval > 0, let last = lastCueAt[cue.rawValue],
+           now.timeIntervalSince(last) < Double(interval) {
+            return
+        }
+        guard let event = sdieAudioCueEvent(cue.rawValue) else {
+            return
+        }
+        lastCueAt[cue.rawValue] = now
+        _ = playEvent(named: String(cString: event), maxSounds: 4,
+                      volume: out[0], category: .sfx, pan: out[1],
+                      loops: false, dedicatedNode: nil)
+    }
+
+    // MARK: - Long-form music / ambient / radio (Teil C)
+
+    /// Starts a verified long-form event looped (menu music,
+    /// pause music, loading loop, score, city ambient, wind).
+    /// Radio returns false: no verified start event exists in
+    /// the banks, so nothing is invented.
+    @discardableResult
+    func playLongForm(_ kind: GameLongFormAudio) -> Bool {
+        guard let event = sdieAudioLongformEvent(kind.rawValue) else {
+            status = "Audio: Radio-Event nicht verifiziert (offen)"
+            return false
+        }
+        let category = GameAudioCategory(
+            rawValue: sdieAudioLongformCategory(kind.rawValue)) ?? .sfx
+        let dedicated = category == .music ? musicNode : nil
+        return playEvent(named: String(cString: event),
+                         maxSounds: 8, volume: 1, category: category,
+                         pan: 0, loops: true,
+                         dedicatedNode: dedicated)
+    }
+
+    func stopLongForm(_ kind: GameLongFormAudio) {
+        if let stop = sdieAudioLongformStopEvent(kind.rawValue) {
+            _ = playEvent(named: String(cString: stop),
+                          maxSounds: 1, volume: 1, category: .music,
+                          pan: 0, loops: false, dedicatedNode: nil)
+        }
+        if let event = sdieAudioLongformEvent(kind.rawValue) {
+            _ = stopEvents(matchingSuffix: String(cString: event))
+        }
+    }
+
+    func startMenuMusic() { _ = playLongForm(.menuMusic) }
+    func stopMenuMusic() { stopLongForm(.menuMusic) }
+    func startCityAmbient() { _ = playLongForm(.cityAmbient) }
+    func stopCityAmbient() { stopLongForm(.cityAmbient) }
+    /// Vehicle radio: settings exist, playback stays off until
+    /// the station switch event is decoded from the banks.
+    @discardableResult
+    func startRadio() -> Bool { playLongForm(.radio) }
+    func stopRadio() { stopLongForm(.radio) }
+
+    // MARK: - NIS dialogue stream + cue sync (Teil C)
+
+    /// Plays a real NIS dialogue stream (6ch/32kHz in SFX.pck,
+    /// downmixed with centre channel) and reports each spoken
+    /// line at its exact WEM cue sample position. Decoding runs
+    /// off the main actor (a 110 s stream must not freeze the
+    /// menu); cue callbacks land on the main actor.
+    func playDialogueStream(
+        streamId: UInt32,
+        onCue: ((Int, String) -> Void)? = nil) {
+        guard ensureEngine(), let folderURL else { return }
+        stopDialogue()
+        status = "Audio: Dialog wird geladen …"
+        DispatchQueue.global(qos: .userInitiated).async {
+            [weak self] in
+            guard let self else { return }
+            let decoded = Self.decodeStream(
+                folderURL: folderURL, pckName: "sfx.pck",
+                streamId: streamId)
+            DispatchQueue.main.async {
+                guard let decoded else {
+                    self.status = "Audio: Dialog-Stream nicht gefunden"
+                    return
+                }
+                self.dialogueNode.stop()
+                let key = ObjectIdentifier(self.dialogueNode)
+                self.nodeCategory[key] = .dialogue
+                self.nodeBaseVolume[key] = 1
+                self.dialogueNode.volume = self.gain(for: .dialogue)
+                self.dialogueNode.pan = 0
+                guard self.schedule(decoded.buffer,
+                                    on: self.dialogueNode) else {
+                    self.status = "Audio: Dialog nicht abspielbar"
+                    return
+                }
+                // Duck music under dialogue, restore after.
+                self.musicDucked = true
+                self.applyCategoryVolumes()
+                self.dialogueNode.play()
+                self.status =
+                    "Audio: Dialog läuft (\(decoded.cues.count) Cues)"
+                for (index, cue) in decoded.cues.enumerated() {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.dialogueCueIndex = index
+                        self.dialogueCueLabel = cue.label
+                        onCue?(index, cue.label)
+                    }
+                    self.dialogueCueWork.append(work)
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + Double(cue.seconds),
+                        execute: work)
+                }
+                let duration = Double(decoded.buffer.frameLength) /
+                    decoded.buffer.format.sampleRate
+                let finish = DispatchWorkItem { [weak self] in
+                    self?.musicDucked = false
+                    self?.applyCategoryVolumes()
+                    self?.dialogueCueIndex = -1
+                    self?.dialogueCueLabel = ""
+                }
+                self.dialogueCueWork.append(finish)
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + duration, execute: finish)
+            }
+        }
+    }
+
+    func stopDialogue() {
+        for work in dialogueCueWork { work.cancel() }
+        dialogueCueWork.removeAll()
+        dialogueNode.stop()
+        dialogueCueIndex = -1
+        dialogueCueLabel = ""
+        if musicDucked {
+            musicDucked = false
+            applyCategoryVolumes()
+        }
+    }
+
+    private struct DecodedStream {
+        let buffer: AVAudioPCMBuffer
+        let cues: [(seconds: Float, label: String)]
+    }
+
+    /// Pure background decode (no shared mutable state).
+    private nonisolated static func decodeStream(
+        folderURL: URL, pckName: String,
+        streamId: UInt32) -> DecodedStream? {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: folderURL, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        var pck: URL?
+        for case let url as URL in enumerator
+        where url.lastPathComponent.lowercased() == pckName {
+            pck = url
+            break
+        }
+        guard let pck,
+              let handle = try? FileHandle(forReadingFrom: pck) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(
+                upToCount: 8 * 1024 * 1024),
+              !header.isEmpty else { return nil }
+        var offset: UInt32 = 0
+        var size: UInt32 = 0
+        let found = header.withUnsafeBytes { raw in
+            sdieWwisePckFind(
+                raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                raw.count, streamId, &offset, &size)
+        }
+        guard found == 1, size > 0, size < 64 * 1024 * 1024 else {
+            return nil
+        }
+        try? handle.seek(toOffset: UInt64(offset))
+        guard let wem = try? handle.read(upToCount: Int(size)),
+              wem.count == Int(size) else { return nil }
+        // Cue times + speaker labels from the WEM cue chunk.
+        var cues: [(seconds: Float, label: String)] = []
+        var times = [Float](repeating: 0, count: 256)
+        let cueCount = wem.withUnsafeBytes { raw in
+            sdieWemCueTimes(
+                raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                raw.count, &times, 256)
+        }
+        if cueCount > 0 {
+            for index in 0..<min(Int(cueCount), 256) {
+                let label = wem.withUnsafeBytes { raw -> String in
+                    guard let pointer = sdieWemCueLabel(
+                        raw.baseAddress?
+                            .assumingMemoryBound(to: UInt8.self),
+                        raw.count, Int32(index)) else { return "" }
+                    return String(cString: pointer)
+                }
+                cues.append((times[index], label))
+            }
+        }
+        guard let buffer = decodeWemBuffer(wem) else { return nil }
+        return DecodedStream(buffer: buffer, cues: cues)
+    }
+
+    private nonisolated static func decodeWemBuffer(
+        _ wem: Data) -> AVAudioPCMBuffer? {
+        var samples: UnsafeMutablePointer<Float>?
+        var frames = 0
+        var channels: UInt32 = 0
+        var rate: UInt32 = 0
+        let ok = wem.withUnsafeBytes { raw in
+            sdieWwiseDecodeWem(
+                raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                raw.count, &samples, &frames, &channels, &rate)
+        }
+        guard ok == 1, let samples, frames > 0,
+              frames < 200_000_000, channels > 0, channels <= 8,
+              rate >= 8000, rate <= 192000 else { return nil }
+        defer { sdieAudioFree(samples) }
+        guard let format = AVAudioFormat(
+                standardFormatWithSampleRate: Double(rate),
+                channels: 2),
+              let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(frames)),
+              let left = buffer.floatChannelData?[0],
+              let right = buffer.floatChannelData?[1] else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        var interleaved = [Float](repeating: 0, count: frames * 2)
+        let written = interleaved.withUnsafeMutableBufferPointer {
+            out in
+            sdieAudioDownmixStereo(samples, frames, channels,
+                                   out.baseAddress)
+        }
+        guard written == frames else { return nil }
+        for frame in 0..<frames {
+            left[frame] = interleaved[frame * 2]
+            right[frame] = interleaved[frame * 2 + 1]
+        }
+        return buffer
     }
 
     func playUiAccept() { playCue(.uiAccept) }
@@ -514,24 +1034,37 @@ final class GameAudioPlayer: ObservableObject {
                                      &mediaIds, &streamTypes, &bankIds,
                                      &offsets, &sizes, Int32(capacity))
         }
-        guard count > 0,
-              let buffer = bufferForEventSound(
-                mediaId: mediaIds[0], streamType: streamTypes[0],
-                bankId: bankIds[0], offsetInBank: offsets[0],
-                mediaSize: sizes[0]) else {
+        guard count > 0 else {
             status = "Audio: Motor-Event \(name) ohne Sound"
             return
         }
-        engineNode.stop()
-        guard schedule(buffer, on: engineNode, loops: true) else {
+        // Loop every blend layer (capped at the pool), each at
+        // reduced volume so the stack does not clip. The
+        // original crossfades layers by RPM via RTPC curves
+        // that are not decoded yet; pitch/volume follow speed.
+        var startedLayers = 0
+        for layer in engineLayers { layer.node.stop() }
+        for i in 0..<min(Int(count), engineLayers.count) {
+            guard let buffer = bufferForEventSound(
+                    mediaId: mediaIds[i], streamType: streamTypes[i],
+                    bankId: bankIds[i], offsetInBank: offsets[i],
+                    mediaSize: sizes[i]) else { continue }
+            let layer = engineLayers[startedLayers]
+            guard schedule(buffer, on: layer.node, loops: true)
+            else { continue }
+            layer.pitch.rate = 0.8
+            layer.node.volume = engineBaseVolume *
+                gain(for: .sfx) / Float(max(1, min(Int(count), 4)))
+            layer.node.play()
+            startedLayers += 1
+        }
+        guard startedLayers > 0 else {
+            status = "Audio: Motor-Event \(name) nicht dekodierbar"
             return
         }
-        engineNode.volume = 0.35
-        enginePitch.rate = 0.8
-        engineNode.play()
         engineRunning = true
         engineSpeed = -1
-        status = "Audio: Motor läuft (\(name))"
+        status = "Audio: Motor läuft (\(name), \(startedLayers) Layer)"
     }
 
     func updateEngine(speedMetersPerSecond speed: Float) {
@@ -540,12 +1073,15 @@ final class GameAudioPlayer: ObservableObject {
         }
         engineSpeed = speed
         let t = min(abs(speed) / 28, 1)
-        enginePitch.rate = 0.8 + t * 1.1
-        engineNode.volume = 0.35 + t * 0.4
+        engineBaseVolume = 0.35 + t * 0.4
+        for layer in engineLayers {
+            layer.pitch.rate = 0.8 + t * 1.1
+        }
+        applyCategoryVolumes()
     }
 
     func stopEngineLoop() {
-        engineNode.stop()
+        for layer in engineLayers { layer.node.stop() }
         engineRunning = false
         engineSpeed = -1
     }
@@ -580,42 +1116,17 @@ final class GameAudioPlayer: ObservableObject {
         }
     }
 
-    func playMusic() {
-        guard ensureEngine(),
-              let buffer = decode(pckName: "sfx.pck", streamId: musicId)
-        else { return }
-        musicNode.stop()
-        guard schedule(buffer, on: musicNode, loops: true) else {
-            return
-        }
-        musicNode.volume = 0.5
-        musicNode.play()
-        status = "Audio: echte Spielmusik läuft"
-    }
-
-    func playVoice() {
-        guard ensureEngine(),
-              let buffer = decode(pckName: "english(us).pck",
-                                  streamId: voiceId) else { return }
-        guard schedule(buffer, on: sfxNode) else { return }
-        sfxNode.play()
-        status = "Audio: echte Wei-Stimme"
-    }
-
-    func playSfx() {
-        guard ensureEngine(),
-              let buffer = decode(pckName: "sfx.pck", streamId: sfxId)
-        else { return }
-        guard schedule(buffer, on: sfxNode) else { return }
-        sfxNode.play()
-        status = "Audio: echter SFX-Sound"
-    }
+    /// Menu music = the verified PLAY_MUS_FE_LIC event (the old
+    /// fixed media-id demo stream is gone).
+    func playMusic() { startMenuMusic() }
 
     func stopAll() {
         musicNode.stop()
         sfxNode.stop()
+        stopDialogue()
         stopEngineLoop()
         for node in eventNodes { node.stop() }
+        nodeEventName.removeAll()
         status = "Audio: gestoppt"
     }
 }

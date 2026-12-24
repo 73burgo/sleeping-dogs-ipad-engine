@@ -612,6 +612,34 @@ bool validateChain() {
                 return false;
             }
         }
+        // Script steps (Teil C): validateChain used to ignore
+        // them entirely, so a bad objective/scene index or a
+        // zero radius would only fail at runtime on the device.
+        std::size_t stepCount = 0;
+        const ScriptStep* steps = scriptSteps(mission.id, stepCount);
+        if (steps == nullptr || stepCount == 0) {
+            return false;
+        }
+        int lastObjective = -1;
+        for (std::size_t st = 0; st < stepCount; ++st) {
+            const ScriptStep& step = steps[st];
+            if (step.objectiveIndex < 0 ||
+                static_cast<std::size_t>(step.objectiveIndex) >=
+                    mission.objectiveCount ||
+                step.objectiveIndex < lastObjective ||
+                step.sceneIndex < -1 ||
+                step.sceneIndex >=
+                    static_cast<int>(mission.sceneCount) ||
+                !(step.markerRadius > 0.0F) ||
+                step.markerRadius > 500.0F ||
+                step.targetCount < 1 || step.targetCount > 100 ||
+                !std::isfinite(step.marker[0]) ||
+                !std::isfinite(step.marker[1]) ||
+                !std::isfinite(step.marker[2])) {
+                return false;
+            }
+            lastObjective = step.objectiveIndex;
+        }
     }
     return true;
 }
@@ -859,7 +887,13 @@ bool serializeSave(const SaveState& save, std::uint8_t* out,
     putF32(out, 48, save.playerPos[2]);
     putF32(out, 52, save.playSeconds);
     putU32(out, 56, checksum(out, 56));
-    return true;
+    // v2: intro-chain mask in the formerly reserved tail. The
+    // checksum covers bytes 0..55 exactly as in v1, so a v1
+    // reader still parses the shared fields.
+    putU32(out, 60, save.introCompletedMask & kIntroAllDone);
+    // Never write a blob deserializeSave would reject.
+    SaveState roundtrip;
+    return deserializeSave(out, kSaveStateBytes, roundtrip);
 }
 
 bool deserializeSave(const std::uint8_t* data, std::size_t size,
@@ -871,7 +905,19 @@ bool deserializeSave(const std::uint8_t* data, std::size_t size,
     }
     SaveState save;
     save.version = getU32(data, 4);
-    if (save.version != 1) {
+    if (save.version != 1 && save.version != 2) {
+        return false;
+    }
+    save.introCompletedMask =
+        save.version == 2 ? (getU32(data, 60) & kIntroAllDone) : 0;
+    // Intro bits must be a prefix of STARTER -> WTHK -> GU; a
+    // mask with GU done but WTHK open is corrupt, not a state
+    // the real dependency graph can produce.
+    if (save.introCompletedMask != 0 &&
+        save.introCompletedMask != kIntroStarterDone &&
+        save.introCompletedMask !=
+            (kIntroStarterDone | kIntroWthkDone) &&
+        save.introCompletedMask != kIntroAllDone) {
         return false;
     }
     std::size_t missionCount = 0;
@@ -894,14 +940,51 @@ bool deserializeSave(const std::uint8_t* data, std::size_t size,
     save.playSeconds = getF32(data, 52);
     if (save.activeMission < -1 ||
         save.activeMission >= static_cast<std::int32_t>(missionCount) ||
-        save.activeStep < 0 || save.activeStep > 64 ||
-        save.activeCounter < 0 || save.cashHkd < 0 ||
-        save.triadXp < 0 || save.copXp < 0 || save.faceXp < 0 ||
-        !std::isfinite(save.playerPos[0]) ||
+        save.activeStep < 0 || save.activeCounter < 0 ||
+        save.cashHkd < 0 || save.triadXp < 0 || save.copXp < 0 ||
+        save.faceXp < 0 || !std::isfinite(save.playerPos[0]) ||
         !std::isfinite(save.playerPos[1]) ||
         !std::isfinite(save.playerPos[2]) ||
-        !std::isfinite(save.playSeconds) || save.playSeconds < 0.0F) {
+        std::abs(save.playerPos[0]) > 20000.0F ||
+        std::abs(save.playerPos[1]) > 20000.0F ||
+        std::abs(save.playerPos[2]) > 2000.0F ||
+        !std::isfinite(save.playSeconds) || save.playSeconds < 0.0F ||
+        save.playSeconds > 3600.0F * 24.0F * 365.0F) {
         return false;
+    }
+    // Active mission must be a real, unfinished step of a real
+    // mission (Teil C: activeStep <= 64 used to accept steps
+    // past the end, which then soft-locked advanceObjective).
+    if (save.activeMission >= 0) {
+        if ((save.completedMask &
+             (1U << static_cast<unsigned>(save.activeMission))) != 0) {
+            return false;
+        }
+        std::size_t count = 0;
+        const Mission* all = missions(count);
+        std::size_t stepCount = 0;
+        const ScriptStep* steps =
+            scriptSteps(all[save.activeMission].id, stepCount);
+        if (steps == nullptr ||
+            static_cast<std::size_t>(save.activeStep) >= stepCount ||
+            save.activeCounter >= steps[save.activeStep].targetCount) {
+            return false;
+        }
+    } else if (save.activeStep != 0 || save.activeCounter != 0) {
+        return false;
+    }
+    // A completed mission's in-set prerequisites must also be
+    // completed; otherwise the mask cannot come from real play.
+    {
+        std::size_t count = 0;
+        const Mission* all = missions(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if ((save.completedMask & (1U << i)) != 0 &&
+                (save.completedMask & all[i].prerequisiteMask) !=
+                    all[i].prerequisiteMask) {
+                return false;
+            }
+        }
     }
     out = save;
     return true;
@@ -920,12 +1003,20 @@ bool isAvailable(const SaveState& save, int missionIndex) {
     }
     // Real dependency graph (Global.big metagame XML): a mission
     // unlocks when its in-set prerequisites are completed.
-    // External prerequisites (missions not in this table, e.g.
-    // M_GU before Vendor Extortion, M_MB before Club Bam Bam)
-    // are documented in Mission::externalPrerequisites and are
-    // not enforced until those missions are added.
-    return (save.completedMask & all[missionIndex].prerequisiteMask) ==
-           all[missionIndex].prerequisiteMask;
+    if ((save.completedMask & all[missionIndex].prerequisiteMask) !=
+        all[missionIndex].prerequisiteMask) {
+        return false;
+    }
+    // Vendor Extortion additionally requires the real opening
+    // chain M_STARTER -> M_WTHK -> M_GU (Teil C; before this a
+    // new game unlocked M_VE immediately and the app skipped
+    // the intro). Other external prerequisites (M_MB, M_CK1..3)
+    // stay documented-only until those missions are playable.
+    if (std::strcmp(all[missionIndex].gamesliceId, "M_VE") == 0 &&
+        (save.introCompletedMask & kIntroAllDone) != kIntroAllDone) {
+        return false;
+    }
+    return true;
 }
 
 MissionState missionState(const SaveState& save, int missionIndex) {
@@ -957,6 +1048,82 @@ bool startMission(const SaveState& save, int missionIndex,
     return true;
 }
 
+bool startMission(SaveState& save, int missionIndex,
+                  MissionProgress& progress) {
+    if (save.activeMission >= 0 &&
+        save.activeMission != missionIndex) {
+        return false; // one active story mission at a time
+    }
+    if (!startMission(static_cast<const SaveState&>(save),
+                      missionIndex, progress)) {
+        return false;
+    }
+    save.activeMission = missionIndex;
+    save.activeStep = 0;
+    save.activeCounter = 0;
+    return true;
+}
+
+bool failMission(SaveState& save, MissionProgress& progress) {
+    if (progress.state != MissionState::Active ||
+        progress.missionIndex < 0) {
+        return false;
+    }
+    progress.state = MissionState::Failed;
+    progress.counter = 0;
+    if (save.activeMission == progress.missionIndex) {
+        save.activeMission = -1;
+        save.activeStep = 0;
+        save.activeCounter = 0;
+    }
+    return true;
+}
+
+const Mission* nextAvailableMission(const SaveState& save) {
+    std::size_t count = 0;
+    const Mission* all = missions(count);
+    const Mission* best = nullptr;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!isAvailable(save, static_cast<int>(i))) continue;
+        if (best == nullptr || all[i].chainRank < best->chainRank) {
+            best = &all[i];
+        }
+    }
+    return best;
+}
+
+bool currentObjective(const MissionProgress& progress,
+                      std::uint32_t& outLocKey,
+                      const char*& outLocTable) {
+    outLocKey = 0;
+    outLocTable = nullptr;
+    if (progress.state != MissionState::Active ||
+        progress.missionIndex < 0) {
+        return false;
+    }
+    std::size_t count = 0;
+    const Mission* all = missions(count);
+    if (static_cast<std::size_t>(progress.missionIndex) >= count) {
+        return false;
+    }
+    const Mission& mission = all[progress.missionIndex];
+    std::size_t stepCount = 0;
+    const ScriptStep* steps = scriptSteps(mission.id, stepCount);
+    if (steps == nullptr || progress.stepIndex < 0 ||
+        static_cast<std::size_t>(progress.stepIndex) >= stepCount) {
+        return false;
+    }
+    const int objectiveIndex = steps[progress.stepIndex].objectiveIndex;
+    if (objectiveIndex < 0 ||
+        static_cast<std::size_t>(objectiveIndex) >=
+            mission.objectiveCount) {
+        return false;
+    }
+    outLocKey = mission.objectives[objectiveIndex].locKey;
+    outLocTable = mission.objectives[objectiveIndex].locTable;
+    return outLocKey != 0;
+}
+
 AdvanceResult advanceObjective(SaveState& save,
                                MissionProgress& progress,
                                const ObjectiveEvent& event) {
@@ -976,12 +1143,31 @@ AdvanceResult advanceObjective(SaveState& save,
         static_cast<std::size_t>(progress.stepIndex) >= stepCount) {
         return AdvanceResult::Ignored;
     }
+    // Never pay a reward twice for a mission the save already
+    // marks completed (stale/fabricated progress object).
+    if ((save.completedMask &
+         (1U << static_cast<unsigned>(progress.missionIndex))) != 0) {
+        progress.state = MissionState::Completed;
+        return AdvanceResult::Ignored;
+    }
     const ScriptStep& step = steps[progress.stepIndex];
     if (event.kind != step.kind) {
         return AdvanceResult::Ignored;
     }
+    const auto insideMarker = [&]() {
+        const float dx = event.playerPos[0] - step.marker[0];
+        const float dy = event.playerPos[1] - step.marker[1];
+        return std::isfinite(dx) && std::isfinite(dy) &&
+               std::sqrt(dx * dx + dy * dy) <= step.markerRadius;
+    };
     if (step.kind == ObjectiveKind::Defeat) {
-        progress.counter += std::max(0, event.amount);
+        // KOs only count in the fight area around the marker.
+        if (!insideMarker()) {
+            return AdvanceResult::Ignored;
+        }
+        const int amount = std::max(0, std::min(event.amount, 1000));
+        progress.counter =
+            std::min(step.targetCount, progress.counter + amount);
         if (progress.counter < step.targetCount) {
             if (save.activeMission == progress.missionIndex) {
                 save.activeCounter = progress.counter;
@@ -992,13 +1178,14 @@ AdvanceResult advanceObjective(SaveState& save,
                step.kind == ObjectiveKind::Talk ||
                step.kind == ObjectiveKind::Collect ||
                step.kind == ObjectiveKind::Photo) {
-        const float dx = event.playerPos[0] - step.marker[0];
-        const float dy = event.playerPos[1] - step.marker[1];
-        if (std::sqrt(dx * dx + dy * dy) > step.markerRadius) {
+        if (!insideMarker()) {
             return AdvanceResult::Ignored;
         }
+    } else if (!event.succeeded) {
+        // Chase / Escape / Race failure event: step stays active
+        // (failMission is the caller's explicit decision).
+        return AdvanceResult::Ignored;
     }
-    // Chase / Escape / Race: matching event means gameplay success.
     progress.counter = 0;
     ++progress.stepIndex;
     if (static_cast<std::size_t>(progress.stepIndex) < stepCount) {
@@ -1012,10 +1199,17 @@ AdvanceResult advanceObjective(SaveState& save,
     save.completedMask |=
         1U << static_cast<unsigned>(progress.missionIndex);
     const Reward reward = rewardFor(mission.id);
-    save.cashHkd += reward.cashHkd;
-    save.triadXp += reward.triadXp;
-    save.copXp += reward.copXp;
-    save.faceXp += reward.faceXp;
+    const auto addSaturating = [](std::int32_t& field, int delta) {
+        const std::int64_t sum =
+            static_cast<std::int64_t>(field) + delta;
+        field = static_cast<std::int32_t>(
+            std::max<std::int64_t>(0, std::min<std::int64_t>(
+                                          sum, 2000000000LL)));
+    };
+    addSaturating(save.cashHkd, reward.cashHkd);
+    addSaturating(save.triadXp, reward.triadXp);
+    addSaturating(save.copXp, reward.copXp);
+    addSaturating(save.faceXp, reward.faceXp);
     if (save.activeMission == progress.missionIndex) {
         save.activeMission = -1;
         save.activeStep = 0;
@@ -1174,6 +1368,166 @@ int sdie_story_reward(int missionIndex, int* out) {
     out[2] = reward.copXp;
     out[3] = reward.faceXp;
     return 1;
+}
+
+int sdie_story_chain_rank(int missionIndex) {
+    std::size_t count = 0;
+    const sdie::story::Mission* all = sdie::story::missions(count);
+    if (missionIndex < 0 ||
+        static_cast<std::size_t>(missionIndex) >= count) {
+        return -1;
+    }
+    return all[missionIndex].chainRank;
+}
+
+const char* sdie_story_gameslice_id(int missionIndex) {
+    std::size_t count = 0;
+    const sdie::story::Mission* all = sdie::story::missions(count);
+    if (missionIndex < 0 ||
+        static_cast<std::size_t>(missionIndex) >= count) {
+        return nullptr;
+    }
+    return all[missionIndex].gamesliceId;
+}
+
+std::uint32_t sdie_story_title_key(int missionIndex) {
+    std::size_t count = 0;
+    const sdie::story::Mission* all = sdie::story::missions(count);
+    if (missionIndex < 0 ||
+        static_cast<std::size_t>(missionIndex) >= count) {
+        return 0;
+    }
+    return all[missionIndex].titleKey;
+}
+
+std::uint32_t sdie_story_prerequisite_mask(int missionIndex) {
+    std::size_t count = 0;
+    const sdie::story::Mission* all = sdie::story::missions(count);
+    if (missionIndex < 0 ||
+        static_cast<std::size_t>(missionIndex) >= count) {
+        return 0;
+    }
+    return all[missionIndex].prerequisiteMask;
+}
+
+std::uint32_t sdie_story_step_objective_key(int missionIndex,
+                                            int stepIndex) {
+    std::size_t count = 0;
+    const sdie::story::Mission* all = sdie::story::missions(count);
+    if (missionIndex < 0 ||
+        static_cast<std::size_t>(missionIndex) >= count) {
+        return 0;
+    }
+    const sdie::story::Mission& mission = all[missionIndex];
+    std::size_t stepCount = 0;
+    const sdie::story::ScriptStep* steps =
+        sdie::story::scriptSteps(mission.id, stepCount);
+    if (steps == nullptr || stepIndex < 0 ||
+        static_cast<std::size_t>(stepIndex) >= stepCount) {
+        return 0;
+    }
+    const int objectiveIndex = steps[stepIndex].objectiveIndex;
+    if (objectiveIndex < 0 ||
+        static_cast<std::size_t>(objectiveIndex) >=
+            mission.objectiveCount) {
+        return 0;
+    }
+    return mission.objectives[objectiveIndex].locKey;
+}
+
+const char* sdie_story_step_objective_table(int missionIndex,
+                                            int stepIndex) {
+    std::size_t count = 0;
+    const sdie::story::Mission* all = sdie::story::missions(count);
+    if (missionIndex < 0 ||
+        static_cast<std::size_t>(missionIndex) >= count) {
+        return nullptr;
+    }
+    const sdie::story::Mission& mission = all[missionIndex];
+    std::size_t stepCount = 0;
+    const sdie::story::ScriptStep* steps =
+        sdie::story::scriptSteps(mission.id, stepCount);
+    if (steps == nullptr || stepIndex < 0 ||
+        static_cast<std::size_t>(stepIndex) >= stepCount) {
+        return nullptr;
+    }
+    const int objectiveIndex = steps[stepIndex].objectiveIndex;
+    if (objectiveIndex < 0 ||
+        static_cast<std::size_t>(objectiveIndex) >=
+            mission.objectiveCount) {
+        return nullptr;
+    }
+    return mission.objectives[objectiveIndex].locTable;
+}
+
+int sdie_story_save_new(std::uint8_t* out, int capacity) {
+    if (out == nullptr || capacity < 0) return 0;
+    const sdie::story::SaveState save;
+    return sdie::story::serializeSave(
+               save, out, static_cast<std::size_t>(capacity))
+               ? 1
+               : 0;
+}
+
+int sdie_story_save_validate(const std::uint8_t* data, int size) {
+    if (data == nullptr || size < 0) return 0;
+    sdie::story::SaveState save;
+    return sdie::story::deserializeSave(
+               data, static_cast<std::size_t>(size), save)
+               ? 1
+               : 0;
+}
+
+int sdie_story_save_field(const std::uint8_t* data, int size,
+                          int field) {
+    if (data == nullptr || size < 0) return INT32_MIN;
+    sdie::story::SaveState save;
+    if (!sdie::story::deserializeSave(
+            data, static_cast<std::size_t>(size), save)) {
+        return INT32_MIN;
+    }
+    switch (field) {
+    case 0: return static_cast<int>(save.completedMask);
+    case 1: return save.activeMission;
+    case 2: return save.activeStep;
+    case 3: return save.activeCounter;
+    case 4: return save.cashHkd;
+    case 5: return save.triadXp;
+    case 6: return save.copXp;
+    case 7: return save.faceXp;
+    case 8: return static_cast<int>(save.introCompletedMask);
+    default: return INT32_MIN;
+    }
+}
+
+int sdie_story_save_with_intro_mask(const std::uint8_t* data,
+                                    int size,
+                                    std::uint32_t introMask,
+                                    std::uint8_t* out, int capacity) {
+    if (data == nullptr || out == nullptr || size < 0 ||
+        capacity < 0) {
+        return 0;
+    }
+    sdie::story::SaveState save;
+    if (!sdie::story::deserializeSave(
+            data, static_cast<std::size_t>(size), save)) {
+        return 0;
+    }
+    save.introCompletedMask =
+        introMask & sdie::story::kIntroAllDone;
+    return sdie::story::serializeSave(
+               save, out, static_cast<std::size_t>(capacity))
+               ? 1
+               : 0;
+}
+
+int sdie_story_is_available(std::uint32_t completedMask,
+                            std::uint32_t introCompletedMask,
+                            int missionIndex) {
+    sdie::story::SaveState save;
+    save.completedMask = completedMask;
+    save.introCompletedMask = introCompletedMask;
+    return sdie::story::isAvailable(save, missionIndex) ? 1 : 0;
 }
 
 } // extern "C"

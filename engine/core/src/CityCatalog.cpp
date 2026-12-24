@@ -139,6 +139,18 @@ EntryStreamingPlan planEntryStreaming(
     float playerX, float playerY, const EntryStreamingBudget& budget) {
     EntryStreamingPlan plan;
     plan.lod.assign(catalog.size(), LevelOfDetail::Culled);
+    // Sanitise radii/caps: NaN or negative values must not turn
+    // into "prefetch/evict everything" (all comparisons false).
+    EntryStreamingBudget clean = budget;
+    auto radius = [](float value, float fallback) {
+        return std::isfinite(value) ? std::max(value, 0.0F) : fallback;
+    };
+    clean.prefetchRadius = radius(budget.prefetchRadius, 0.0F);
+    clean.evictRadius =
+        std::max(radius(budget.evictRadius, clean.prefetchRadius),
+                 clean.prefetchRadius);
+    clean.maxResidentEntries = clean.maxResidentEntries;
+    clean.maxLoadsPerPlan = std::max(budget.maxLoadsPerPlan, 0);
     // Day/night/festival variants of one placement set
     // (NP_NIGHTMARKET_04 + __NIGHT + __FESTIVAL, verified offline
     // on Game.big): streaming all of them double-places props and
@@ -176,7 +188,7 @@ EntryStreamingPlan planEntryStreaming(
             cells[i].bbox[k] = catalog[i].worldBBox[std::size_t(k)];
         cells[i].instanceCount =
             static_cast<int>(catalog[i].instanceCount);
-        if (isVariant(catalog[i].name)) {
+        if (catalog[i].variantOfBase || isVariant(catalog[i].name)) {
             // Park the bbox far away: planner culls it, prefetch
             // skips it, residency evicts its entries.
             for (int k = 0; k < 6; ++k) cells[i].bbox[k] = 1.0e7F;
@@ -189,7 +201,7 @@ EntryStreamingPlan planEntryStreaming(
     }
     const StreamingPlan scenePlan =
         planSceneStreaming(cells, wasActive, playerX, playerY,
-                           budget.scenes);
+                           clean.scenes);
     plan.activeScenes = scenePlan.activeScenes;
     plan.activeInstances = scenePlan.activeInstances;
     for (std::size_t i = 0; i < catalog.size(); ++i)
@@ -210,7 +222,7 @@ EntryStreamingPlan planEntryStreaming(
     };
     for (std::size_t i = 0; i < catalog.size(); ++i) {
         const float distance = distances[i];
-        if (distance > budget.evictRadius) continue;
+        if (distance > clean.evictRadius) continue;
         const bool active =
             plan.lod[i] != LevelOfDetail::Culled;
         noteEntry(catalog[i].entryIndex, distance, active);
@@ -226,7 +238,7 @@ EntryStreamingPlan planEntryStreaming(
     std::vector<std::pair<float, int>> needed;
     needed.reserve(neededDistance.size());
     for (const auto& [entry, distance] : neededDistance)
-        if (distance <= budget.prefetchRadius ||
+        if (distance <= clean.prefetchRadius ||
             residentEntries.count(entry))
             needed.emplace_back(distance, entry);
     // Active-cell entries first (ground/scene Wei stands on),
@@ -245,7 +257,7 @@ EntryStreamingPlan planEntryStreaming(
     // loop then reloaded them (hole + thrash). Active entries
     // always stay needed, even past the cap.
     const std::size_t cap = std::max<std::size_t>(
-        static_cast<std::size_t>(std::max(budget.maxResidentEntries, 0)),
+        static_cast<std::size_t>(clean.maxResidentEntries),
         activeEntries.size());
     if (needed.size() > cap) needed.resize(cap);
     std::unordered_set<int> neededSet;
@@ -255,7 +267,7 @@ EntryStreamingPlan planEntryStreaming(
         plan.neededEntries.push_back(entry);
         if (!residentEntries.count(entry) &&
             static_cast<int>(plan.loadEntries.size()) <
-                budget.maxLoadsPerPlan)
+                clean.maxLoadsPerPlan)
             plan.loadEntries.push_back(entry);
     }
     for (int entry : residentEntries)
@@ -286,7 +298,8 @@ extern "C" int sdie_plan_entry_streaming(
     const int* sceneInstanceCounts, const int* refOffsets,
     const std::uint32_t* refModelIds, int sceneCount,
     const std::uint32_t* meshIds, const int* meshEntries, int meshIdCount,
-    const std::uint8_t* wasActive, const int* residentEntries,
+    const std::uint8_t* wasActive, const std::uint8_t* sceneIsVariant,
+    const int* residentEntries,
     int residentCount, float playerX, float playerY,
     std::uint8_t* lodOut, int* loadOut, int* loadCount,
     int* unloadOut, int* unloadCount) {
@@ -294,10 +307,12 @@ extern "C" int sdie_plan_entry_streaming(
         !lodOut || !loadOut || !loadCount || !unloadOut || !unloadCount ||
         (sceneCount > 0 && (!sceneEntries || !sceneBBoxes ||
                             !sceneInstanceCounts || !refOffsets ||
-                            !wasActive)) ||
+                            !wasActive || !sceneIsVariant)) ||
         (meshIdCount > 0 && (!meshIds || !meshEntries)) ||
         (residentCount > 0 && !residentEntries))
         return -1;
+    *loadCount = 0;
+    *unloadCount = 0;
     std::vector<sdie::CatalogScene> catalog(
         static_cast<std::size_t>(sceneCount));
     std::vector<bool> was(static_cast<std::size_t>(sceneCount));
@@ -310,10 +325,14 @@ extern "C" int sdie_plan_entry_streaming(
         catalog[u].instanceCount =
             static_cast<std::uint32_t>(std::max(sceneInstanceCounts[i], 0));
         was[u] = wasActive[i] != 0;
-        if (refModelIds) {
-            const int begin = refOffsets[i];
-            const int end = refOffsets[i + 1];
-            if (begin < 0 || end < begin) return -1;
+        catalog[u].variantOfBase = sceneIsVariant[i] != 0;
+        const int begin = refOffsets[i];
+        const int end = refOffsets[i + 1];
+        if (begin < 0 || end < begin) return -1;
+        if (end > begin) {
+            // Non-empty refs without a buffer used to be silently
+            // dropped (scene streamed without its meshes).
+            if (!refModelIds) return -1;
             catalog[u].refModelIds.assign(refModelIds + begin,
                                          refModelIds + end);
         }

@@ -263,4 +263,11 @@ int sdie_hirc_resolve_event_name(void* index, const char* name,
 void sdie_hirc_stats(void* index, std::uint32_t* outBanks,
                      std::uint32_t* outObjects, std::uint32_t* outEvents);
 std::uint32_t sdie_wwise_id_hash(const char* name);
+// Non-Play action types of an event by name (1 = Stop, ...),
+// written into outTypes up to maxOut; returns total count,
+// 0 = event unknown or only Play actions, -1 = bad arguments.
+// Teil C: Swift used to ignore Stop events entirely, so
+// stop_mus_score / Stop_mus_fe_lic did nothing.
+int sdie_hirc_event_action_types(void* index, const char* name,
+                                 std::uint8_t* outTypes, int maxOut);
 }

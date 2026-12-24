@@ -156,6 +156,13 @@ struct StepResult {
     float engineLoad = 0.0f;// 0..1, future audio pitch
 };
 
+// Full-repair pass (Teil B): NaN inputs are neutral (a NaN
+// throttle used to clamp to full brake/reverse, NaN steer to
+// full lock), releasing boost decays speed instead of hard-
+// cutting it to top speed in one frame, yaw stays normalised
+// over long drives, and shallow wall scrapes remove the
+// into-wall velocity instead of sliding along walls forever.
+//
 // Advance the car one step. Position in State is NOT integrated:
 // the caller moves the car through collision and reports the result
 // via applyCollision, then writes the final position back. Velocity,

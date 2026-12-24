@@ -54,18 +54,35 @@ Vec2 normalized(Vec2 a) {
 }
 float dist(Vec2 a, Vec2 b) { return length(sub(a, b)); }
 
-// Closest distance from a point to a segment (long sidewalk
-// segments cross the spawn ring even when both ends are outside).
-float segmentDistance(Vec2 point, Vec2 a, Vec2 b) {
+bool finiteVec(Vec2 v) {
+    return std::isfinite(v.x) && std::isfinite(v.y);
+}
+
+float finiteOr(float value, float fallback) {
+    return std::isfinite(value) ? value : fallback;
+}
+
+// Length of segment a-b inside the circle (centre, radius):
+// density/spawn weight must count only what is actually in the
+// ring, or one long road through the ring edge inflates the
+// target population to the cap everywhere.
+float lengthInsideCircle(Vec2 a, Vec2 b, Vec2 centre, float radius) {
     const Vec2 ab = sub(b, a);
-    const float len2 = ab.x * ab.x + ab.y * ab.y;
-    const float t = len2 > 0.0F
-                        ? std::clamp((sub(point, a).x * ab.x +
-                                      sub(point, a).y * ab.y) /
-                                         len2,
-                                     0.0F, 1.0F)
-                        : 0.0F;
-    return dist(point, add(a, scale(ab, t)));
+    const Vec2 ac = sub(a, centre);
+    const float qa = ab.x * ab.x + ab.y * ab.y;
+    if (qa <= 0.0F) {
+        return 0.0F;
+    }
+    const float qb = 2.0F * (ac.x * ab.x + ac.y * ab.y);
+    const float qc = ac.x * ac.x + ac.y * ac.y - radius * radius;
+    const float disc = qb * qb - 4.0F * qa * qc;
+    if (disc <= 0.0F) {
+        return qc < 0.0F ? std::sqrt(qa) : 0.0F;
+    }
+    const float root = std::sqrt(disc);
+    const float t0 = std::clamp((-qb - root) / (2.0F * qa), 0.0F, 1.0F);
+    const float t1 = std::clamp((-qb + root) / (2.0F * qa), 0.0F, 1.0F);
+    return std::max(0.0F, t1 - t0) * std::sqrt(qa);
 }
 
 float kindDensity(SegmentKind kind, float marketBoost) {
@@ -126,11 +143,18 @@ Crowd::Crowd(Config config) : config_(config), rngState_(config.seed) {
     // Sanitise caps: the iPad frame budget is a hard ceiling, not
     // a suggestion (separation steering is O(n^2) within budget).
     config_.maxPeds = std::clamp(config_.maxPeds, 0, 96);
-    config_.spawnRadius = std::clamp(config_.spawnRadius, 10.0F, 120.0F);
-    config_.minSpawnDistance =
-        std::clamp(config_.minSpawnDistance, 4.0F, config_.spawnRadius);
-    config_.despawnRadius =
-        std::max(config_.despawnRadius, config_.spawnRadius + 5.0F);
+    config_.spawnRadius =
+        std::clamp(finiteOr(config_.spawnRadius, 55.0F), 10.0F, 120.0F);
+    config_.minSpawnDistance = std::clamp(
+        finiteOr(config_.minSpawnDistance, 16.0F), 4.0F,
+        config_.spawnRadius);
+    config_.despawnRadius = std::max(
+        finiteOr(config_.despawnRadius, 78.0F),
+        config_.spawnRadius + 5.0F);
+    config_.densityPer100m =
+        std::clamp(finiteOr(config_.densityPer100m, 9.0F), 0.0F, 30.0F);
+    config_.marketDensityBoost =
+        std::clamp(finiteOr(config_.marketDensityBoost, 2.2F), 1.0F, 6.0F);
     config_.maxSpawnPerStep = std::clamp(config_.maxSpawnPerStep, 1, 24);
     config_.fullSteerBudget =
         std::clamp(config_.fullSteerBudget, 0, config_.maxPeds);
@@ -178,20 +202,32 @@ void Crowd::beginSegmentReplace() {
 
 void Crowd::configure(float densityPer100m, float marketDensityBoost,
                       float minSpawnDistance) {
-    config_.densityPer100m = std::clamp(densityPer100m, 0.0F, 30.0F);
-    config_.marketDensityBoost =
-        std::clamp(marketDensityBoost, 1.0F, 6.0F);
-    config_.minSpawnDistance =
-        std::clamp(minSpawnDistance, 4.0F, config_.spawnRadius);
+    config_.densityPer100m = std::clamp(
+        finiteOr(densityPer100m, config_.densityPer100m), 0.0F, 30.0F);
+    config_.marketDensityBoost = std::clamp(
+        finiteOr(marketDensityBoost, config_.marketDensityBoost),
+        1.0F, 6.0F);
+    config_.minSpawnDistance = std::clamp(
+        finiteOr(minSpawnDistance, config_.minSpawnDistance), 4.0F,
+        config_.spawnRadius);
 }
 
 int Crowd::addSegment(const Segment& segment) {
+    if (!finiteVec(segment.a) || !finiteVec(segment.b) ||
+        !std::isfinite(segment.z)) {
+        return -1; // a NaN segment poisons every ped routed on it
+    }
     const float len = dist(segment.a, segment.b);
     if (len < 1.0F) {
         return -1;
     }
     Segment copy = segment;
-    copy.width = std::clamp(copy.width, 0.8F, 12.0F);
+    copy.width =
+        std::clamp(finiteOr(copy.width, 2.4F), 0.8F, 12.0F);
+    if (static_cast<int>(copy.kind) < 0 ||
+        static_cast<int>(copy.kind) > 3) {
+        copy.kind = SegmentKind::Sidewalk;
+    }
     segments_.push_back(copy);
     segmentLength_.push_back(len);
     return static_cast<int>(segments_.size()) - 1;
@@ -218,16 +254,14 @@ int Crowd::targetPopulation(Vec2 playerPos) const {
     float weightedLength = 0.0F;
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         const Segment& seg = segments_[i];
-        const Vec2 mid = scale(add(seg.a, seg.b), 0.5F);
-        // Segments partly inside the spawn ring contribute; a long
-        // segment whose midpoint is outside still feeds the ring.
-        const float nearest = segmentDistance(playerPos, seg.a, seg.b);
-        if (nearest > config_.spawnRadius &&
-            dist(mid, playerPos) > config_.spawnRadius) {
-            continue;
-        }
-        weightedLength += segmentLength_[i] *
-                          kindDensity(seg.kind, config_.marketDensityBoost);
+        // Only the part inside the spawn ring feeds the density
+        // target; a long segment clipping the ring edge must not
+        // count its full length (that pinned the target at the
+        // population cap along every long road).
+        weightedLength +=
+            lengthInsideCircle(seg.a, seg.b, playerPos,
+                               config_.spawnRadius) *
+            kindDensity(seg.kind, config_.marketDensityBoost);
     }
     const float target = weightedLength / 100.0F * config_.densityPer100m;
     return std::clamp(static_cast<int>(std::lround(target)), 0,
@@ -246,33 +280,29 @@ bool Crowd::spawnOne(Vec2 playerPos) {
         return false;
     }
     // Weighted pick over segments intersecting the spawn annulus.
+    // Weights (ring-clipped length x kind density) are computed
+    // once, not per attempt: with 240 streamed segments the old
+    // per-attempt recomputation dominated the spawn step.
+    std::vector<float> weights(segments_.size(), 0.0F);
+    float totalWeight = 0.0F;
+    for (std::size_t i = 0; i < segments_.size(); ++i) {
+        const Segment& seg = segments_[i];
+        weights[i] = lengthInsideCircle(seg.a, seg.b, playerPos,
+                                        config_.spawnRadius) *
+                     kindDensity(seg.kind, config_.marketDensityBoost);
+        totalWeight += weights[i];
+    }
+    if (totalWeight <= 0.0F) {
+        return false;
+    }
     for (int attempt = 0; attempt < 24; ++attempt) {
-        float totalWeight = 0.0F;
-        for (std::size_t i = 0; i < segments_.size(); ++i) {
-            const Segment& seg = segments_[i];
-            const float nearest =
-                segmentDistance(playerPos, seg.a, seg.b);
-            if (nearest > config_.spawnRadius) {
-                continue;
-            }
-            totalWeight += segmentLength_[i] *
-                           kindDensity(seg.kind,
-                                       config_.marketDensityBoost);
-        }
-        if (totalWeight <= 0.0F) {
-            return false;
-        }
         float pick = rand01() * totalWeight;
         std::size_t chosen = segments_.size();
         for (std::size_t i = 0; i < segments_.size(); ++i) {
-            const Segment& seg = segments_[i];
-            const float nearest =
-                segmentDistance(playerPos, seg.a, seg.b);
-            if (nearest > config_.spawnRadius) {
+            if (weights[i] <= 0.0F) {
                 continue;
             }
-            pick -= segmentLength_[i] *
-                    kindDensity(seg.kind, config_.marketDensityBoost);
+            pick -= weights[i];
             if (pick <= 0.0F) {
                 chosen = i;
                 break;
@@ -285,7 +315,19 @@ bool Crowd::spawnOne(Vec2 playerPos) {
         const float len = segmentLength_[chosen];
         const float along = rand01() * len;
         const Vec2 dir = scale(sub(seg.b, seg.a), 1.0F / len);
-        const Vec2 pos = add(seg.a, scale(dir, along));
+        const int direction = rand01() < 0.5F ? 1 : -1;
+        // Left-hand flow (Hong Kong): lateral offset sign follows
+        // direction so opposing flows pass on consistent sides.
+        const float halfWidth = std::max(0.2F, seg.width * 0.5F - 0.35F);
+        const float lateral = static_cast<float>(direction) *
+                              (0.25F + rand01() * 0.6F) * halfWidth;
+        const Vec2 normal{-dir.y, dir.x};
+        // Spawn already at the anchored position (centreline +
+        // lateral) with the walk heading: spawning on the
+        // centreline facing north popped peds sideways and spun
+        // them around on their first visible frames.
+        const Vec2 pos = add(add(seg.a, scale(dir, along)),
+                             scale(normal, lateral));
         const float playerDist = dist(pos, playerPos);
         if (playerDist < config_.minSpawnDistance ||
             playerDist > config_.spawnRadius) {
@@ -306,15 +348,15 @@ bool Crowd::spawnOne(Vec2 playerPos) {
         ped.active = true;
         ped.segment = static_cast<int>(chosen);
         ped.along = along;
-        ped.direction = rand01() < 0.5F ? 1 : -1;
-        // Right-hand flow: lateral offset sign follows direction.
-        const float halfWidth = std::max(0.2F, seg.width * 0.5F - 0.35F);
-        ped.lateral = static_cast<float>(ped.direction) *
-                      (0.25F + rand01() * 0.6F) * halfWidth;
+        ped.direction = direction;
+        ped.lateral = lateral;
         ped.pos = pos;
         ped.z = seg.z;
-        ped.walkSpeed = (1.05F + rand01() * 0.65F) *
-                        kindSpeedFactor(seg.kind);
+        const Vec2 walkDir = scale(dir, static_cast<float>(direction));
+        ped.heading = std::atan2(walkDir.x, walkDir.y);
+        ped.baseWalkSpeed = 1.05F + rand01() * 0.65F;
+        ped.walkSpeed = std::clamp(
+            ped.baseWalkSpeed * kindSpeedFactor(seg.kind), 0.7F, 2.2F);
         ped.setIndex = pickSet();
         ped.clipVariant = static_cast<int>(rand01() * 5.0F);
         ped.phase = rand01() * 4.0F;
@@ -366,9 +408,13 @@ int Crowd::nextSegment(int current, Vec2 at, Vec2 headingDir) {
 }
 
 void Crowd::enterFlee(Ped& ped, Vec2 awayFrom, float seconds) {
+    enterFleeDir(ped, sub(ped.pos, awayFrom), seconds);
+}
+
+void Crowd::enterFleeDir(Ped& ped, Vec2 direction, float seconds) {
     ped.state = PedState::Flee;
     ped.stateTime = -seconds; // counts up to 0 = calm down
-    ped.fleeDir = normalized(sub(ped.pos, awayFrom));
+    ped.fleeDir = normalized(direction);
     ped.segment = -1;
 }
 
@@ -376,11 +422,23 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                       Vec2 playerVelocity, const Threat* threats,
                       std::size_t threatCount) {
     StepStats stats;
-    if (dt <= 0.0F) {
+    if (!std::isfinite(dt) || dt <= 0.0F || !finiteVec(playerPos)) {
+        // Never let a NaN frame poison the whole population.
         stats.active = activeCount();
+        stats.target = stats.active;
         return stats;
     }
     dt = std::min(dt, 0.1F); // tab-switch / hitch guard
+    playerZ = finiteOr(playerZ, 0.0F);
+    if (!finiteVec(playerVelocity)) {
+        playerVelocity = {0.0F, 0.0F};
+    }
+    for (Ped& ped : peds_) {
+        if (ped.active) {
+            ped.threatCooldown =
+                std::max(0.0F, ped.threatCooldown - dt);
+        }
+    }
 
     despawnFar(playerPos, stats);
     stats.target = targetPopulation(playerPos);
@@ -400,6 +458,9 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
     if (threats != nullptr) {
         for (std::size_t t = 0; t < threatCount; ++t) {
             const Threat& threat = threats[t];
+            if (!finiteVec(threat.pos)) {
+                continue;
+            }
             const float radius = threat.radius > 0.0F
                                      ? threat.radius
                                      : defaultThreatRadius(threat.kind);
@@ -410,10 +471,13 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                 const float d = dist(ped.pos, threat.pos);
                 bool react = d <= radius;
                 float seconds = 2.6F;
+                Vec2 fleeDirection = sub(ped.pos, threat.pos);
                 if (threat.kind == ThreatKind::Vehicle) {
                     // Only peds actually in the car's path jump
                     // aside: ahead of it and close to its line.
-                    const float carSpeed = length(threat.velocity);
+                    const float carSpeed = finiteVec(threat.velocity)
+                                               ? length(threat.velocity)
+                                               : 0.0F;
                     if (carSpeed < 4.0F) {
                         react = false;
                     } else {
@@ -421,32 +485,97 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                         const Vec2 toPed = sub(ped.pos, threat.pos);
                         const float ahead =
                             toPed.x * carDir.x + toPed.y * carDir.y;
-                        const float side = std::abs(
-                            toPed.x * carDir.y - toPed.y * carDir.x);
-                        react = ahead > 0.0F && ahead < radius &&
-                                side < 2.4F;
+                        const float side =
+                            toPed.x * carDir.y - toPed.y * carDir.x;
+                        // Reaction distance scales with car
+                        // speed (~1.2 s time-to-arrival): a fixed
+                        // 14 m radius at 16 m/s gave peds under
+                        // 0.9 s to jump aside.
+                        const float aheadLimit = std::min(
+                            34.0F,
+                            std::max(radius, carSpeed * 1.2F));
+                        react = ahead > 0.0F && ahead < aheadLimit &&
+                                std::abs(side) < 2.4F;
                         seconds = 1.6F;
+                        // Jump PERPENDICULAR out of the path (plus
+                        // a little forward), not away from the car
+                        // along the road where it catches up. A
+                        // ped dead-centre picks a side by phase.
+                        const float sideSign =
+                            std::abs(side) > 0.05F
+                                ? (side > 0.0F ? 1.0F : -1.0F)
+                                : (ped.phase > 2.0F ? 1.0F : -1.0F);
+                        const Vec2 perpendicular{carDir.y * sideSign,
+                                                 -carDir.x * sideSign};
+                        fleeDirection =
+                            add(perpendicular, scale(carDir, 0.35F));
                     }
                 } else if (threat.kind == ThreatKind::Combat) {
-                    // Outer ring only flees sometimes; the rest
-                    // keep walking (original crowd watches fights).
-                    react = d <= radius * 0.55F ||
-                            (d <= radius && rand01() < 0.35F);
+                    // Inner ring always flees. Outer ring decides
+                    // ONCE per cooldown: the caller re-sends the
+                    // combat threat every frame of a fight, and
+                    // re-rolling 35% per frame made the whole
+                    // outer ring flee within a few frames instead
+                    // of watching like the original crowd.
+                    if (d <= radius * 0.55F) {
+                        react = true;
+                    } else if (d <= radius &&
+                               ped.threatCooldown <= 0.0F) {
+                        ped.threatCooldown = 2.5F;
+                        react = rand01() < 0.35F;
+                    } else {
+                        react = false;
+                    }
                     seconds = 3.2F;
                 } else if (threat.kind == ThreatKind::Gunshot) {
                     seconds = 4.5F;
                 } else if (threat.kind == ThreatKind::Bump) {
+                    // Sprint bump is re-sent every frame Wei runs
+                    // through the crowd; one stagger per cooldown
+                    // instead of a flee/rejoin/flee loop.
+                    react = d <= radius && ped.threatCooldown <= 0.0F;
+                    if (react) {
+                        ped.threatCooldown = 1.5F;
+                    }
                     seconds = 0.9F;
                 }
                 if (react) {
-                    enterFlee(ped, threat.pos, seconds);
+                    enterFleeDir(ped, fleeDirection, seconds);
                 }
             }
         }
     }
 
-    int steerBudget = config_.fullSteerBudget;
-    for (Ped& ped : peds_) {
+    // Separation budget goes to the NEAREST walkers first; spawn
+    // order starved the peds around Wei whenever early-spawned
+    // far peds consumed the whole budget.
+    std::vector<int> steerOrder;
+    {
+        std::vector<std::pair<float, int>> byDistance;
+        for (int i = 0; i < static_cast<int>(peds_.size()); ++i) {
+            const Ped& ped = peds_[static_cast<std::size_t>(i)];
+            if (ped.active && ped.state == PedState::Walk) {
+                const float d = dist(ped.pos, playerPos);
+                if (d < 34.0F) {
+                    byDistance.emplace_back(d, i);
+                }
+            }
+        }
+        std::sort(byDistance.begin(), byDistance.end());
+        const int budget = std::min(
+            config_.fullSteerBudget,
+            static_cast<int>(byDistance.size()));
+        steerOrder.reserve(static_cast<std::size_t>(budget));
+        for (int i = 0; i < budget; ++i) {
+            steerOrder.push_back(
+                byDistance[static_cast<std::size_t>(i)].second);
+        }
+        std::sort(steerOrder.begin(), steerOrder.end());
+    }
+    std::size_t steerCursor = 0;
+    for (int pedIndex = 0; pedIndex < static_cast<int>(peds_.size());
+         ++pedIndex) {
+        Ped& ped = peds_[static_cast<std::size_t>(pedIndex)];
         if (!ped.active) {
             continue;
         }
@@ -456,7 +585,11 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
         switch (ped.state) {
         case PedState::Idle:
             ped.speed = 0.0F;
-            if (ped.stateTime > 2.5F + ped.phase) {
+            // Wei standing on top of a paused ped ends the pause
+            // (step aside into the flow) instead of clipping
+            // through a statue.
+            if (dist(ped.pos, playerPos) < 1.2F ||
+                ped.stateTime > 2.5F + ped.phase) {
                 ped.state = PedState::Walk;
                 ped.stateTime = 0.0F;
             }
@@ -495,20 +628,45 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                     bestPoint = point;
                 }
             }
-            if (bestSeg < 0 || ped.stateTime > 12.0F) {
-                ped.active = false; // lost ped: recycle via spawner
-                ped.segment = -1;
-                ++stats.despawned;
-                continue;
+            if (bestSeg < 0) {
+                // No segments right now (segment window swap):
+                // wait in place instead of popping out in view;
+                // far peds are recycled by despawnFar.
+                ped.speed = 0.0F;
+                break;
             }
+            // Ground height follows the segment being rejoined,
+            // never Wei's height (he may be on a roof/bridge).
+            ped.z += (segments_[static_cast<std::size_t>(bestSeg)].z -
+                      ped.z) *
+                     std::min(1.0F, dt * 2.0F);
             if (bestDist < 0.45F) {
+                const Segment& seg =
+                    segments_[static_cast<std::size_t>(bestSeg)];
+                const float segLen =
+                    segmentLength_[static_cast<std::size_t>(bestSeg)];
                 ped.segment = bestSeg;
                 ped.along = bestAlong;
                 ped.direction = rand01() < 0.5F ? 1 : -1;
-                ped.lateral = 0.0F;
+                // Restore flow lateral: rejoining at lateral 0
+                // collapsed the whole crowd onto segment
+                // centrelines after every segment-window swap.
+                const float halfWidth =
+                    std::max(0.2F, seg.width * 0.5F - 0.35F);
+                ped.lateral = static_cast<float>(ped.direction) *
+                              (0.25F + rand01() * 0.6F) * halfWidth;
+                ped.walkSpeed = std::clamp(
+                    ped.baseWalkSpeed * kindSpeedFactor(seg.kind),
+                    0.7F, 2.2F);
+                const Vec2 dir = scale(sub(seg.b, seg.a), 1.0F / segLen);
+                const Vec2 walkDir =
+                    scale(dir, static_cast<float>(ped.direction));
+                ped.heading = std::atan2(walkDir.x, walkDir.y);
                 ped.state = PedState::Walk;
                 ped.stateTime = 0.0F;
             } else {
+                // Walk back however far it is: despawning a lost
+                // ped after 12 s popped him out in plain view.
                 velocity = scale(normalized(sub(bestPoint, ped.pos)),
                                  kRejoinSpeed);
                 ped.speed = kRejoinSpeed;
@@ -561,10 +719,10 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                     ped.lateral =
                         static_cast<float>(ped.direction) *
                         (0.25F + rand01() * 0.6F) * halfWidth;
-                    ped.walkSpeed =
-                        std::clamp(ped.walkSpeed, 0.9F, 1.9F) *
-                        kindSpeedFactor(nextSeg.kind) /
-                        kindSpeedFactor(seg.kind);
+                    ped.walkSpeed = std::clamp(
+                        ped.baseWalkSpeed *
+                            kindSpeedFactor(nextSeg.kind),
+                        0.7F, 2.2F);
                 } else {
                     // Dead end: turn around like a real pedestrian.
                     ped.direction = -ped.direction;
@@ -591,15 +749,23 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
         if (ped.state == PedState::Flee ||
             ped.state == PedState::Rejoin) {
             ped.pos = add(ped.pos, scale(velocity, dt));
-            ped.z += (playerZ - ped.z) * std::min(1.0F, dt * 2.0F);
+            // Height stays the ped's own ground (segment z from
+            // before the panic / rejoin target z above). Lerping
+            // to playerZ floated the crowd up to Wei whenever he
+            // stood on a roof, bridge or stall.
+            (void)playerZ;
         }
 
         // Separation + player avoidance (budgeted: nearest peds
         // first because peds_ order is spawn order, and far peds
         // only need the cheap segment anchor above).
-        if (ped.state == PedState::Walk && steerBudget > 0 &&
-            dist(ped.pos, playerPos) < 34.0F) {
-            --steerBudget;
+        const bool steerThisPed =
+            steerCursor < steerOrder.size() &&
+            steerOrder[steerCursor] == pedIndex;
+        if (steerThisPed) {
+            ++steerCursor;
+        }
+        if (ped.state == PedState::Walk && steerThisPed) {
             Vec2 push{0.0F, 0.0F};
             for (const Ped& other : peds_) {
                 if (!other.active || &other == &ped) {
@@ -692,7 +858,8 @@ int sdie_crowd_step(float dt, float playerX, float playerY,
         count = std::min(threatCount, 16);
         for (int i = 0; i < count; ++i) {
             const float* row = threats + i * 6;
-            const int kind = static_cast<int>(row[0]);
+            const int kind =
+                std::isfinite(row[0]) ? static_cast<int>(row[0]) : -1;
             parsed[i].kind = kind >= 0 && kind <= 3
                                  ? static_cast<sdie::crowd::ThreatKind>(kind)
                                  : sdie::crowd::ThreatKind::Combat;
