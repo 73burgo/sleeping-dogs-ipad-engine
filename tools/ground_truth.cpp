@@ -1182,7 +1182,7 @@ int main(int argc, char** argv) {
                 const Sample& s = samples[i];
                 const Diag& d = diag[i];
                 const road::Lane& lane = net.lanes[static_cast<std::size_t>(s.lane)];
-                auto nm = [&](int idx) {
+                auto nameOf = [&](int idx) {
                     return idx >= 0 ? placed[static_cast<std::size_t>(idx)].name
                                     : std::string("-");
                 };
@@ -1197,10 +1197,10 @@ int main(int argc, char** argv) {
                     "%.3f,%.3f\n",
                     s.x, s.y, s.lane, s.pedestrian ? "ped" : "drv",
                     lane.intersection ? 1 : 0, lane.speed, s.dist, s.laneZ,
-                    d.cat, d.nearestFlatDz, nm(d.nearestFlatPlaced).c_str(),
+                    d.cat, d.nearestFlatDz, nameOf(d.nearestFlatPlaced).c_str(),
                     sc(d.nearestFlatPlaced).c_str(), d.aboveDz,
-                    nm(d.abovePlaced).c_str(), d.belowDz,
-                    nm(d.belowPlaced).c_str(), d.anySteep ? 1 : 0,
+                    nameOf(d.abovePlaced).c_str(), d.belowDz,
+                    nameOf(d.belowPlaced).c_str(), d.anySteep ? 1 : 0,
                     d.nearestSteepDz, d.flatCount, d.steepCount,
                     d.inBlocking ? 1 : 0, d.blockingTop, d.tallCount,
                     d.boundaryDist, d.lateralTruth, d.perpPlus2,
@@ -1845,6 +1845,8 @@ int main(int argc, char** argv) {
                 bool seedWide;  // seed [laneZ-6, laneZ+1.2] highest
                 bool reacquire; // counted separately, not continuous
                 bool graphCarry;
+                float seedHi = 1.2f; // wide-seed top vs laneZ
+                bool graphFallback = false; // drop poisoned carry
             };
             auto runWalk = [&](const std::vector<WRun>& runs,
                                const WalkCfg& cfg) {
@@ -1885,13 +1887,21 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
+                        if (have && cfg.graphFallback) {
+                            bool anyIn = false;
+                            for (float z : run.pts.front().levels)
+                                if (z >= feet - cfg.down &&
+                                    z <= feet + cfg.up)
+                                    anyIn = true;
+                            if (!anyIn) have = false;
+                        }
                         for (const WPoint& wp : run.pts) {
                             float best = -1e9f;
                             if (!have) {
                                 const float lo = cfg.seedWide
                                     ? wp.laneZ - 6.0f : wp.laneZ - cfg.down;
                                 const float hi = cfg.seedWide
-                                    ? wp.laneZ + 1.2f : wp.laneZ + cfg.up;
+                                    ? wp.laneZ + cfg.seedHi : wp.laneZ + cfg.up;
                                 for (float z : wp.levels)
                                     if (z >= lo && z <= hi)
                                         best = std::max(best, z);
@@ -1976,6 +1986,41 @@ int main(int argc, char** argv) {
                              0.1f, true, 0.55f, 1.0f, true, true, false});
             runWalk(runs01, {"W7 highest [feet-0.55,feet+0.55] wide seed 0.1m",
                              0.1f, true, 0.55f, 0.55f, true, false, false});
+            runWalk(runs01, {"W8 runtime [feet-4.5,feet+0.45] wide seed 0.1m",
+                             0.1f, true, 0.45f, 4.5f, true, false, false});
+            runWalk(runs01, {"W9 highest [feet-4.5,feet+0.55] wide seed 0.1m",
+                             0.1f, true, 0.55f, 4.5f, true, false, false});
+            runWalk(runs05, {"W10 W3 + geo seed hi=+3.5 0.5m",
+                             0.5f, true, 0.55f, 1.0f, true, false, false,
+                             3.5f});
+            std::vector<char> bestGeo = runWalk(
+                runs01, {"W11 W10 + 0.1m substeps", 0.1f, true, 0.55f,
+                         1.0f, true, false, false, 3.5f});
+            runWalk(runs01, {"W12 runtime window + geo seed 0.1m",
+                             0.1f, true, 0.45f, 4.5f, true, false, false,
+                             3.5f});
+            runWalk(runs05, {"W13 nearest [feet-1,feet+0.55] geo seed 0.5m",
+                             0.5f, false, 0.55f, 1.0f, true, false, false,
+                             3.5f});
+            runWalk(runs01, {"W14 W11 + graph carry w/ fallback",
+                             0.1f, true, 0.55f, 1.0f, true, false, true,
+                             3.5f, true});
+            {
+                std::map<int, long> unc, uncLane;
+                for (std::size_t i = 0; i < samples.size(); ++i)
+                    if (samples[i].pedestrian && !bestGeo[i]) {
+                        unc[diag[i].cat]++;
+                        uncLane[samples[i].lane]++;
+                    }
+                std::printf("[walk W11 uncovered by cat]");
+                for (auto& kv : unc)
+                    std::printf(" cat%d=%ld", kv.first, kv.second);
+                std::printf(" by lane>=4:");
+                for (auto& kv : uncLane)
+                    if (kv.second >= 4)
+                        std::printf(" %d:%ld", kv.first, kv.second);
+                std::printf("\n");
+            }
             // Uncovered in W4 by category.
             {
                 std::map<int, long> unc;
@@ -1986,6 +2031,155 @@ int main(int argc, char** argv) {
                 for (auto& kv : unc)
                     std::printf(" cat%d(%s)=%ld", kv.first,
                                 catNames[kv.first], kv.second);
+                std::printf("\n");
+            }
+        }
+        // Profiles + transitions along key lanes (ramp evidence).
+        {
+            auto levelsAt = [&](float x, float y, float laneZ) {
+                hitsAt(x, y, hits);
+                std::vector<float> lv;
+                for (const Hit& h : hits)
+                    if (isFlat(h) && h.z >= laneZ - 6.0f &&
+                        h.z <= laneZ + 8.0f)
+                        lv.push_back(h.z);
+                std::sort(lv.begin(), lv.end());
+                std::vector<float> cl;
+                for (float v : lv)
+                    if (cl.empty() || v - cl.back() >= 0.05f) cl.push_back(v);
+                return cl;
+            };
+            const int profLanes[] = {989, 990, 985, 986, 977, 981, 983,
+                                     1696, 1704};
+            for (int li : profLanes) {
+                const road::Lane& lane = net.lanes[static_cast<std::size_t>(li)];
+                std::printf("[profile lane %d] len=%.1f laneZ0=%.2f\n", li,
+                            lane.length, lane.control.front().z);
+                for (float d = 0; d <= lane.length; d += 4.0f) {
+                    road::Vec3f pos; float hd = 0;
+                    if (!road::sampleLane(net, li, d, pos, hd)) continue;
+                    std::printf("  d=%6.1f (%.1f,%.1f) levels:", d, pos.x,
+                                pos.y);
+                    for (float v : levelsAt(pos.x, pos.y, pos.z))
+                        std::printf(" %.2f", v);
+                    std::printf("\n");
+                }
+            }
+            const int transLanes[] = {989, 990, 985, 986};
+            for (int li : transLanes) {
+                const road::Lane& lane = net.lanes[static_cast<std::size_t>(li)];
+                float prevLow = -1e9f, prevD = 0;
+                std::printf("[transition lane %d] lowest-flat changes:\n",
+                            li);
+                for (float d = 0; d <= lane.length; d += 0.25f) {
+                    road::Vec3f pos; float hd = 0;
+                    if (!road::sampleLane(net, li, d, pos, hd)) continue;
+                    const auto lv = levelsAt(pos.x, pos.y, pos.z);
+                    const float low = lv.empty() ? -1e9f : lv.front();
+                    if (prevLow > -1e8f && low > -1e8f &&
+                        std::fabs(low - prevLow) > 0.2f)
+                        std::printf("  d=%.2f..%.2f (%.1f,%.1f) low %.2f -> "
+                                    "%.2f (step %.2f over 0.25m)\n",
+                                    prevD, d, pos.x, pos.y, prevLow, low,
+                                    low - prevLow);
+                    if (low > -1e8f) { prevLow = low; prevD = d; }
+                }
+            }
+            // Geo-seed rule validation on all pedestrian samples:
+            // highest flat in [laneZ-6, laneZ+seedHi].
+            for (float seedHi : {1.2f, 3.5f}) {
+                long exists = 0, propPick = 0, truthAgree = 0;
+                std::map<int, long> byCat;
+                for (std::size_t i = 0; i < samples.size(); ++i) {
+                    if (!samples[i].pedestrian) continue;
+                    hitsAt(samples[i].x, samples[i].y, hits);
+                    float best = -1e9f;
+                    for (const Hit& h : hits)
+                        if (isFlat(h) && h.z >= samples[i].laneZ - 6.0f &&
+                            h.z <= samples[i].laneZ + seedHi)
+                            best = std::max(best, h.z);
+                    if (best < -1e8f) continue;
+                    ++exists;
+                    byCat[diag[i].cat]++;
+                    if (samples[i].truth) {
+                        if (best > samples[i].truthZ + 0.55f) ++propPick;
+                        else ++truthAgree;
+                    }
+                }
+                std::printf("[geo-seed hi=+%.1f] ped exists=%ld/3147 "
+                            "truthAgree=%ld propPickAboveTruth=%ld byCat:",
+                            seedHi, exists, truthAgree, propPick);
+                for (auto& kv : byCat)
+                    std::printf(" cat%d=%ld", kv.first, kv.second);
+                std::printf("\n");
+            }
+            // Category detail by lane (cat2 north loop, cat5, east cat4).
+            for (int c : {2, 5}) {
+                std::map<int, long> byLane;
+                std::map<int, long> dzBucket;
+                for (std::size_t i = 0; i < samples.size(); ++i)
+                    if (diag[i].cat == c) {
+                        byLane[samples[i].lane]++;
+                        if (diag[i].nearestFlatPlaced >= 0)
+                            dzBucket[static_cast<int>(std::floor(
+                                diag[i].nearestFlatDz))]++;
+                    }
+                std::printf("[cat%d by lane]", c);
+                for (auto& kv : byLane)
+                    std::printf(" %d:%ld", kv.first, kv.second);
+                std::printf(" dzBuckets:");
+                for (auto& kv : dzBucket)
+                    std::printf(" [%d]=%ld", kv.first, kv.second);
+                std::printf("\n");
+            }
+            std::printf("[cat4 east x>1100]");
+            for (std::size_t i = 0; i < samples.size(); ++i)
+                if (diag[i].cat == 4 && samples[i].x > 1100.0f)
+                    std::printf(" lane%d(%.1f,%.1f,dz=%.2f,%s)",
+                                samples[i].lane, samples[i].x, samples[i].y,
+                                diag[i].nearestFlatDz,
+                                diag[i].nearestFlatPlaced >= 0
+                                    ? placed[static_cast<std::size_t>(
+                                          diag[i].nearestFlatPlaced)]
+                                          .name.c_str()
+                                    : "-");
+            std::printf("\n");
+            // RD triangle height histogram + staircase proxy at west.
+            {
+                std::map<int, long> zhist;
+                long rdTris = 0;
+                for (const Tri& t : tris) {
+                    if (placed[static_cast<std::size_t>(t.placed)].name.find(
+                            "RD_NP_NIGHTMARKET_01") == std::string::npos)
+                        continue;
+                    ++rdTris;
+                    const float cz = (t.a[2] + t.b[2] + t.c[2]) / 3.0f;
+                    zhist[static_cast<int>(std::floor(cz))]++;
+                }
+                std::printf("[RD tris] n=%ld centroidZ buckets:", rdTris);
+                for (auto& kv : zhist)
+                    std::printf(" [%d]=%ld", kv.first, kv.second);
+                std::printf("\n");
+                long stair = 0;
+                std::map<std::string, long> stairNames;
+                for (std::size_t i : west)
+                    for (const Placed& p : placed) {
+                        if (!p.collisionProxy ||
+                            p.name.find("STAIRCASE") == std::string::npos)
+                            continue;
+                        if (samples[i].x >= p.lo[0] &&
+                            samples[i].x <= p.hi[0] &&
+                            samples[i].y >= p.lo[1] &&
+                            samples[i].y <= p.hi[1]) {
+                            ++stair;
+                            stairNames[p.name]++;
+                            break;
+                        }
+                    }
+                std::printf("[west] in staircase-proxy AABB: %ld/%zu",
+                            stair, west.size());
+                for (auto& kv : stairNames)
+                    std::printf(" %s=%ld", kv.first.c_str(), kv.second);
                 std::printf("\n");
             }
         }

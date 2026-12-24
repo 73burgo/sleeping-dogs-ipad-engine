@@ -2396,8 +2396,14 @@ struct PlayableGameView: UIViewRepresentable {
             if sceneActive && !sceneActivated {
                 sceneActivated = true
                 player = SIMD3(0, 0, 0)
+                groundY = 0
+                lastGroundY = 0
+                velocityY = 0
+                moveVelocity = SIMD2(0, 0)
+                grounded = true
                 collisionReady = false
                 spawnGroundProven = false
+                cameraCollisionDistance = 4.3
                 cameraTargetSmooth = SIMD3(0, 1.55, 0)
                 spawnValidationPending = true
                 spawnAnchor = player
@@ -3312,17 +3318,32 @@ struct PlayableGameView: UIViewRepresentable {
         /// ground at street level and a clear capsule wins.
         /// Runs after collision rebuilds until the spawn is
         /// proven clear; never invents a position far away
-        /// (12 m cap, then keeps the spawn and stops trying).
+        /// (12 m cap, then stays pending/unproven and retries
+        /// after the next streaming rebuild). Never runs while
+        /// driving: it would teleport the on-foot capsule and
+        /// move the spawn anchor under the car.
         private func validateSpawnClearance() {
-            guard sceneActive, spawnValidationPending,
+            guard sceneActive, spawnValidationPending, !driving,
                   !collisionBoxes.isEmpty ||
                     !collisionTriangles.isEmpty else { return }
+            // Parked car follows the same proven original
+            // ground (its spawn offset keeps y = 0 otherwise
+            // and it floats/sinks where street != origin z).
+            func snapDriveCarToGround() {
+                if let carY = physicsGroundHeight(
+                    x: driveCar.x, z: driveCar.z,
+                    referenceY: driveCar.y, up: 2.0, down: 6.0) {
+                    driveCar.y = carY
+                }
+            }
             if let y = physicsGroundHeight(
                 x: player.x, z: player.z, referenceY: player.y,
                 up: 2.0, down: 6.0), abs(y - player.y) <= 2.0 {
                 player.y = y; groundY = y; velocityY = 0
                 if capsuleClear(player) {
                     spawnAnchor = player
+                    lastGroundY = y
+                    snapDriveCarToGround()
                     spawnGroundProven = true
                     spawnValidationPending = false
                     cameraTargetSmooth = player + SIMD3(0, 1.55, 0)
@@ -3347,6 +3368,8 @@ struct PlayableGameView: UIViewRepresentable {
                         cameraTargetSmooth =
                             SIMD3(x, y + 1.55, z)
                         spawnAnchor = candidate
+                        lastGroundY = y
+                        snapDriveCarToGround()
                         spawnGroundProven = true
                         spawnValidationPending = false
                         return
@@ -3602,9 +3625,16 @@ struct PlayableGameView: UIViewRepresentable {
                 let spawn = districtSpawns[districtIndex]
                 sceneOrigin = spawn.pos
                 groundY = 0
+                // Recovery compares against lastGroundY: a stale
+                // height from the previous district could read
+                // the new (lower) proven ground as a fall and
+                // loop recovery/revalidation forever.
+                lastGroundY = 0
+                grounded = true
                 player = SIMD3(0, 0, 0)
                 collisionReady = false
                 spawnGroundProven = false
+                cameraCollisionDistance = 4.3
                 cameraTargetSmooth = SIMD3(0, 1.55, 0)
                 spawnValidationPending = true
                 spawnAnchor = player
@@ -4334,12 +4364,16 @@ struct PlayableGameView: UIViewRepresentable {
                 // character body as walking. Without original
                 // scene data there is no stage to move on
                 // (Phase A: no substitute level), so no
-                // positional integration happens pre-data.
-                if sceneActive {
+                // positional integration happens pre-data. Same
+                // while spawn ground is unproven: Wei is pinned
+                // at the anchor, so no dodge velocity/animation.
+                if sceneActive && spawnGroundProven {
                     physicsWish = dodgeDirection * 6.5
+                    moveVelocity = dodgeDirection * 6.5
+                    moveSpeed = 6.5
+                } else {
+                    moveVelocity = SIMD2(0, 0)
                 }
-                moveVelocity = dodgeDirection * 6.5
-                moveSpeed = 6.5
             } else {
                 // Light camera-relative movement (2.3.0): stick
                 // direction is read against the camera yaw the
@@ -4351,7 +4385,11 @@ struct PlayableGameView: UIViewRepresentable {
                 // (acceleration/braking + curved turns) instead of
                 // snapping to full speed in the new direction.
                 var desiredVelocity = SIMD2<Float>(0, 0)
+                // Unproven spawn ground pins Wei at the anchor
+                // below; stick input must not build velocity,
+                // run animation or footsteps while he waits.
                 if magnitude > 0.08 &&
+                    (!sceneActive || spawnGroundProven) &&
                     elapsed >= combatUntil && elapsed >= blockUntil {
                     let direction = move /
                         max(simd_length(move), 0.001)
@@ -4452,10 +4490,13 @@ struct PlayableGameView: UIViewRepresentable {
                 // Streaming-hole recovery: if Wei drops well
                 // below the last proven original ground, the
                 // resident set lost his street. Return to the
-                // last proven anchor and force restream/rebuild
-                // rather than falling forever under the city.
+                // proven spawn anchor (the only anchor kept)
+                // and force restream/rebuild rather than
+                // falling forever under the city.
                 if player.y < lastGroundY - 4 {
                     player = spawnAnchor
+                    lastGroundY = spawnAnchor.y
+                    moveVelocity = SIMD2(0, 0)
                     velocityY = 0
                     grounded = true
                     spawnGroundProven = false
@@ -4515,7 +4556,11 @@ struct PlayableGameView: UIViewRepresentable {
                         player = physicsDepenetrate(player)
                     }
                     input.infoText = "Ausgestiegen. Einsteigen am Auto = wieder fahren."
-                } else if carDistance < 3.2 {
+                } else if carDistance < 3.2 &&
+                            (!sceneActive || spawnGroundProven) {
+                    // Driving bypasses the on-foot gravity gate
+                    // below, so entering the car must not bypass
+                    // the proven-ground rule either.
                     driving = true
                     input.isDriving = true
                     GameAudioPlayer.cue(.carDoorOpen)
@@ -6244,11 +6289,16 @@ struct PlayableGameView: UIViewRepresentable {
             // Spawn may only become provably blocked once the
             // stall/building around it streams in; revalidate
             // while Wei is still at the spawn anchor.
-            if !spawnValidationPending &&
+            if !spawnValidationPending && !driving &&
                 simd_length(SIMD2(player.x - spawnAnchor.x,
                                   player.z - spawnAnchor.z)) < 2.5 &&
                 !capsuleClear(player) {
                 spawnValidationPending = true
+                // Pending must imply unproven: if validation
+                // below early-returns (empty collision world)
+                // the gravity gate has to hold Wei at the
+                // anchor instead of releasing him into a hole.
+                spawnGroundProven = false
             }
             validateSpawnClearance()
             let catalogCells = catalogStreamingActive

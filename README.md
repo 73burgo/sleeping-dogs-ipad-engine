@@ -2,7 +2,12 @@
 
 Native iPadOS engine research project for iPad Air M4.
 
-Milestone 13 (version 1.4.0, build 19) provides:
+Current version: **1.1.0, build 38** (ground-fix bundle after the
+1.0.0/build 37 restart; not the finished game and not yet verified
+on the iPad — see `docs/BUILD-PHASE3.md`). The milestone notes
+below are historical and do not describe the current version.
+
+Milestone 13 (version 1.4.0, build 19) provided:
 
 - Wei Shen as player (real WEI_HEAD mesh + diffuse on a real skin
   body, name in HUD), real NPC character groups, real city
