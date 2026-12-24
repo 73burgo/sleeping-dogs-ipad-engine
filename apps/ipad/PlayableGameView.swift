@@ -20,6 +20,14 @@ private func sdieSampleSkinMatrices(
     _ outMatrices: UnsafeMutablePointer<Float>?, _ maxBones: Int,
     _ outRootDuration: UnsafeMutablePointer<Float>?) -> Int32
 
+// City streaming planner bridge (engine/core/src/WorldStreaming.cpp, 1.8.0).
+@_silgen_name("sdie_plan_scene_streaming")
+private func sdiePlanSceneStreaming(
+    _ bboxes: UnsafePointer<Float>?, _ instanceCounts: UnsafePointer<Int32>?,
+    _ wasActive: UnsafePointer<UInt8>?, _ sceneCount: Int32,
+    _ playerX: Float, _ playerY: Float,
+    _ outLod: UnsafeMutablePointer<UInt8>?) -> Int32
+
 /// Shared touch/controller input and HUD state for the playable test zone.
 final class PlayableInputModel: ObservableObject {
     @Published var joystick = CGVector.zero
@@ -44,6 +52,10 @@ final class PlayableInputModel: ObservableObject {
     @Published var money = 0
     @Published var isDriving = false
     @Published var sceneMeshNames = ""
+    /// Incremented by the Stadt button; coordinator teleports to the
+    /// next district spawn and restreams the city around it (1.8.0).
+    @Published var districtRequest = 0
+    @Published var districtName = "Night Market"
 }
 
 /// Playable third-person test zone rendered with native Metal. Buildings,
@@ -104,6 +116,24 @@ struct PlayableGameView: UIViewRepresentable {
         // scene chunk 0x7480E00B, rendered as static batches.
         private var scene: SceneData?
         private var geoScene: SceneData?
+        // City streaming (1.8.0): every extracted scene cell, the
+        // planner's LOD per cell (0 near, 1 medium, 2 far, 3 culled)
+        // and the player game position at the last plan.
+        private var allScenes: [SceneData] = []
+        private var sceneLod: [UInt8] = []
+        private var lastPlanGamePos = SIMD2<Float>(1e9, 1e9)
+        private var lastDistrictRequest = 0
+        private var districtIndex = 0
+        /// District spawns in game coordinates (x, y ground, z up),
+        /// verified offline against instance density/ground height.
+        private let districtSpawns: [(name: String, pos: SIMD3<Float>)] = [
+            ("Night Market", SIMD3(1039, -240, 16.1)),
+            ("Central", SIMD3(114.6, 651.1, 34.5)),
+            ("Kennedy Town", SIMD3(-707.6, 568.9, 26.7)),
+            ("Aberdeen", SIMD3(-409.1, -206.1, 13.2)),
+            ("Ferry Terminal", SIMD3(9.0, 1547.9, 2.9)),
+            ("Victoria Park", SIMD3(-52, 1175, 8)),
+        ]
         private var sceneKey = ""
         private var staticBatches: [Int: [Vertex]] = [:]
         private var staticBuffer: MTLBuffer?
@@ -118,7 +148,7 @@ struct PlayableGameView: UIViewRepresentable {
         /// storefronts north, ground level z=16.1 (market floor /
         /// stall bases). The old origin (1065,-235,18) was ~30 m
         /// east in empty space, 1.9 m above the street.
-        private let sceneOrigin = SIMD3<Float>(1039, -240, 16.1)
+        private var sceneOrigin = SIMD3<Float>(1039, -240, 16.1)
         private var sceneActive: Bool { scene != nil }
         private var elapsed: Float = 0
         private var punchTime: Float = -10
@@ -336,7 +366,7 @@ struct PlayableGameView: UIViewRepresentable {
             var uploaded: [MTLTexture] = []
             var uploadedNames: [String] = []
             var uploadedScores: [Int] = []
-            for preview in previews.prefix(384) {
+            for preview in previews.prefix(448) {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: preview.bc7Data != nil ? .bc7_rgbaUnorm : .rgba8Unorm,
                     width: preview.width, height: preview.height,
@@ -606,7 +636,10 @@ struct PlayableGameView: UIViewRepresentable {
             scene = scenes.first { $0.entryIndex == 1496 }
                 ?? scenes.max { $0.instances.count < $1.instances.count }
             geoScene = scenes.first { $0.entryIndex == 2033 }
-                ?? scenes.min { $0.instances.count < $1.instances.count }
+            allScenes = scenes.filter { $0.worldBBox.count == 6 }
+            sceneLod = [UInt8](repeating: 3, count: allScenes.count)
+            lastPlanGamePos = SIMD2(1e9, 1e9)
+            replanStreaming(force: true)
             staticDirty = true
             if sceneActive && !sceneActivated {
                 sceneActivated = true
@@ -650,8 +683,11 @@ struct PlayableGameView: UIViewRepresentable {
                     ["TRN_STREETGRND004_D", "TRN_STREETGRND003_D",
                      "MARKETROAD001_D", "ASPHALTROUGH002_D"],
                     procedural: "asphalt")
-                return [Box(center: SIMD3(0, -0.3, 0),
-                            size: SIMD3(260, 0.5, 260), texture: roadTex,
+                let floorCenter = SIMD3(
+                    (player.x / 20).rounded() * 20, -0.3,
+                    (player.z / 20).rounded() * 20)
+                return [Box(center: floorCenter,
+                            size: SIMD3(320, 0.5, 320), texture: roadTex,
                             color: SIMD4(0.32, 0.32, 0.38, 1), solid: false,
                             uvScale: 65)]
             }
@@ -868,6 +904,26 @@ struct PlayableGameView: UIViewRepresentable {
 
         private func update(dt: Float) {
             elapsed += dt
+            if input.districtRequest != lastDistrictRequest {
+                lastDistrictRequest = input.districtRequest
+                districtIndex = (districtIndex + 1) % districtSpawns.count
+                let spawn = districtSpawns[districtIndex]
+                sceneOrigin = spawn.pos
+                player = SIMD3(0, 0, 0)
+                velocityY = 0
+                driving = false
+                input.isDriving = false
+                input.districtName = spawn.name
+                input.infoText = "\(spawn.name) — echte Stadtzellen werden gestreamt."
+                replanStreaming(force: true)
+                staticDirty = true
+            }
+            if sceneActive {
+                let gamePos = playerGamePosition()
+                if simd_length(gamePos - lastPlanGamePos) > 25 {
+                    replanStreaming(force: false)
+                }
+            }
             carZ += dt * 11
             if carZ > 52 { carZ = -52 }
             // Simple car collision: push the player aside. No cars
@@ -1002,8 +1058,8 @@ struct PlayableGameView: UIViewRepresentable {
             }
             // Collision: circle vs solid AABBs, world bounds.
             if sceneActive {
-                player.x = min(95, max(-95, player.x))
-                player.z = min(95, max(-95, player.z))
+                player.x = min(600, max(-600, player.x))
+                player.z = min(600, max(-600, player.z))
                 for box in collisionBoxes {
                     let closestX = min(max(player.x, box.min.x), box.max.x)
                     let closestZ = min(max(player.z, box.min.y), box.max.y)
@@ -1545,6 +1601,53 @@ struct PlayableGameView: UIViewRepresentable {
                   -(point.y - sceneOrigin.y))
         }
 
+
+        /// Player position in game coordinates (x, y ground plane).
+        private func playerGamePosition() -> SIMD2<Float> {
+            SIMD2(sceneOrigin.x + player.x, sceneOrigin.y - player.z)
+        }
+
+        /// Runs the C++ streaming planner over all extracted scene
+        /// cells; marks static batches dirty when the active set or
+        /// an LOD tier changes. Hysteresis lives in the planner
+        /// (load < 220 m bbox distance, unload > 300 m).
+        private func replanStreaming(force: Bool) {
+            guard !allScenes.isEmpty else { return }
+            let gamePos = playerGamePosition()
+            if !force && simd_length(gamePos - lastPlanGamePos) <= 25 {
+                return
+            }
+            lastPlanGamePos = gamePos
+            var bboxes: [Float] = []
+            bboxes.reserveCapacity(allScenes.count * 6)
+            var counts: [Int32] = []
+            var was: [UInt8] = []
+            for (index, cell) in allScenes.enumerated() {
+                bboxes.append(contentsOf: cell.worldBBox)
+                counts.append(Int32(clamping: cell.instances.count))
+                was.append(index < sceneLod.count && sceneLod[index] < 3
+                           ? 1 : 0)
+            }
+            var lod = [UInt8](repeating: 3, count: allScenes.count)
+            let active = bboxes.withUnsafeBufferPointer { bboxPtr in
+                counts.withUnsafeBufferPointer { countPtr in
+                    was.withUnsafeBufferPointer { wasPtr in
+                        lod.withUnsafeMutableBufferPointer { lodPtr in
+                            sdiePlanSceneStreaming(
+                                bboxPtr.baseAddress, countPtr.baseAddress,
+                                wasPtr.baseAddress,
+                                Int32(allScenes.count),
+                                gamePos.x, gamePos.y, lodPtr.baseAddress)
+                        }
+                    }
+                }
+            }
+            if active >= 0 && lod != sceneLod {
+                sceneLod = lod
+                staticDirty = true
+            }
+        }
+
         /// Builds static batches from scene instances: every instance
         /// matrix places its ref mesh at the original world position.
         /// Culled by transformed AABB distance to the spawn, capped by
@@ -1554,82 +1657,96 @@ struct PlayableGameView: UIViewRepresentable {
             staticBatches = [:]
             staticDraws = []
             collisionBoxes = []
-            guard let scene, !realMeshes.isEmpty else { return }
+            guard sceneActive, !realMeshes.isEmpty else { return }
             var meshesById: [UInt32: [RealMesh]] = [:]
             for mesh in realMeshes where mesh.resourceId != 0 {
                 meshesById[mesh.resourceId, default: []].append(mesh)
             }
-            // Entry 2033 merged geo is NOT rendered: its mesh has no
-            // UV stream (field 19 points at the quantized vertex
-            // stream itself), so it is collision/occlusion geo.
-            // Rendering it produced huge pink atlas slabs over the
-            // street (offline preview, 24.12.). The visible city
-            // comes from entry 1496 instances, incl. w2=15 merged
-            // building meshes with real UVs.
-            let geoMeshes: [RealMesh] = []
+            // City streaming (1.8.0): every active scene cell around
+            // the player contributes instances; LOD tier filters by
+            // instance size (near: all, medium: extent > 2 m or geo,
+            // far: extent > 6 m or geo). Merged geo without UVs
+            // (entry 2033 style, DIFFUSE_CELL atlas) is skipped by
+            // the decal/blocking name filter and missing meshes.
+            let gamePos = playerGamePosition()
             struct Placed {
                 var instance: SceneInstance
                 var meshes: [RealMesh]
                 var distance: Float
                 var isGeo: Bool
+                var refId: UInt32
             }
             var placed: [Placed] = []
-            func consider(_ instance: SceneInstance, meshes: [RealMesh],
-                          isGeo: Bool) {
-                guard instance.matrix.count == 16, instance.box.count == 6,
-                      !meshes.isEmpty else { return }
-                // World AABB from transformed local box corners.
-                var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
-                var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-                for corner in 0..<8 {
-                    let local = SIMD3<Float>(
-                        corner & 1 == 0 ? instance.box[0] : instance.box[3],
-                        corner & 2 == 0 ? instance.box[1] : instance.box[4],
-                        corner & 4 == 0 ? instance.box[2] : instance.box[5])
-                    let world = transform(local, by: instance.matrix)
-                    lo = simd_min(lo, world)
-                    hi = simd_max(hi, world)
+            var activeScenes = 0
+            for (cellIndex, cell) in allScenes.enumerated() {
+                let lod: UInt8 = cellIndex < sceneLod.count
+                    ? sceneLod[cellIndex] : 3
+                guard lod < 3 else { continue }
+                activeScenes += 1
+                for instance in cell.instances where instance.refIndex >= 0
+                    && instance.refIndex < cell.refs.count {
+                    let ref = cell.refs[instance.refIndex]
+                    let name = ref.name.uppercased()
+                    if name.contains("DECAL") || name.hasPrefix("BLOB") ||
+                        name.contains("COLLISION") ||
+                        name.contains("BLOCKING") {
+                        continue
+                    }
+                    guard instance.matrix.count == 16,
+                          instance.box.count == 6 else { continue }
+                    let meshes = meshesById[ref.modelId] ?? []
+                    guard !meshes.isEmpty else { continue }
+                    var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+                    var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+                    for corner in 0..<8 {
+                        let local = SIMD3<Float>(
+                            corner & 1 == 0 ? instance.box[0] : instance.box[3],
+                            corner & 2 == 0 ? instance.box[1] : instance.box[4],
+                            corner & 4 == 0 ? instance.box[2] : instance.box[5])
+                        let world = transform(local, by: instance.matrix)
+                        lo = simd_min(lo, world)
+                        hi = simd_max(hi, world)
+                    }
+                    let center = (lo + hi) / 2
+                    let extent = hi - lo
+                    let distance = simd_length(
+                        SIMD2(center.x - gamePos.x, center.y - gamePos.y))
+                    let reach = distance -
+                        simd_length(SIMD2(extent.x, extent.y)) / 2
+                    let isGeo = instance.w2 == 15
+                    let diag = simd_length(extent)
+                    // Per-instance culling + LOD size filter.
+                    if reach > 320 { continue }
+                    if lod == 1 && !isGeo && diag < 2 { continue }
+                    if lod == 2 && !isGeo && diag < 6 { continue }
+                    if reach > 200 && !isGeo && diag < 6 { continue }
+                    placed.append(Placed(
+                        instance: instance, meshes: meshes,
+                        distance: max(reach, 0), isGeo: isGeo,
+                        refId: ref.modelId))
+                    // Collision follows the player: ground-level
+                    // AABBs within 70 m, rebuilt on every replan.
+                    if !isGeo, extent.x < 14, extent.y < 14,
+                       extent.z > 0.4, extent.z < 8,
+                       lo.z < sceneOrigin.z + player.y + 2.5,
+                       hi.z > sceneOrigin.z + player.y + 0.4,
+                       reach < 70 {
+                        let a = gameToRender(lo)
+                        let b = gameToRender(hi)
+                        collisionBoxes.append((
+                            min: SIMD2(min(a.x, b.x), min(a.z, b.z)),
+                            max: SIMD2(max(a.x, b.x), max(a.z, b.z))))
+                    }
                 }
-                let center = (lo + hi) / 2
-                let distance = simd_length(
-                    SIMD2(center.x - sceneOrigin.x, center.y - sceneOrigin.y))
-                let extent = hi - lo
-                let reach = distance - simd_length(SIMD2(extent.x, extent.y)) / 2
-                guard isGeo || reach < 95 else { return }
-                placed.append(Placed(instance: instance, meshes: meshes,
-                                     distance: max(reach, 0), isGeo: isGeo))
-                // AABB collision for ground-level props/building bases.
-                if !isGeo, extent.x < 14, extent.y < 14,
-                   extent.z > 0.4, extent.z < 8,
-                   lo.z < sceneOrigin.z + 2.5, hi.z > sceneOrigin.z + 0.4,
-                   reach < 60 {
-                    let a = gameToRender(lo)
-                    let b = gameToRender(hi)
-                    collisionBoxes.append((
-                        min: SIMD2(min(a.x, b.x), min(a.z, b.z)),
-                        max: SIMD2(max(a.x, b.x), max(a.z, b.z))))
-                }
-            }
-            if let geoScene {
-                for instance in geoScene.instances where instance.refIndex >= 0 {
-                    consider(instance, meshes: geoMeshes, isGeo: true)
-                }
-            }
-            for instance in scene.instances where instance.refIndex >= 0 {
-                let ref = scene.refs[instance.refIndex]
-                let name = ref.name.uppercased()
-                if name.contains("DECAL") || name.hasPrefix("BLOB") ||
-                    name.contains("COLLISION") || name.contains("BLOCKING") {
-                    continue
-                }
-                consider(instance, meshes: meshesById[ref.modelId] ?? [],
-                         isGeo: instance.w2 == 15)
             }
             placed.sort {
                 if $0.isGeo != $1.isGeo { return $0.isGeo }
                 return $0.distance < $1.distance
             }
-            var vertexBudget = 750_000
+            // M4 budget: Night Market measured 250k tris at 60 fps;
+            // 900k indices across active cells keeps headroom for
+            // dynamic batches, shadows and MSAA.
+            var vertexBudget = 900_000
             var renderedInstances = 0
             var resolvedRefs = Set<UInt32>()
             for item in placed {
@@ -1637,10 +1754,7 @@ struct PlayableGameView: UIViewRepresentable {
                 if cost > vertexBudget && !item.isGeo { continue }
                 vertexBudget -= cost
                 renderedInstances += 1
-                if item.instance.refIndex >= 0 {
-                    resolvedRefs.insert(
-                        scene.refs[item.instance.refIndex].modelId)
-                }
+                resolvedRefs.insert(item.refId)
                 for mesh in item.meshes {
                     appendSceneMesh(mesh, matrix: item.instance.matrix,
                                     into: &staticBatches)
@@ -1648,8 +1762,9 @@ struct PlayableGameView: UIViewRepresentable {
                 if vertexBudget <= 0 { break }
             }
             let triangles = staticBatches.values.reduce(0) { $0 + $1.count } / 3
-            let label = "Night Market (Original): \(renderedInstances) Instanzen · " +
-                "\(resolvedRefs.count)/\(scene.refs.count) Refs · \(triangles) Tris"
+            let label = "\(input.districtName) · Stadt-Streaming: " +
+                "\(activeScenes)/\(allScenes.count) Zellen · " +
+                "\(renderedInstances) Instanzen · \(triangles) Tris"
             if label != input.sceneMeshNames {
                 DispatchQueue.main.async { [input] in
                     input.sceneMeshNames = label

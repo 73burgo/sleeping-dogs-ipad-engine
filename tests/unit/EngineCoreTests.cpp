@@ -152,7 +152,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.7.0", "engine version is 1.7.0");
+    passed &= check(sdie::engineVersion() == "1.8.0", "engine version is 1.8.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -225,6 +225,79 @@ int main() {
                     "corner cell uses far LOD");
     passed &= check(sdie::CellCoordHash{}({1, 2}) != sdie::CellCoordHash{}({2, 1}),
                     "cell hash distinguishes axis order");
+
+    // City scene streaming (1.8.0): bbox distance, hysteresis, LOD
+    // tiers and the instance budget, on real district coordinates
+    // (Night Market / Central / Kennedy Town / Aberdeen bboxes).
+    {
+        auto cell = [](int entry, float x0, float y0, float x1, float y1,
+                       int instances) {
+            sdie::SceneCell c;
+            c.entryIndex = entry;
+            c.bbox[0] = x0; c.bbox[1] = y0; c.bbox[2] = 0;
+            c.bbox[3] = x1; c.bbox[4] = y1; c.bbox[5] = 150;
+            c.instanceCount = instances;
+            return c;
+        };
+        const std::vector<sdie::SceneCell> city = {
+            cell(1496, 959, -342, 1170, -127, 2508),   // Night Market
+            cell(519, -137, 363, 289, 813, 2898),       // Central/Soho
+            cell(4317, -810, 467, -522, 816, 3183),     // Kennedy Town
+            cell(5176, -496, -339, -208, -41, 2946),    // Aberdeen
+            cell(1190, 776, -455, 1170, -94, 3260),     // North Point
+        };
+        passed &= check(nearlyEqual(
+            sdie::sceneBBoxDistance(city[0], 1039, -240), 0.0),
+            "player inside Night Market bbox");
+        const auto atMarket = sdie::planSceneStreaming(
+            city, std::vector<bool>(city.size(), false), 1039, -240);
+        passed &= check(atMarket.entries[0].lod == sdie::LevelOfDetail::Near &&
+                        atMarket.entries[0].load,
+                        "Night Market loads near at spawn");
+        passed &= check(atMarket.entries[4].lod == sdie::LevelOfDetail::Near,
+                        "overlapping North Point cell also active");
+        passed &= check(atMarket.entries[1].lod == sdie::LevelOfDetail::Culled &&
+                        atMarket.entries[2].lod == sdie::LevelOfDetail::Culled &&
+                        atMarket.entries[3].lod == sdie::LevelOfDetail::Culled,
+                        "far districts culled at Night Market");
+        // Hysteresis: 250 m outside the bbox keeps a loaded scene,
+        // but does not load a fresh one (load 220 < 250 < unload 300).
+        const std::vector<sdie::SceneCell> one = {city[0]};
+        const auto kept = sdie::planSceneStreaming(one, {true}, 1039, 123);
+        passed &= check(kept.entries[0].lod == sdie::LevelOfDetail::Far &&
+                        !kept.entries[0].unload,
+                        "hysteresis keeps loaded scene at 250 m");
+        const auto fresh = sdie::planSceneStreaming(one, {false}, 1039, 123);
+        passed &= check(fresh.entries[0].lod == sdie::LevelOfDetail::Culled,
+                        "fresh scene does not load at 250 m");
+        const auto dropped = sdie::planSceneStreaming(one, {true}, 1039, 300);
+        passed &= check(dropped.entries[0].unload,
+                        "scene unloads beyond 300 m");
+        // Budget: nearest scenes win, the rest stay culled.
+        sdie::StreamingBudget tight;
+        tight.maxActiveInstances = 3000;
+        const auto capped = sdie::planSceneStreaming(
+            city, std::vector<bool>(city.size(), false), 1039, -240, tight);
+        passed &= check(capped.activeScenes == 1 &&
+                        capped.activeInstances == 2508,
+                        "instance budget caps active scenes");
+        // Walking Central -> Kennedy Town swaps the active district.
+        const auto atCentral = sdie::planSceneStreaming(
+            city, std::vector<bool>(city.size(), false), 76, 588);
+        const auto atKennedy = sdie::planSceneStreaming(
+            city, {false, true, false, false, false}, -666, 641);
+        passed &= check(atCentral.entries[1].lod == sdie::LevelOfDetail::Near,
+                        "Central active in Central");
+        passed &= check(atKennedy.entries[2].lod == sdie::LevelOfDetail::Near &&
+                        atKennedy.entries[1].unload,
+                        "Kennedy Town loads, Central unloads");
+        const std::vector<sdie::SceneCell> sentinel = {
+            cell(572, -100000, -100000, 100000, 100000, 3)};
+        const auto sentinelPlan = sdie::planSceneStreaming(
+            sentinel, {false}, 1039, -240);
+        passed &= check(sentinelPlan.activeScenes == 0,
+                        "sentinel bbox scene never streams in");
+    }
 
     passed &= check(sdie::classifyGameDataPath("sdhdship.exe") == sdie::GameDataCategory::ExecutableOrLibrary,
                     "game data executable classification");

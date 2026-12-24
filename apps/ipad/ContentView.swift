@@ -107,6 +107,9 @@ struct ContentView: View {
                                     input.interactPressed = false
                                 }
                             }
+                            controlButton("Stadt", systemImage: "building.2.fill") {
+                                input.districtRequest += 1
+                            }
                             controlButton("Jump", systemImage: "arrow.up.circle.fill") {
                                 input.jumpPressed = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
