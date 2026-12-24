@@ -1,6 +1,7 @@
 #include "sdie/ChunkTree.hpp"
 #include "sdie/Collision.hpp"
 #include "sdie/CombatAI.hpp"
+#include "sdie/Crowd.hpp"
 #include "sdie/CityCatalog.hpp"
 #include "sdie/DdsDecode.hpp"
 #include "sdie/DynamicResolution.hpp"
@@ -15,7 +16,9 @@
 #include "sdie/Qcmp.hpp"
 #include "sdie/ResourceSignature.hpp"
 #include "sdie/RoadNetwork.hpp"
+#include "sdie/StoryMissions.hpp"
 #include "sdie/WorldStreaming.hpp"
+#include "sdie/WwiseHirc.hpp"
 
 #include <algorithm>
 #include <array>
@@ -156,7 +159,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "2.3.0", "engine version is 2.3.0");
+    passed &= check(sdie::engineVersion() == "2.4.0", "engine version is 2.4.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -266,7 +269,7 @@ int main() {
                         "far districts culled at Night Market");
         // Hysteresis: 390 m outside the bbox keeps a loaded scene,
         // but does not load a fresh one (load 340 < 390 < unload 440;
-        // radii raised in 2.3.0 when instancing replaced the
+        // radii raised in 2.4.0 when instancing replaced the
         // density-killing render budget).
         const std::vector<sdie::SceneCell> one = {city[0]};
         const auto kept = sdie::planSceneStreaming(one, {true}, 1039, 263);
@@ -1745,7 +1748,7 @@ int main() {
                         "ground height from AABB top");
     }
 
-    // Combat AI (2.3.0): approach -> circle -> telegraph (counter
+    // Combat AI (2.4.0): approach -> circle -> telegraph (counter
     // window) -> strike damages Wei -> recover; hits stun; KO ends.
     {
         using namespace sdie::combat;
@@ -1804,6 +1807,565 @@ int main() {
                         "road bridge rejects truncated chunk");
     }
 
+    // Wwise HIRC event audio (2.4): Event -> Play action -> container
+    // -> Sound/Track -> media, on a synthetic version-65 bank built
+    // with the layouts verified against the real game banks.
+    {
+        using namespace sdie;
+        passed &= check(wwiseIdHash("init") == 1355168291U,
+                        "hirc name hash matches Init bank id");
+        passed &= check(wwiseIdHash("PLAY_FOOTSTEPS") ==
+                            wwiseIdHash("play_footsteps"),
+                        "hirc name hash is case-insensitive");
+
+        auto put32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+            for (int i = 0; i < 4; ++i) {
+                out.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+            }
+        };
+        auto object = [&](std::vector<std::uint8_t>& hirc, std::uint8_t type,
+                          std::uint32_t id,
+                          const std::vector<std::uint8_t>& body) {
+            hirc.push_back(type);
+            put32(hirc, static_cast<std::uint32_t>(4 + body.size()));
+            put32(hirc, id);
+            hirc.insert(hirc.end(), body.begin(), body.end());
+        };
+        auto nodeBase = [&](std::vector<std::uint8_t>& body,
+                            std::uint32_t parent) {
+            body.push_back(0); // override parent FX
+            body.push_back(0); // FX count
+            put32(body, 0);    // bus id
+            put32(body, parent);
+        };
+        auto embeddedSound = [&](std::uint32_t media, std::uint32_t parent) {
+            std::vector<std::uint8_t> body;
+            put32(body, hircPluginVorbis);
+            put32(body, hircStreamEmbedded);
+            put32(body, media);
+            put32(body, 777);  // bank id
+            put32(body, 1234); // offset in bank
+            put32(body, 567);  // media size
+            body.push_back(0);
+            nodeBase(body, parent);
+            return body;
+        };
+        auto streamedSound = [&](std::uint32_t media, std::uint32_t parent) {
+            std::vector<std::uint8_t> body;
+            put32(body, hircPluginVorbis);
+            put32(body, hircStreamStreamed);
+            put32(body, media);
+            put32(body, media);
+            body.push_back(0);
+            nodeBase(body, parent);
+            return body;
+        };
+        auto container = [&](std::uint32_t parent) {
+            std::vector<std::uint8_t> body;
+            nodeBase(body, parent);
+            body.resize(16, 0);
+            return body;
+        };
+        auto action = [&](std::uint8_t actionType, std::uint32_t target) {
+            std::vector<std::uint8_t> body{3, actionType};
+            put32(body, target);
+            body.resize(13, 0);
+            return body;
+        };
+        auto event = [&](std::vector<std::uint32_t> actions) {
+            std::vector<std::uint8_t> body;
+            put32(body, static_cast<std::uint32_t>(actions.size()));
+            for (std::uint32_t id : actions) {
+                put32(body, id);
+            }
+            return body;
+        };
+
+        std::vector<std::uint8_t> hirc;
+        put32(hirc, 16); // object count
+        object(hirc, 2, 1001, embeddedSound(5001, 2001));
+        object(hirc, 2, 1002, streamedSound(5002, 2001));
+        object(hirc, 5, 2001, container(0)); // random container
+        object(hirc, 3, 3001, action(4, 2001)); // Play
+        object(hirc, 3, 3002, action(1, 2001)); // Stop
+        object(hirc, 4, 4001, event({3001, 3002}));
+        object(hirc, 2, 1003, embeddedSound(5003, 2002));
+        object(hirc, 2, 1004, streamedSound(5004, 2002));
+        object(hirc, 9, 2002, container(0)); // blend container
+        object(hirc, 3, 3003, action(4, 2002));
+        object(hirc, 4, 4002, event({3003}));
+        {
+            std::vector<std::uint8_t> segment(42, 0);
+            segment[34] = 1; // track count at 34 + 5 * property count
+            segment[38] = 0xED; // track id 1005 = 0x3ED
+            segment[39] = 0x03;
+            object(hirc, 10, 2003, segment);
+            std::vector<std::uint8_t> track;
+            put32(track, 1); // source count
+            put32(track, hircPluginVorbis);
+            put32(track, hircStreamStreamed);
+            put32(track, 5005);
+            put32(track, 5005);
+            track.push_back(0);
+            object(hirc, 11, 1005, track);
+        }
+        object(hirc, 3, 3004, action(4, 2003));
+        object(hirc, 4, 4003, event({3004}));
+        {
+            std::vector<std::uint8_t> synth(40, 0);
+            synth[2] = 0x66; // synth plugin 0x00660002, no media file
+            synth[0] = 0x02;
+            object(hirc, 2, 1006, synth);
+        }
+        // (16 objects above; the synth sound has no Play event here.)
+
+        std::vector<std::uint8_t> bank;
+        bank.insert(bank.end(), {'B', 'K', 'H', 'D'});
+        put32(bank, 8);
+        put32(bank, 65);  // bank version
+        put32(bank, 777); // bank id
+        bank.insert(bank.end(), {'H', 'I', 'R', 'C'});
+        put32(bank, static_cast<std::uint32_t>(hirc.size()));
+        bank.insert(bank.end(), hirc.begin(), hirc.end());
+
+        const HircBank parsed = parseHircBank(bank.data(), bank.size());
+        passed &= check(parsed.success && parsed.version == 65 &&
+                            parsed.bankId == 777 &&
+                            parsed.objects.size() == 16,
+                        "hirc bank parses with object count");
+        passed &= check(parsed.typeCounts[4] == 3 &&
+                            parsed.typeCounts[2] == 5,
+                        "hirc type counts");
+
+        WwiseHircIndex index;
+        passed &= check(index.addBank(bank.data(), bank.size()),
+                        "hirc index accepts bank");
+        passed &= check(index.eventCount() == 3 && index.bankCount() == 1,
+                        "hirc index stats");
+
+        // Random container: one of the two sounds, seed-dependent,
+        // embedded fields carried through when that child is picked.
+        bool sawEmbedded = false;
+        bool sawStreamed = false;
+        for (std::uint32_t seed = 1; seed <= 32; ++seed) {
+            const HircEventResolution r = index.resolveEvent(4001, seed);
+            passed &= check(r.found && r.sounds.size() == 1 &&
+                                r.nonPlayActionTypes.size() == 1 &&
+                                r.nonPlayActionTypes[0] == 1,
+                            "hirc event resolves play, reports stop");
+            if (!r.sounds.empty() && r.sounds[0].mediaId == 5001) {
+                sawEmbedded = true;
+                passed &= check(r.sounds[0].streamType ==
+                                        hircStreamEmbedded &&
+                                    r.sounds[0].bankId == 777 &&
+                                    r.sounds[0].offsetInBank == 1234 &&
+                                    r.sounds[0].mediaSize == 567 &&
+                                    r.sounds[0].viaObjectId == 2001,
+                                "hirc embedded media location");
+            }
+            if (!r.sounds.empty() && r.sounds[0].mediaId == 5002) {
+                sawStreamed = true;
+                passed &= check(r.sounds[0].streamType ==
+                                    hircStreamStreamed,
+                                "hirc streamed media");
+            }
+        }
+        passed &= check(sawEmbedded && sawStreamed,
+                        "hirc random container varies with seed");
+
+        // Blend container layers all children.
+        const HircEventResolution blend = index.resolveEvent(4002);
+        passed &= check(blend.sounds.size() == 2,
+                        "hirc blend resolves all children");
+        // Music segment -> track -> streamed media.
+        const HircEventResolution music = index.resolveEvent(4003);
+        passed &= check(music.sounds.size() == 1 &&
+                            music.sounds[0].mediaId == 5005,
+                        "hirc music segment resolves track media");
+        // Unknown event and synth sound produce no media.
+        passed &= check(!index.resolveEvent(999999).found,
+                        "hirc unknown event not found");
+        passed &= check(index.resolveObject(1006, 777).empty(),
+                        "hirc synth sound has no media");
+
+        // Truncated bank is rejected, index unchanged.
+        passed &= check(!index.addBank(bank.data(), bank.size() - 3),
+                        "hirc truncated bank rejected");
+        passed &= check(index.bankCount() == 1,
+                        "hirc index unchanged after bad bank");
+
+        // C ABI used by Swift.
+        void* handle = sdie_hirc_create();
+        passed &= check(handle != nullptr &&
+                            sdie_hirc_add_bank(handle, bank.data(),
+                                               bank.size()) == 1,
+                        "hirc C ABI add bank");
+        std::uint32_t mediaIds[4] = {};
+        std::uint32_t streamTypes[4] = {};
+        const int written = sdie_hirc_resolve_event(
+            handle, 4002, 1, mediaIds, streamTypes, nullptr, nullptr,
+            nullptr, 4);
+        passed &= check(written == 2 && mediaIds[0] == 5003 &&
+                            mediaIds[1] == 5004,
+                        "hirc C ABI resolve event");
+        std::uint32_t banks = 0;
+        std::uint32_t objects = 0;
+        std::uint32_t events = 0;
+        sdie_hirc_stats(handle, &banks, &objects, &events);
+        passed &= check(banks == 1 && objects == 16 && events == 3,
+                        "hirc C ABI stats");
+        passed &= check(sdie_wwise_id_hash("init") == 1355168291U,
+                        "hirc C ABI name hash");
+        sdie_hirc_destroy(handle);
+    }
+
+    // Crowd (2.4.0): dense sidewalk flow from real NPC sets,
+    // spawn/despawn ring, avoidance, panic reactions, perf caps.
+    {
+        using namespace sdie::crowd;
+        std::size_t setCount = 0;
+        const NpcSet* sets = npcSets(setCount);
+        passed &= check(setCount >= 24, "crowd npc set catalog size");
+        bool setsSane = true;
+        for (std::size_t i = 0; i < setCount; ++i) {
+            setsSane &= sets[i].bodyEntry >= 0 && sets[i].headEntry >= 0 &&
+                        sets[i].bodyName != nullptr &&
+                        sets[i].headName != nullptr;
+        }
+        passed &= check(setsSane, "crowd npc sets have verified entries");
+        passed &= check(std::string(walkClip(0)) == "PED_Walk_CYC_2" &&
+                            std::string(idleClip(0)) ==
+                                "PED_Idle_HandsInPockets",
+                        "crowd real PED clip names");
+
+        Config config;
+        config.maxPeds = 500; // must clamp to the iPad hard cap
+        config.seed = 42;
+        Crowd crowd(config);
+        passed &= check(crowd.config().maxPeds == 96,
+                        "crowd population hard cap clamps");
+        // Street grid around origin: sidewalks + a market lane.
+        for (int i = -2; i <= 2; ++i) {
+            const float c = static_cast<float>(i) * 30.0F;
+            crowd.addSegment({{-90.0F, c}, {90.0F, c}, 10.0F, 3.0F,
+                              SegmentKind::Sidewalk});
+            crowd.addSegment({{c, -90.0F}, {c, 90.0F}, 10.0F, 3.0F,
+                              SegmentKind::Sidewalk});
+        }
+        crowd.addSegment({{-60.0F, 8.0F}, {60.0F, 8.0F}, 10.0F, 5.0F,
+                          SegmentKind::Market});
+        passed &= check(crowd.addSegment({{0.0F, 0.0F}, {0.4F, 0.0F},
+                                          0.0F, 2.0F,
+                                          SegmentKind::Sidewalk}) == -1,
+                        "crowd rejects degenerate segment");
+
+        StepStats crowdStats;
+        for (int frame = 0; frame < 240; ++frame) {
+            crowdStats = crowd.step(1.0F / 30.0F, {0.0F, 0.0F}, 10.0F,
+                               {0.0F, 0.0F}, nullptr, 0);
+        }
+        passed &= check(crowdStats.active >= 24,
+                        "crowd reaches dense population");
+        passed &= check(crowdStats.active <= crowd.config().maxPeds,
+                        "crowd respects population cap");
+        bool noPopIn = true;
+        bool setsUsed = false;
+        int distinctSets[64] = {};
+        for (const Ped& ped : crowd.peds()) {
+            if (!ped.active) continue;
+            const float d = std::sqrt(ped.pos.x * ped.pos.x +
+                                      ped.pos.y * ped.pos.y);
+            noPopIn &= d <= crowd.config().despawnRadius + 1.0F;
+            if (ped.setIndex >= 0 && ped.setIndex < 64) {
+                distinctSets[ped.setIndex] = 1;
+            }
+        }
+        int distinct = 0;
+        for (int v : distinctSets) distinct += v;
+        setsUsed = distinct >= 8;
+        passed &= check(noPopIn, "crowd peds stay inside despawn ring");
+        passed &= check(setsUsed, "crowd uses varied real npc sets");
+
+        // Determinism: same seed + segments => same population.
+        Crowd again(config);
+        for (int i = -2; i <= 2; ++i) {
+            const float c = static_cast<float>(i) * 30.0F;
+            again.addSegment({{-90.0F, c}, {90.0F, c}, 10.0F, 3.0F,
+                              SegmentKind::Sidewalk});
+            again.addSegment({{c, -90.0F}, {c, 90.0F}, 10.0F, 3.0F,
+                              SegmentKind::Sidewalk});
+        }
+        again.addSegment({{-60.0F, 8.0F}, {60.0F, 8.0F}, 10.0F, 5.0F,
+                          SegmentKind::Market});
+        StepStats againStats;
+        for (int frame = 0; frame < 240; ++frame) {
+            againStats = again.step(1.0F / 30.0F, {0.0F, 0.0F}, 10.0F,
+                                    {0.0F, 0.0F}, nullptr, 0);
+        }
+        passed &= check(againStats.active == crowdStats.active,
+                        "crowd simulation is deterministic");
+
+        // Combat panic: peds near the fight flee, then calm down
+        // and rejoin the sidewalk flow.
+        const Threat fight{ThreatKind::Combat, {0.0F, 0.0F},
+                           {0.0F, 0.0F}, 26.0F};
+        int fleeing = 0;
+        for (int frame = 0; frame < 30; ++frame) {
+            const StepStats s = crowd.step(1.0F / 30.0F, {0.0F, 0.0F},
+                                           10.0F, {0.0F, 0.0F},
+                                           &fight, 1);
+            fleeing = std::max(fleeing, s.fleeing);
+        }
+        passed &= check(fleeing >= 3, "crowd flees from combat");
+        for (int frame = 0; frame < 30 * 14; ++frame) {
+            crowdStats = crowd.step(1.0F / 30.0F, {0.0F, 0.0F}, 10.0F,
+                               {0.0F, 0.0F}, nullptr, 0);
+        }
+        passed &= check(crowdStats.fleeing == 0 && crowdStats.active >= 20,
+                        "crowd calms down and rejoins flow");
+
+        // Fast vehicle: peds in its path jump aside; a slow car
+        // scares nobody.
+        const Threat slowCar{ThreatKind::Vehicle, {-40.0F, 0.0F},
+                             {2.0F, 0.0F}, 0.0F};
+        crowdStats = crowd.step(1.0F / 30.0F, {0.0F, 0.0F}, 10.0F,
+                           {0.0F, 0.0F}, &slowCar, 1);
+        passed &= check(crowdStats.fleeing == 0,
+                        "crowd ignores slow vehicle");
+        const Threat fastCar{ThreatKind::Vehicle, {-20.0F, 0.0F},
+                             {16.0F, 0.0F}, 0.0F};
+        fleeing = 0;
+        for (int frame = 0; frame < 20; ++frame) {
+            const StepStats s = crowd.step(1.0F / 30.0F, {0.0F, 0.0F},
+                                           10.0F, {0.0F, 0.0F},
+                                           &fastCar, 1);
+            fleeing = std::max(fleeing, s.fleeing);
+        }
+        passed &= check(fleeing >= 1,
+                        "crowd jumps aside from fast vehicle");
+
+        // Despawn/recycle: teleporting Wei far away empties the
+        // old ring and repopulates around the new position.
+        for (int frame = 0; frame < 30 * 6; ++frame) {
+            crowdStats = crowd.step(1.0F / 30.0F, {500.0F, 500.0F}, 10.0F,
+                               {0.0F, 0.0F}, nullptr, 0);
+        }
+        passed &= check(crowdStats.active == 0,
+                        "crowd despawns outside segment area");
+
+        // C bridge used by Swift.
+        sdie_crowd_reset(7, 32);
+        passed &= check(sdie_crowd_add_segment(-80.0F, 20.0F, 80.0F,
+                                               20.0F, 10.0F, 3.0F,
+                                               0) == 0,
+                        "crowd bridge adds segment");
+        sdie_crowd_add_segment(-80.0F, -20.0F, 80.0F, -20.0F, 10.0F,
+                               5.0F, 2);
+        int bridgeActive = 0;
+        for (int frame = 0; frame < 180; ++frame) {
+            bridgeActive = sdie_crowd_step(1.0F / 30.0F, 0.0F, 0.0F,
+                                           10.0F, 0.0F, 0.0F,
+                                           nullptr, 0);
+        }
+        float pedOut[9] = {};
+        passed &= check(bridgeActive > 0 &&
+                            sdie_crowd_get(0, pedOut) == 1 &&
+                            sdie_crowd_get(9999, pedOut) == 0,
+                        "crowd bridge steps and reads peds");
+        passed &= check(sdie_crowd_set_count() ==
+                                static_cast<int>(setCount) &&
+                            sdie_crowd_set_body_entry(0) == 27 &&
+                            sdie_crowd_set_head_entry(0) == 2863 &&
+                            sdie_crowd_set_body_entry(9999) == -1,
+                        "crowd bridge npc set entries");
+    }
+
+    // Mission scripting (2.4.0): extended chain, objective chain
+    // with markers, rewards, unlock rules, save-state roundtrip.
+    {
+        using namespace sdie::story;
+        std::size_t missionCount = 0;
+        const Mission* all = missions(missionCount);
+        passed &= check(missionCount == 9 && validateChain(),
+                        "story chain extended to nine missions");
+        passed &= check(std::strcmp(all[5].id, "club-bam-bam") == 0 &&
+                            std::strcmp(all[6].id,
+                                        "meet-the-new-boss") == 0 &&
+                            std::strcmp(all[7].id, "uncle-po") == 0 &&
+                            std::strcmp(all[8].id, "hotshot-lead") == 0 &&
+                            all[8].kind == MissionKind::PoliceCase,
+                        "story next missions after mrs chu");
+        const Mission* bamBam = findMission("club-bam-bam");
+        passed &= check(bamBam != nullptr && bamBam->sceneCount == 3 &&
+                            bamBam->scenes[1].entryIndex == 164 &&
+                            bamBam->scenes[1].faceEntry == 272 &&
+                            nearlyEqual(bamBam->scenes[1].durationSeconds,
+                                        34.233, 0.01),
+                        "club bam bam NIS data verified");
+        const Mission* newBoss = findMission("meet-the-new-boss");
+        passed &= check(newBoss != nullptr &&
+                            newBoss->sceneCount == 7 &&
+                            newBoss->scenes[0].entryIndex == 268 &&
+                            newBoss->scenes[6].frames == 3350,
+                        "meet the new boss NIS data verified");
+        const Mission* unclePo = findMission("uncle-po");
+        passed &= check(unclePo != nullptr &&
+                            unclePo->sceneCount == 6 &&
+                            unclePo->scenes[4].weiClip == nullptr,
+                        "uncle po patsy scene has no Wei clip");
+        passed &= check(nextMission("mrs-chus-revenge") == bamBam &&
+                            nextMission("hotshot-lead") == nullptr,
+                        "story chain order after extension");
+
+        // Every mission has a script whose steps reference real
+        // objectives and NIS scenes.
+        bool scriptsSane = true;
+        for (std::size_t i = 0; i < missionCount; ++i) {
+            std::size_t stepCount = 0;
+            const ScriptStep* steps = scriptSteps(all[i].id, stepCount);
+            scriptsSane &= steps != nullptr && stepCount > 0;
+            for (std::size_t s = 0; steps != nullptr && s < stepCount;
+                 ++s) {
+                scriptsSane &=
+                    steps[s].objectiveIndex >= 0 &&
+                    static_cast<std::size_t>(steps[s].objectiveIndex) <
+                        all[i].objectiveCount &&
+                    steps[s].markerRadius > 0.0F &&
+                    steps[s].sceneIndex <
+                        static_cast<int>(all[i].sceneCount);
+            }
+            const Reward reward = rewardFor(all[i].id);
+            scriptsSane &= reward.cashHkd > 0 &&
+                           (reward.triadXp > 0 || reward.copXp > 0);
+        }
+        passed &= check(scriptsSane, "mission scripts and rewards sane");
+
+        // Unlock rules: triad chain gates, police cases parallel.
+        SaveState save;
+        passed &= check(isAvailable(save, 0) && !isAvailable(save, 1) &&
+                            missionState(save, 5) ==
+                                MissionState::Locked,
+                        "mission unlock starts at vendor extortion");
+        save.completedMask = 0x3U; // vendor + amanda done
+        passed &= check(isAvailable(save, 2) && isAvailable(save, 3),
+                        "police case does not block next triad mission");
+
+        // Play Club Bam Bam end to end through the objective chain.
+        save.completedMask = 0x1FU; // first five missions done
+        MissionProgress progress;
+        passed &= check(startMission(save, 5, progress),
+                        "club bam bam starts after mrs chu");
+        save.activeMission = 5;
+        float marker[3] = {};
+        float radius = 0.0F;
+        ObjectiveKind kind = ObjectiveKind::Reach;
+        std::uint32_t locKey = 0;
+        passed &= check(currentMarker(progress, marker, radius, kind,
+                                      locKey) &&
+                            locKey == 0x77A27BCBU &&
+                            kind == ObjectiveKind::Reach,
+                        "mission marker exposes objective key");
+        ObjectiveEvent farEvent;
+        farEvent.kind = ObjectiveKind::Reach;
+        farEvent.playerPos[0] = marker[0] + 500.0F;
+        farEvent.playerPos[1] = marker[1];
+        passed &= check(advanceObjective(save, progress, farEvent) ==
+                            AdvanceResult::Ignored,
+                        "reach objective needs marker proximity");
+        const int cashBefore = save.cashHkd;
+        AdvanceResult result = AdvanceResult::Ignored;
+        for (int guard = 0; guard < 40 &&
+                            progress.state == MissionState::Active;
+             ++guard) {
+            passed &= check(currentMarker(progress, marker, radius,
+                                          kind, locKey),
+                            "active mission always has a marker");
+            ObjectiveEvent event;
+            event.kind = kind;
+            event.playerPos[0] = marker[0];
+            event.playerPos[1] = marker[1];
+            event.playerPos[2] = marker[2];
+            event.amount = 99;
+            result = advanceObjective(save, progress, event);
+        }
+        passed &= check(result == AdvanceResult::MissionComplete &&
+                            progress.state == MissionState::Completed &&
+                            save.cashHkd == cashBefore + 6000 &&
+                            save.triadXp == 250 &&
+                            missionState(save, 5) ==
+                                MissionState::Completed &&
+                            isAvailable(save, 6),
+                        "mission completion pays reward and unlocks next");
+
+        // Defeat counter: partial progress does not advance.
+        MissionProgress bossProgress;
+        passed &= check(startMission(save, 6, bossProgress),
+                        "meet the new boss starts");
+        save.activeMission = 6;
+        ObjectiveEvent talk;
+        talk.kind = ObjectiveKind::Talk;
+        passed &= check(currentMarker(bossProgress, marker, radius,
+                                      kind, locKey),
+                        "new boss marker");
+        talk.playerPos[0] = marker[0];
+        talk.playerPos[1] = marker[1];
+        passed &= check(advanceObjective(save, bossProgress, talk) ==
+                            AdvanceResult::StepAdvanced,
+                        "talk objective advances");
+        ObjectiveEvent hit;
+        hit.kind = ObjectiveKind::Defeat;
+        hit.amount = 2;
+        passed &= check(advanceObjective(save, bossProgress, hit) ==
+                                AdvanceResult::Ignored &&
+                            bossProgress.counter == 2 &&
+                            save.activeCounter == 2,
+                        "defeat objective counts opponents");
+        hit.amount = 3;
+        passed &= check(advanceObjective(save, bossProgress, hit) ==
+                            AdvanceResult::StepAdvanced,
+                        "defeat objective completes at target count");
+
+        // Save-state serialisation roundtrip + corruption check.
+        save.playerPos[0] = 903.5F;
+        save.playerPos[1] = 80.2F;
+        save.playerPos[2] = 12.0F;
+        save.playSeconds = 3600.0F;
+        std::uint8_t buffer[kSaveStateBytes] = {};
+        passed &= check(serializeSave(save, buffer, sizeof(buffer)),
+                        "save state serialises");
+        SaveState loaded;
+        passed &= check(deserializeSave(buffer, sizeof(buffer),
+                                        loaded) &&
+                            loaded.completedMask == save.completedMask &&
+                            loaded.cashHkd == save.cashHkd &&
+                            loaded.activeMission == 6 &&
+                            nearlyEqual(loaded.playerPos[0], 903.5, 0.01),
+                        "save state roundtrips");
+        buffer[24] ^= 0xFFU;
+        passed &= check(!deserializeSave(buffer, sizeof(buffer), loaded),
+                        "save state checksum rejects corruption");
+        passed &= check(!serializeSave(save, buffer, 8),
+                        "save state rejects small buffer");
+
+        // Scripting C bridge.
+        passed &= check(sdie_story_mission_count() == 9 &&
+                            sdie_story_script_step_count(5) == 10 &&
+                            sdie_story_script_step_count(99) == -1,
+                        "story bridge script step count");
+        float stepOut[7] = {};
+        passed &= check(sdie_story_script_step(5, 4, stepOut) == 1 &&
+                            stepOut[4] == 2.0F && stepOut[5] == 3.0F,
+                        "story bridge defeat step");
+        int rewardOut[4] = {};
+        passed &= check(sdie_story_reward(7, rewardOut) == 1 &&
+                            rewardOut[0] == 10000 &&
+                            rewardOut[1] == 350,
+                        "story bridge uncle po reward");
+    }
+
+    if (!passed) {
+        return 1;
+    }
     std::cout << "All engine core tests passed.\n";
     return 0;
 }

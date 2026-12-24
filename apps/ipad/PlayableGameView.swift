@@ -49,6 +49,18 @@ private func sdieRoadSample(_ laneId: Int32, _ distance: Float,
 private func sdieRoadNearest(_ x: Float, _ y: Float,
                              _ maxDist: Float, _ seed: Int32) -> Int32
 
+// Vehicle physics bridge (engine/core/src/VehiclePhysics.cpp, 2.4.0).
+@_silgen_name("sdie_vehicle_step")
+private func sdieVehicleStep(
+    _ state: UnsafeMutablePointer<Float>?, _ dt: Float,
+    _ throttle: Float, _ steer: Float, _ handbrake: Int32,
+    _ boost: Int32, _ out: UnsafeMutablePointer<Float>?)
+@_silgen_name("sdie_vehicle_collide")
+private func sdieVehicleCollide(
+    _ state: UnsafeMutablePointer<Float>?, _ intendedX: Float,
+    _ intendedZ: Float, _ actualX: Float, _ actualZ: Float,
+    _ dt: Float) -> Float
+
 // City streaming planner bridge (engine/core/src/WorldStreaming.cpp, 1.8.0).
 @_silgen_name("sdie_plan_scene_streaming")
 private func sdiePlanSceneStreaming(
@@ -302,6 +314,51 @@ struct PlayableGameView: UIViewRepresentable {
         private var shadowSamplerState: MTLSamplerState?
         private var flatNormalTexture: MTLTexture?
         private var normalSlotCache: [Int: Int] = [:]
+        // Post-processing (2.4.0): SSAO + bloom. The scene renders
+        // into an MSAA rgba16Float target; half-res SSAO reads the
+        // MSAA depth (sample 0), bloom bright-passes at quarter
+        // resolution, and a composite pass resolves MSAA by
+        // averaging samples into the drawable. Post shaders live in
+        // their own Metal library: if they fail to compile or any
+        // texture/pipeline is missing, draw() falls back to the
+        // pre-2.4 direct-to-drawable path unchanged.
+        private var pipelineHDR: MTLRenderPipelineState?
+        private var instancedPipelineHDR: MTLRenderPipelineState?
+        private var contactShadowPipelineHDR: MTLRenderPipelineState?
+        private var ssaoPipeline: MTLRenderPipelineState?
+        private var aoBlurPipeline: MTLRenderPipelineState?
+        private var brightPipeline: MTLRenderPipelineState?
+        private var bloomBlurPipeline: MTLRenderPipelineState?
+        private var copyPipeline: MTLRenderPipelineState?
+        private var compositePipeline: MTLRenderPipelineState?
+        private var postSamplerState: MTLSamplerState?
+        private var sceneColorMS: MTLTexture?
+        private var sceneDepthMS: MTLTexture?
+        private var aoTextures: [MTLTexture] = []
+        private var bloomQuarterTextures: [MTLTexture] = []
+        private var bloomEighthTextures: [MTLTexture] = []
+        private var postTextureWidth = 0
+        private var postTextureHeight = 0
+        /// Perf cap: SSAO is the first thing dropped when the frame
+        /// rate sags (bloom at quarter res is far cheaper); dynamic
+        /// resolution handles the rest. Hysteresis in draw().
+        private var postAOEnabled = true
+        private var postPipelinesReady: Bool {
+            pipelineHDR != nil && instancedPipelineHDR != nil &&
+                contactShadowPipelineHDR != nil &&
+                ssaoPipeline != nil && aoBlurPipeline != nil &&
+                brightPipeline != nil && bloomBlurPipeline != nil &&
+                copyPipeline != nil && compositePipeline != nil &&
+                postSamplerState != nil
+        }
+        // Vehicle physics state (2.4.0, C++ bicycle model):
+        // [x, z, yaw, velX, velZ, steerAngle, driftTime, impactShake]
+        private var vehicleState: [Float] =
+            [0, 0, 0, 0, 0, 0, 0, 0]
+        private var vehicleFovKick: Float = 0
+        private var vehicleFovKickSmooth: Float = 0
+        private var vehicleImpactShake: Float = 0
+        private var handbrakeUntil: Float = -10
         private var cameraYawSmooth: Float = 0.12
         private var cameraPitchSmooth: Float = 0.17
         private var cameraDistanceSmooth: Float = 4.3
@@ -872,6 +929,430 @@ struct PlayableGameView: UIViewRepresentable {
                 instancedShadowPipeline = try? device
                     .makeRenderPipelineState(descriptor: descriptor)
             }
+            // SSAO + bloom (2.4.0): HDR variants of the scene
+            // pipelines plus the post chain. Any failure leaves the
+            // post pipelines nil and draw() renders exactly as
+            // before, directly into the drawable.
+            makePostPipelines(
+                device: device, vertex: vertex, fragment: fragment,
+                instancedVertex: library.makeFunction(
+                    name: "instancedVertex"),
+                vertexDescriptor: vertexDescriptor)
+        }
+
+        /// Builds the rgba16Float scene pipelines and the SSAO/bloom
+        /// post chain from a separate shader library, so a post
+        /// shader problem can never take the whole game down.
+        private func makePostPipelines(
+            device: MTLDevice, vertex: MTLFunction,
+            fragment: MTLFunction, instancedVertex: MTLFunction?,
+            vertexDescriptor: MTLVertexDescriptor)
+        {
+            func scenePipeline(
+                _ vertexFunction: MTLFunction,
+                blending: Bool) -> MTLRenderPipelineState?
+            {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertexFunction
+                descriptor.fragmentFunction = fragment
+                descriptor.vertexDescriptor = vertexDescriptor
+                descriptor.colorAttachments[0].pixelFormat =
+                    .rgba16Float
+                if blending {
+                    descriptor.colorAttachments[0]
+                        .isBlendingEnabled = true
+                    descriptor.colorAttachments[0].rgbBlendOperation =
+                        .add
+                    descriptor.colorAttachments[0]
+                        .alphaBlendOperation = .add
+                    descriptor.colorAttachments[0]
+                        .sourceRGBBlendFactor = .sourceAlpha
+                    descriptor.colorAttachments[0]
+                        .destinationRGBBlendFactor =
+                        .oneMinusSourceAlpha
+                    descriptor.colorAttachments[0]
+                        .sourceAlphaBlendFactor = .one
+                    descriptor.colorAttachments[0]
+                        .destinationAlphaBlendFactor =
+                        .oneMinusSourceAlpha
+                }
+                descriptor.depthAttachmentPixelFormat = .depth32Float
+                descriptor.rasterSampleCount = 2
+                return try? device.makeRenderPipelineState(
+                    descriptor: descriptor)
+            }
+            pipelineHDR = scenePipeline(vertex, blending: false)
+            contactShadowPipelineHDR = scenePipeline(
+                vertex, blending: true)
+            if let instancedVertex {
+                instancedPipelineHDR = scenePipeline(
+                    instancedVertex, blending: false)
+            }
+
+            let postSource = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct PostUniforms {
+                // radius, bias, intensity, near plane
+                float4 ssao;
+                // far plane, tan(fovY/2), aspect, time
+                float4 proj;
+                // blur dir x/y, blur radius scale, bloom threshold
+                float4 blur;
+                // ao strength, bloom strength, night, bloom knee
+                float4 comp;
+                // full width/height, target width/height
+                float4 size;
+            };
+            struct PostOut {
+                float4 position [[position]];
+                float2 uv;
+            };
+            vertex PostOut postVertex(uint vid [[vertex_id]]) {
+                float2 pos = float2(float((vid << 1) & 2),
+                                    float(vid & 2)) * 2.0 - 1.0;
+                PostOut out;
+                out.position = float4(pos, 0.0, 1.0);
+                out.uv = float2(pos.x * 0.5 + 0.5,
+                                0.5 - pos.y * 0.5);
+                return out;
+            }
+            // Inverse of this engine's projection: stored depth d
+            // satisfies d = ((far+near) - 2*far*near/eye)/(far-near)
+            // for eye distance along the view axis.
+            static float linearDepth(float d, float nearPlane,
+                                     float farPlane) {
+                return 2.0 * farPlane * nearPlane / max(
+                    (farPlane + nearPlane) -
+                        d * (farPlane - nearPlane), 0.0001);
+            }
+            // Half-res SSAO from the MSAA depth buffer (sample 0).
+            // View position from depth + fov, normal from screen
+            // derivatives, 16-sample hemisphere kernel rotated per
+            // pixel (interleaved gradient noise), range-checked so
+            // distant geometry does not halo. Deliberately subtle:
+            // it grounds Wei/NPCs/cars and darkens market corners,
+            // it must not turn the night scene to mud.
+            fragment float ssaoFragment(
+                PostOut in [[stage_in]],
+                constant PostUniforms& u [[buffer(1)]],
+                depth2d_ms<float, access::read> depthTex
+                    [[texture(0)]]) {
+                uint2 fullCoord = uint2(in.position.xy * 2.0);
+                fullCoord = min(fullCoord,
+                                uint2(u.size.xy) - 1);
+                float d = depthTex.read(fullCoord, 0);
+                if (d > 0.99995) { return 1.0; }
+                float eye = linearDepth(d, u.ssao.w, u.proj.x);
+                float2 uv = (float2(fullCoord) + 0.5) / u.size.xy;
+                float2 ndc = float2(uv.x * 2.0 - 1.0,
+                                    1.0 - uv.y * 2.0);
+                float3 viewPos = float3(
+                    ndc.x * u.proj.z * u.proj.y,
+                    ndc.y * u.proj.y, -1.0) * eye;
+                float3 normal = normalize(cross(
+                    dfdx(viewPos), dfdy(viewPos)));
+                if (normal.z < 0.0) { normal = -normal; }
+                float hash = fract(sin(dot(
+                    in.position.xy,
+                    float2(12.9898, 78.233))) * 43758.5453);
+                float angle = hash * 6.2831853;
+                float3 tangent0 = normalize(
+                    abs(normal.y) < 0.99
+                        ? cross(float3(0.0, 1.0, 0.0), normal)
+                        : cross(float3(1.0, 0.0, 0.0), normal));
+                float3 bitangent0 = cross(normal, tangent0);
+                float3 tangent = tangent0 * cos(angle) +
+                    bitangent0 * sin(angle);
+                float3 bitangent = cross(normal, tangent);
+                const float3 kernel[16] = {
+                    float3(0.10, 0.05, 0.20), float3(-0.15, 0.10, 0.25),
+                    float3(0.20, -0.12, 0.30), float3(-0.08, -0.20, 0.35),
+                    float3(0.30, 0.18, 0.40), float3(-0.32, -0.05, 0.45),
+                    float3(0.05, 0.35, 0.50), float3(-0.25, 0.30, 0.55),
+                    float3(0.42, -0.28, 0.55), float3(-0.45, 0.22, 0.60),
+                    float3(0.15, -0.48, 0.65), float3(-0.12, -0.52, 0.70),
+                    float3(0.55, 0.35, 0.70), float3(-0.58, -0.38, 0.75),
+                    float3(0.30, 0.62, 0.80), float3(-0.35, 0.60, 0.85)};
+                float radius = u.ssao.x;
+                float bias = u.ssao.y * (1.0 + eye * 0.03);
+                float occlusion = 0.0;
+                for (int i = 0; i < 16; ++i) {
+                    float3 samplePos = viewPos + (tangent *
+                        kernel[i].x + bitangent * kernel[i].y +
+                        normal * kernel[i].z) * radius;
+                    float sampleEye = -samplePos.z;
+                    if (sampleEye < u.ssao.w) { continue; }
+                    float2 sampleNdc = float2(
+                        samplePos.x /
+                            (sampleEye * u.proj.y * u.proj.z),
+                        samplePos.y / (sampleEye * u.proj.y));
+                    float2 sampleUv = float2(
+                        sampleNdc.x * 0.5 + 0.5,
+                        0.5 - sampleNdc.y * 0.5);
+                    if (sampleUv.x < 0.0 || sampleUv.x > 1.0 ||
+                        sampleUv.y < 0.0 || sampleUv.y > 1.0) {
+                        continue;
+                    }
+                    uint2 sampleCoord = min(
+                        uint2(sampleUv * u.size.xy),
+                        uint2(u.size.xy) - 1);
+                    float sampleDepth = linearDepth(
+                        depthTex.read(sampleCoord, 0),
+                        u.ssao.w, u.proj.x);
+                    float rangeCheck = smoothstep(
+                        0.0, 1.0,
+                        radius / max(abs(eye - sampleDepth),
+                                     0.0001));
+                    occlusion += (sampleDepth <=
+                        sampleEye - bias ? 1.0 : 0.0) * rangeCheck;
+                }
+                float ao = 1.0 - (occlusion / 16.0) * u.ssao.z;
+                return clamp(ao, 0.32, 1.0);
+            }
+            // Separable bilateral blur for the half-res AO: depth
+            // weights keep occlusion from bleeding across silhouettes
+            // (Wei against a bright wall stays clean).
+            fragment float aoBlurFragment(
+                PostOut in [[stage_in]],
+                constant PostUniforms& u [[buffer(1)]],
+                texture2d<float> aoTex [[texture(0)]],
+                depth2d_ms<float, access::read> depthTex
+                    [[texture(1)]]) {
+                constexpr sampler linearSampler(
+                    mag_filter::linear, min_filter::linear,
+                    address::clamp_to_edge);
+                float2 texel = u.blur.xy / u.size.zw;
+                uint2 fullCoord = min(
+                    uint2(in.position.xy * 2.0),
+                    uint2(u.size.xy) - 1);
+                float centerEye = linearDepth(
+                    depthTex.read(fullCoord, 0),
+                    u.ssao.w, u.proj.x);
+                float sum = 0.0;
+                float weightSum = 0.0;
+                for (int i = -4; i <= 4; ++i) {
+                    float offset = float(i);
+                    float2 tapUv = in.uv + texel * offset;
+                    uint2 tapCoord = uint2(clamp(
+                        (in.position.xy + u.blur.xy * offset) * 2.0,
+                        float2(0.0), u.size.xy - 1.0));
+                    float tapEye = linearDepth(
+                        depthTex.read(tapCoord, 0),
+                        u.ssao.w, u.proj.x);
+                    float weight = exp(-offset * offset / 8.0) *
+                        exp(-abs(tapEye - centerEye) / 0.4);
+                    sum += aoTex.sample(linearSampler, tapUv).r *
+                        weight;
+                    weightSum += weight;
+                }
+                return sum / max(weightSum, 0.0001);
+            }
+            // Bloom bright pass at quarter resolution: 2x2 box of
+            // MSAA-resolved colour, soft-knee threshold so only neon
+            // signs, headlights and specular peaks glow (the scene
+            // shader already ACES-tonemaps and lets emissive colour
+            // exceed 1.0, which is what feeds this).
+            fragment float4 brightFragment(
+                PostOut in [[stage_in]],
+                constant PostUniforms& u [[buffer(1)]],
+                texture2d_ms<float, access::read> scene
+                    [[texture(0)]]) {
+                uint2 base = uint2(in.position.xy * 4.0);
+                uint samples = scene.get_num_samples();
+                float3 color = float3(0.0);
+                for (uint dy = 0; dy < 2; ++dy) {
+                    for (uint dx = 0; dx < 2; ++dx) {
+                        uint2 coord = min(
+                            base + uint2(dx, dy) * 2,
+                            uint2(u.size.xy) - 1);
+                        for (uint s = 0; s < samples; ++s) {
+                            color += scene.read(coord, s).rgb;
+                        }
+                    }
+                }
+                color /= float(4 * samples);
+                float luma = dot(color,
+                                 float3(0.299, 0.587, 0.114));
+                float soft = clamp(
+                    (luma - u.blur.w) / max(u.comp.w, 0.001),
+                    0.0, 1.0);
+                soft = soft * soft * (3.0 - 2.0 * soft);
+                return float4(color * soft, 1.0);
+            }
+            // Separable 9-tap gaussian for the bloom chain.
+            fragment float4 bloomBlurFragment(
+                PostOut in [[stage_in]],
+                constant PostUniforms& u [[buffer(1)]],
+                texture2d<float> tex [[texture(0)]]) {
+                constexpr sampler linearSampler(
+                    mag_filter::linear, min_filter::linear,
+                    address::clamp_to_edge);
+                float2 texel = u.blur.xy * u.blur.z / u.size.zw;
+                const float weights[5] = {0.227, 0.194, 0.121,
+                                          0.054, 0.016};
+                float3 color = tex.sample(linearSampler, in.uv).rgb *
+                    weights[0];
+                for (int i = 1; i < 5; ++i) {
+                    float2 offset = texel * float(i);
+                    color += tex.sample(
+                        linearSampler, in.uv + offset).rgb *
+                        weights[i];
+                    color += tex.sample(
+                        linearSampler, in.uv - offset).rgb *
+                        weights[i];
+                }
+                return float4(color, 1.0);
+            }
+            fragment float4 copyFragment(
+                PostOut in [[stage_in]],
+                texture2d<float> tex [[texture(0)]]) {
+                constexpr sampler linearSampler(
+                    mag_filter::linear, min_filter::linear,
+                    address::clamp_to_edge);
+                return tex.sample(linearSampler, in.uv);
+            }
+            // Composite: MSAA resolve by sample averaging, SSAO
+            // multiply (subtle), two-level bloom add for the neon
+            // night look.
+            fragment float4 compositeFragment(
+                PostOut in [[stage_in]],
+                constant PostUniforms& u [[buffer(1)]],
+                texture2d_ms<float, access::read> scene
+                    [[texture(0)]],
+                texture2d<float> aoTex [[texture(1)]],
+                texture2d<float> bloomQuarter [[texture(2)]],
+                texture2d<float> bloomEighth [[texture(3)]]) {
+                constexpr sampler linearSampler(
+                    mag_filter::linear, min_filter::linear,
+                    address::clamp_to_edge);
+                uint2 coord = min(uint2(in.position.xy),
+                                  uint2(u.size.xy) - 1);
+                uint samples = scene.get_num_samples();
+                float3 color = float3(0.0);
+                for (uint s = 0; s < samples; ++s) {
+                    color += scene.read(coord, s).rgb;
+                }
+                color /= float(samples);
+                float ao = aoTex.sample(linearSampler, in.uv).r;
+                // Ternary, not mix(...,0): a stale AO texture may
+                // hold NaN bit patterns, and NaN * 0 is still NaN.
+                color *= u.comp.x > 0.001
+                    ? mix(1.0, ao, u.comp.x) : 1.0;
+                float3 bloom = bloomQuarter.sample(
+                    linearSampler, in.uv).rgb +
+                    bloomEighth.sample(linearSampler, in.uv).rgb *
+                    0.85;
+                color += bloom * u.comp.y;
+                return float4(color, 1.0);
+            }
+            """
+            guard let postLibrary = try? device.makeLibrary(
+                    source: postSource, options: nil),
+                  let postVertex = postLibrary.makeFunction(
+                    name: "postVertex")
+            else { return }
+            func postPipeline(
+                _ fragmentName: String,
+                _ format: MTLPixelFormat,
+                sampleCount: Int = 1,
+                depthFormat: MTLPixelFormat = .invalid)
+                -> MTLRenderPipelineState?
+            {
+                guard let function = postLibrary.makeFunction(
+                    name: fragmentName) else { return nil }
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = postVertex
+                descriptor.fragmentFunction = function
+                descriptor.colorAttachments[0].pixelFormat = format
+                descriptor.depthAttachmentPixelFormat = depthFormat
+                descriptor.rasterSampleCount = sampleCount
+                return try? device.makeRenderPipelineState(
+                    descriptor: descriptor)
+            }
+            ssaoPipeline = postPipeline("ssaoFragment", .r16Float)
+            aoBlurPipeline = postPipeline("aoBlurFragment", .r16Float)
+            brightPipeline = postPipeline(
+                "brightFragment", .rgba16Float)
+            bloomBlurPipeline = postPipeline(
+                "bloomBlurFragment", .rgba16Float)
+            copyPipeline = postPipeline("copyFragment", .rgba16Float)
+            // Composite writes the MTKView drawable: bgra8, MSAA 2x
+            // like the view, depth attachment present but unused
+            // (depth state always/no-write at encode time).
+            compositePipeline = postPipeline(
+                "compositeFragment", .bgra8Unorm, sampleCount: 2,
+                depthFormat: .depth32Float)
+            let samplerDescriptor = MTLSamplerDescriptor()
+            samplerDescriptor.minFilter = .linear
+            samplerDescriptor.magFilter = .linear
+            samplerDescriptor.sAddressMode = .clampToEdge
+            samplerDescriptor.tAddressMode = .clampToEdge
+            postSamplerState = device.makeSamplerState(
+                descriptor: samplerDescriptor)
+        }
+
+        /// (Re)creates the offscreen post targets when the drawable
+        /// size changes. Returns false when allocation fails, in
+        /// which case draw() uses the direct path.
+        private func ensurePostTextures(width: Int, height: Int)
+            -> Bool
+        {
+            if width == postTextureWidth &&
+                height == postTextureHeight &&
+                sceneColorMS != nil {
+                return true
+            }
+            guard let device, width > 8, height > 8 else {
+                return false
+            }
+            func target(_ format: MTLPixelFormat, _ w: Int, _ h: Int,
+                        sampleCount: Int = 1) -> MTLTexture?
+            {
+                let descriptor = MTLTextureDescriptor
+                    .texture2DDescriptor(
+                        pixelFormat: format, width: max(1, w),
+                        height: max(1, h), mipmapped: false)
+                descriptor.usage = [.renderTarget, .shaderRead]
+                descriptor.storageMode = .private
+                descriptor.sampleCount = sampleCount
+                return device.makeTexture(descriptor: descriptor)
+            }
+            let halfW = max(1, width / 2)
+            let halfH = max(1, height / 2)
+            let quarterW = max(1, width / 4)
+            let quarterH = max(1, height / 4)
+            let eighthW = max(1, width / 8)
+            let eighthH = max(1, height / 8)
+            guard let color = target(
+                    .rgba16Float, width, height, sampleCount: 2),
+                  let depth = target(
+                    .depth32Float, width, height, sampleCount: 2),
+                  let aoA = target(.r16Float, halfW, halfH),
+                  let aoB = target(.r16Float, halfW, halfH),
+                  let bloomQA = target(
+                    .rgba16Float, quarterW, quarterH),
+                  let bloomQB = target(
+                    .rgba16Float, quarterW, quarterH),
+                  let bloomEA = target(
+                    .rgba16Float, eighthW, eighthH),
+                  let bloomEB = target(
+                    .rgba16Float, eighthW, eighthH)
+            else {
+                sceneColorMS = nil
+                sceneDepthMS = nil
+                postTextureWidth = 0
+                postTextureHeight = 0
+                return false
+            }
+            sceneColorMS = color
+            sceneDepthMS = depth
+            aoTextures = [aoA, aoB]
+            bloomQuarterTextures = [bloomQA, bloomQB]
+            bloomEighthTextures = [bloomEA, bloomEB]
+            postTextureWidth = width
+            postTextureHeight = height
+            return true
         }
 
         func setTextures(_ previews: [RealTexturePreview]) {
@@ -2674,6 +3155,12 @@ struct PlayableGameView: UIViewRepresentable {
             var running = input.isRunning
             var jump = input.jumpPressed
             var interact = input.interactPressed
+            // Driving extras (2.4.0): handbrake (touch: Springen
+            // button while driving, pad: X or A) and analog
+            // throttle/brake on the pad triggers.
+            var handbrakeInput = false
+            var triggerGas: Float = 0
+            var triggerBrake: Float = 0
             if let pad = GCController.current?.extendedGamepad {
                 let stick = pad.leftThumbstick
                 if abs(stick.xAxis.value) > 0.12 || abs(stick.yAxis.value) > 0.12 {
@@ -2699,27 +3186,78 @@ struct PlayableGameView: UIViewRepresentable {
                 running = running || pad.leftShoulder.isPressed
                 jump = jump || pad.buttonA.isPressed
                 interact = interact || pad.buttonB.isPressed
+                handbrakeInput = pad.buttonX.isPressed
+                triggerGas = pad.rightTrigger.value
+                triggerBrake = pad.leftTrigger.value
             }
             let magnitude = min(simd_length(move), 1)
             moveSpeed = 0
             if driving {
-                // Joystick Y = throttle, X = steering. Speed eases
-                // in/out (2.3.0) and steering scales with speed, so
-                // the car neither jumps to full throttle nor spins
-                // on the spot; the camera stays free meanwhile.
-                let throttle = -move.y
-                let targetSpeed = throttle * (running ? 22 : 13)
-                driveSpeedSmooth += (targetSpeed - driveSpeedSmooth) *
-                    min(1, dt * (abs(throttle) > 0.08 ? 1.6 : 2.2))
-                let speed = driveSpeedSmooth
-                let steerFactor = min(1, abs(speed) / 7 + 0.15)
-                driveYaw -= move.x * dt * 1.7 * steerFactor *
-                    (speed >= 0 ? 1 : -1)
-                let carDelta = SIMD2(sin(driveYaw), cos(driveYaw)) *
-                    speed * dt
+                // Vehicle physics (2.4.0, engine/core
+                // VehiclePhysics.cpp): bicycle model with
+                // speed-sensitive steering, engine/brake curves,
+                // tyre grip and handbrake drift. Joystick Y =
+                // gas/brake/reverse, X = steering, Laufen = Turbo,
+                // Springen/X = Handbremse. The C++ step returns the
+                // desired displacement; collision here decides what
+                // actually happens and the blocked part is fed back
+                // so impacts kill speed instead of sliding.
+                var throttle = -move.y
+                if triggerGas > 0.04 || triggerBrake > 0.04 {
+                    throttle = triggerGas - triggerBrake
+                }
+                if jump {
+                    handbrakeUntil = elapsed + 0.45
+                }
+                let handbrake = handbrakeInput ||
+                    elapsed < handbrakeUntil
+                vehicleState[0] = driveCar.x
+                vehicleState[1] = driveCar.z
+                var vehicleOut = [Float](repeating: 0, count: 7)
+                vehicleState.withUnsafeMutableBufferPointer { statePtr in
+                    vehicleOut.withUnsafeMutableBufferPointer { outPtr in
+                        sdieVehicleStep(
+                            statePtr.baseAddress, dt, throttle,
+                            move.x, handbrake ? 1 : 0,
+                            running ? 1 : 0, outPtr.baseAddress)
+                    }
+                }
+                driveYaw = vehicleState[2]
+                let intended = SIMD2<Float>(vehicleOut[0],
+                                            vehicleOut[1])
+                let carBefore = driveCar
                 moveVelocity = SIMD2(0, 0)
                 driveCar = moveWithCollision(
-                    from: driveCar, delta: carDelta, radius: 1.15)
+                    from: driveCar, delta: intended, radius: 1.15)
+                // Capsule-ish car body: also resolve front and rear
+                // axle points so the 4.4 m car does not clip its
+                // corners through walls the centre circle misses.
+                let carForward = SIMD2<Float>(sin(driveYaw),
+                                              cos(driveYaw))
+                for axleOffset: Float in [1.35, -1.35] {
+                    let point = SIMD3<Float>(
+                        driveCar.x + carForward.x * axleOffset,
+                        driveCar.y,
+                        driveCar.z + carForward.y * axleOffset)
+                    let resolved = resolveCollisions(
+                        point, radius: 0.95)
+                    driveCar.x += resolved.x - point.x
+                    driveCar.z += resolved.z - point.z
+                }
+                let actual = SIMD2<Float>(
+                    driveCar.x - carBefore.x,
+                    driveCar.z - carBefore.z)
+                vehicleState.withUnsafeMutableBufferPointer { statePtr in
+                    _ = sdieVehicleCollide(
+                        statePtr.baseAddress, intended.x, intended.y,
+                        actual.x, actual.y, dt)
+                }
+                vehicleState[0] = driveCar.x
+                vehicleState[1] = driveCar.z
+                driveSpeedSmooth = vehicleOut[2]
+                vehicleFovKick = vehicleOut[5]
+                vehicleImpactShake = vehicleState[7]
+                let speed = driveSpeedSmooth
                 if sceneActive {
                     driveCar.x = min(3600, max(-3600, driveCar.x))
                     driveCar.z = min(3600, max(-3600, driveCar.z))
@@ -2883,6 +3421,9 @@ struct PlayableGameView: UIViewRepresentable {
                     driving = false
                     input.isDriving = false
                     driveSpeedSmooth = 0
+                    vehicleState = [0, 0, 0, 0, 0, 0, 0, 0]
+                    vehicleFovKick = 0
+                    vehicleImpactShake = 0
                     moveVelocity = SIMD2(0, 0)
                     player.x += 2.2
                     input.infoText = "Ausgestiegen. Einsteigen am Auto = wieder fahren."
@@ -2890,8 +3431,12 @@ struct PlayableGameView: UIViewRepresentable {
                     driving = true
                     input.isDriving = true
                     driveSpeedSmooth = 0
+                    vehicleState = [driveCar.x, driveCar.z,
+                                    driveYaw, 0, 0, 0, 0, 0]
+                    vehicleFovKick = 0
+                    vehicleImpactShake = 0
                     player = driveCar
-                    input.infoText = "Du fährst! Stick hoch/runter = Gas/Bremse, Laufen = Turbo, Aussteigen = raus."
+                    input.infoText = "Du fährst! Stick = Gas/Bremse/Lenkung, Laufen = Turbo, Springen = Handbremse (Drift), Aussteigen = raus."
                 } else if simd_length(SIMD2(player.x - 9.7, player.z - 4)) < 3 {
                     let doorDistance = simd_length(SIMD2(player.x - 9.7, player.z - 4))
                     _ = doorDistance
@@ -2975,7 +3520,8 @@ struct PlayableGameView: UIViewRepresentable {
                 : (moveSpeed > 5 ? 0.20 : 0.16)
             cameraPitchSmooth += (desiredPitch - cameraPitchSmooth) *
                 min(1, dt * 3)
-            let desiredDistance: Float = driving ? 7.6
+            let desiredDistance: Float = driving
+                ? 7.6 + min(abs(driveSpeedSmooth) / 38, 1) * 1.9
                 : (moveSpeed > 5 ? 5.4 : 4.3)
             cameraDistanceSmooth +=
                 (desiredDistance - cameraDistanceSmooth) * min(1, dt * 2.5)
@@ -4031,11 +4577,12 @@ struct PlayableGameView: UIViewRepresentable {
                                 material.tint, material.tint,
                                 material.tint, material.alphaTest))
                     }
+                    let groupColor = groups[key]!.color
                     groups[key]?.items.append((
                         sector: sector, distance: item.distance,
                         data: InstanceData(
                             model: model,
-                            color: groups[key]!.color)))
+                            color: groupColor)))
                     totalTriangles += mesh.indices.count / 3
                 }
             }
@@ -4569,6 +5116,169 @@ struct PlayableGameView: UIViewRepresentable {
             }
         }
 
+        /// SSAO -> bilateral blur -> bloom bright/blur chain ->
+        /// composite into the drawable (2.4.0). All targets are
+        /// half/quarter/eighth resolution except the composite, so
+        /// the whole chain costs a fraction of the scene pass on M4;
+        /// SSAO additionally drops out first under frame pressure
+        /// (postAOEnabled, toggled in draw()).
+        private func encodePostPasses(
+            commandBuffer: MTLCommandBuffer,
+            drawableDescriptor: MTLRenderPassDescriptor,
+            fovY: Float, aspect: Float, nearPlane: Float,
+            farPlane: Float)
+        {
+            guard let sceneColorMS, let sceneDepthMS,
+                  aoTextures.count == 2,
+                  bloomQuarterTextures.count == 2,
+                  bloomEighthTextures.count == 2,
+                  let ssaoPipeline, let aoBlurPipeline,
+                  let brightPipeline, let bloomBlurPipeline,
+                  let copyPipeline, let compositePipeline,
+                  let postSamplerState, let shadowDepthState
+            else { return }
+            let fullW = Float(postTextureWidth)
+            let fullH = Float(postTextureHeight)
+            let night = input.isNight
+            var uniforms = PostUniforms(
+                // radius 0.55 m, bias, intensity, near
+                ssao: SIMD4<Float>(0.55, 0.025, 0.85, nearPlane),
+                proj: SIMD4<Float>(farPlane, tan(fovY * 0.5),
+                                   aspect, elapsed),
+                blur: SIMD4<Float>(1, 0, 1, night ? 0.72 : 0.95),
+                // ao strength, bloom strength, night, knee
+                comp: SIMD4<Float>(
+                    postAOEnabled ? 0.85 : 0,
+                    night ? 0.8 : 0.4, night ? 1 : 0, 0.35),
+                size: SIMD4<Float>(fullW, fullH, fullW / 2,
+                                   fullH / 2))
+
+            func pass(
+                pipeline: MTLRenderPipelineState,
+                target: MTLTexture, uniforms: PostUniforms,
+                configure: (MTLRenderCommandEncoder) -> Void)
+            {
+                var uniforms = uniforms
+                let descriptor = MTLRenderPassDescriptor()
+                descriptor.colorAttachments[0].texture = target
+                descriptor.colorAttachments[0].loadAction = .dontCare
+                descriptor.colorAttachments[0].storeAction = .store
+                guard let encoder = commandBuffer
+                    .makeRenderCommandEncoder(
+                        descriptor: descriptor)
+                else { return }
+                encoder.setRenderPipelineState(pipeline)
+                encoder.setFragmentBytes(
+                    &uniforms,
+                    length: MemoryLayout<PostUniforms>.stride,
+                    index: 1)
+                configure(encoder)
+                encoder.drawPrimitives(
+                    type: .triangle, vertexStart: 0, vertexCount: 3)
+                encoder.endEncoding()
+            }
+
+            if postAOEnabled {
+                uniforms.size = SIMD4<Float>(
+                    fullW, fullH, fullW / 2, fullH / 2)
+                pass(pipeline: ssaoPipeline,
+                     target: aoTextures[0], uniforms: uniforms) { encoder in
+                    encoder.setFragmentTexture(
+                        sceneDepthMS, index: 0)
+                }
+                // Bilateral blur, horizontal then vertical.
+                uniforms.blur = SIMD4<Float>(
+                    1, 0, 1, uniforms.blur.w)
+                pass(pipeline: aoBlurPipeline,
+                     target: aoTextures[1], uniforms: uniforms) { encoder in
+                    encoder.setFragmentTexture(
+                        aoTextures[0], index: 0)
+                    encoder.setFragmentTexture(
+                        sceneDepthMS, index: 1)
+                }
+                uniforms.blur = SIMD4<Float>(
+                    0, 1, 1, uniforms.blur.w)
+                pass(pipeline: aoBlurPipeline,
+                     target: aoTextures[0], uniforms: uniforms) { encoder in
+                    encoder.setFragmentTexture(
+                        aoTextures[1], index: 0)
+                    encoder.setFragmentTexture(
+                        sceneDepthMS, index: 1)
+                }
+            }
+
+            // Bloom: bright at quarter res, gaussian ping-pong,
+            // downsample to eighth, blur again for the wide neon
+            // halo. Threshold/knee ride in blur.w/comp.w.
+            uniforms.size = SIMD4<Float>(
+                fullW, fullH, fullW / 4, fullH / 4)
+            pass(pipeline: brightPipeline,
+                 target: bloomQuarterTextures[0], uniforms: uniforms) { encoder in
+                encoder.setFragmentTexture(sceneColorMS, index: 0)
+            }
+            uniforms.blur = SIMD4<Float>(1, 0, 1.2, uniforms.blur.w)
+            pass(pipeline: bloomBlurPipeline,
+                 target: bloomQuarterTextures[1], uniforms: uniforms) { encoder in
+                encoder.setFragmentTexture(
+                    bloomQuarterTextures[0], index: 0)
+            }
+            uniforms.blur = SIMD4<Float>(0, 1, 1.2, uniforms.blur.w)
+            pass(pipeline: bloomBlurPipeline,
+                 target: bloomQuarterTextures[0], uniforms: uniforms) { encoder in
+                encoder.setFragmentTexture(
+                    bloomQuarterTextures[1], index: 0)
+            }
+            uniforms.size = SIMD4<Float>(
+                fullW, fullH, fullW / 8, fullH / 8)
+            pass(pipeline: copyPipeline,
+                 target: bloomEighthTextures[0], uniforms: uniforms) { encoder in
+                encoder.setFragmentTexture(
+                    bloomQuarterTextures[0], index: 0)
+            }
+            uniforms.blur = SIMD4<Float>(1, 0, 1.6, uniforms.blur.w)
+            pass(pipeline: bloomBlurPipeline,
+                 target: bloomEighthTextures[1], uniforms: uniforms) { encoder in
+                encoder.setFragmentTexture(
+                    bloomEighthTextures[0], index: 0)
+            }
+            uniforms.blur = SIMD4<Float>(0, 1, 1.6, uniforms.blur.w)
+            pass(pipeline: bloomBlurPipeline,
+                 target: bloomEighthTextures[0], uniforms: uniforms) { encoder in
+                encoder.setFragmentTexture(
+                    bloomEighthTextures[1], index: 0)
+            }
+
+            // Composite into the drawable (MSAA resolve + AO +
+            // bloom). Depth attachment is present in the view
+            // descriptor but unused: always-pass, no write.
+            uniforms.size = SIMD4<Float>(fullW, fullH, fullW, fullH)
+            drawableDescriptor.colorAttachments[0].loadAction =
+                .dontCare
+            drawableDescriptor.depthAttachment.loadAction = .dontCare
+            drawableDescriptor.depthAttachment.storeAction =
+                .dontCare
+            guard let encoder = commandBuffer
+                .makeRenderCommandEncoder(
+                    descriptor: drawableDescriptor)
+            else { return }
+            encoder.setRenderPipelineState(compositePipeline)
+            encoder.setDepthStencilState(shadowDepthState)
+            encoder.setFragmentBytes(
+                &uniforms,
+                length: MemoryLayout<PostUniforms>.stride, index: 1)
+            encoder.setFragmentTexture(sceneColorMS, index: 0)
+            encoder.setFragmentTexture(aoTextures[0], index: 1)
+            encoder.setFragmentTexture(
+                bloomQuarterTextures[0], index: 2)
+            encoder.setFragmentTexture(
+                bloomEighthTextures[0], index: 3)
+            encoder.setFragmentSamplerState(
+                postSamplerState, index: 0)
+            encoder.drawPrimitives(
+                type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+        }
+
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
         func draw(in view: MTKView) {
@@ -4592,6 +5302,13 @@ struct PlayableGameView: UIViewRepresentable {
                 let fps = Double(frameCount) / max(fpsAccumulator, 0.001)
                 frameCount = 0
                 fpsAccumulator = 0
+                // Post perf cap (2.4.0): SSAO drops out before
+                // resolution does, and only returns with headroom.
+                if fps < 42 {
+                    postAOEnabled = false
+                } else if fps > 58 {
+                    postAOEnabled = true
+                }
                 if fps < 50 && currentScale > 0.7 {
                     currentScale = max(0.7, currentScale - 0.1)
                     view.contentScaleFactor = UIScreen.main.scale * currentScale
@@ -4626,8 +5343,17 @@ struct PlayableGameView: UIViewRepresentable {
 
             let aspect = Float(max(view.drawableSize.width, 1) /
                                max(view.drawableSize.height, 1))
+            // Speed FOV kick (2.4.0): widens up to +0.13 rad at
+            // full speed while driving, eases back on foot.
+            vehicleFovKickSmooth +=
+                ((driving ? vehicleFovKick : 0) -
+                 vehicleFovKickSmooth) * min(1, dt * 2.2)
+            let fovY: Float = 0.98 + vehicleFovKickSmooth * 0.13
+            let nearPlane: Float = 0.3
+            let farPlane: Float = sceneActive ? 750 : 160
             let projection = perspective(
-                fovY: 0.98, aspect: aspect, near: 0.3, far: sceneActive ? 750 : 160)
+                fovY: fovY, aspect: aspect, near: nearPlane,
+                far: farPlane)
             // Shoulder-offset target like the original: Wei sits
             // slightly left of centre, camera behind/right.
             let yaw = cameraYawSmooth + input.cameraLookYaw
@@ -4691,6 +5417,14 @@ struct PlayableGameView: UIViewRepresentable {
             // under the street (min pitch put the eye 0.08 m
             // below ground at full distance).
             eye.y = max(eye.y, cameraTargetSmooth.y - 1.2)
+            // Collision shake (2.4.0): brief, decays in the C++
+            // vehicle step; zero on foot.
+            if vehicleImpactShake > 0.01 {
+                eye.x += sin(elapsed * 67) *
+                    vehicleImpactShake * 0.05
+                eye.y += cos(elapsed * 83) *
+                    vehicleImpactShake * 0.04
+            }
             let cameraOffset = eye - target
             let viewMatrix = lookAt(
                 eye: eye, center: target,
@@ -4830,13 +5564,48 @@ struct PlayableGameView: UIViewRepresentable {
                     shadowEncoder.endEncoding()
                 }
             }
+            // Post-processing (2.4.0): render the scene into the
+            // MSAA HDR target when the post chain is available,
+            // otherwise straight into the drawable as before.
+            let usePost = postPipelinesReady &&
+                ensurePostTextures(
+                    width: Int(view.drawableSize.width),
+                    height: Int(view.drawableSize.height))
+            let sceneDescriptor: MTLRenderPassDescriptor
+            if usePost, let sceneColorMS, let sceneDepthMS {
+                let postDescriptor = MTLRenderPassDescriptor()
+                postDescriptor.colorAttachments[0].texture =
+                    sceneColorMS
+                postDescriptor.colorAttachments[0].loadAction = .clear
+                postDescriptor.colorAttachments[0].clearColor =
+                    input.isNight
+                    ? MTLClearColor(red: 0.03, green: 0.05,
+                                    blue: 0.12, alpha: 1)
+                    : MTLClearColor(red: 0.35, green: 0.55,
+                                    blue: 0.75, alpha: 1)
+                postDescriptor.colorAttachments[0].storeAction = .store
+                postDescriptor.depthAttachment.texture = sceneDepthMS
+                postDescriptor.depthAttachment.loadAction = .clear
+                postDescriptor.depthAttachment.clearDepth = 1
+                postDescriptor.depthAttachment.storeAction = .store
+                sceneDescriptor = postDescriptor
+            } else {
+                sceneDescriptor = descriptor
+            }
+            let scenePipeline = usePost
+                ? (pipelineHDR ?? pipeline) : pipeline
+            let sceneInstancedPipeline = usePost
+                ? instancedPipelineHDR : instancedPipeline
+            let sceneContactPipeline = usePost
+                ? contactShadowPipelineHDR : shadowPipeline
             guard let encoder = commandBuffer
-                .makeRenderCommandEncoder(descriptor: descriptor)
+                .makeRenderCommandEncoder(
+                    descriptor: sceneDescriptor)
             else {
                 semaphore.signal()
                 return
             }
-            encoder.setRenderPipelineState(pipeline)
+            encoder.setRenderPipelineState(scenePipeline)
             encoder.setDepthStencilState(depthState)
             encoder.setVertexBuffer(buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
@@ -4859,7 +5628,8 @@ struct PlayableGameView: UIViewRepresentable {
                     vertexCount: draw.count)
             }
             if sceneActive, let instanceBuffer,
-               let instancedPipeline, !instanceDraws.isEmpty {
+               let instancedPipeline = sceneInstancedPipeline,
+               !instanceDraws.isEmpty {
                 // Sector frustum culling: octants around Wei,
                 // near ring always drawn. Camera forward in
                 // render xz is -(sin yaw, cos yaw).
@@ -4901,10 +5671,11 @@ struct PlayableGameView: UIViewRepresentable {
                             baseInstance: range.start)
                     }
                 }
-                encoder.setRenderPipelineState(pipeline)
+                encoder.setRenderPipelineState(scenePipeline)
             }
             // Soft shadows last: blended, depth-tested, no write.
-            if let shadowPipeline, let shadowDepthState,
+            if let shadowPipeline = sceneContactPipeline,
+               let shadowDepthState,
                let shadow = draws.first(where: { $0.texture == -1 }) {
                 encoder.setRenderPipelineState(shadowPipeline)
                 encoder.setDepthStencilState(shadowDepthState)
@@ -4917,10 +5688,26 @@ struct PlayableGameView: UIViewRepresentable {
                     vertexCount: shadow.count)
             }
             encoder.endEncoding()
+            if usePost {
+                encodePostPasses(
+                    commandBuffer: commandBuffer,
+                    drawableDescriptor: descriptor, fovY: fovY,
+                    aspect: aspect, nearPlane: nearPlane,
+                    farPlane: farPlane)
+            }
             commandBuffer.present(drawable)
             let semaphore = self.semaphore
             commandBuffer.addCompletedHandler { _ in semaphore.signal() }
             commandBuffer.commit()
+        }
+
+        // Layout must mirror the MSL PostUniforms struct exactly.
+        private struct PostUniforms {
+            var ssao: SIMD4<Float>
+            var proj: SIMD4<Float>
+            var blur: SIMD4<Float>
+            var comp: SIMD4<Float>
+            var size: SIMD4<Float>
         }
 
         // Layout must mirror the MSL Uniforms struct exactly.

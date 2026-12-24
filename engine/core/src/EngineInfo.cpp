@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "2.3.0";
+    return "2.4.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 22: Real Wwise audio, shadows, normal mapping, story chain";
+    return "Milestone 23: HIRC event audio, crowd, missions, SSAO/bloom, driving";
 }
 
 } // namespace sdie

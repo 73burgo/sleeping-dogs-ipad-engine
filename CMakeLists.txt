@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SleepingDogsIPadEngine
-    VERSION 2.3.0
+    VERSION 2.4.0
     DESCRIPTION "Native iPadOS C++ and Metal engine research project"
     LANGUAGES C CXX
 )
@@ -25,6 +25,7 @@ add_library(sdie_core STATIC
     engine/core/src/Collision.cpp
     engine/core/src/CityCatalog.cpp
     engine/core/src/CombatAI.cpp
+    engine/core/src/Crowd.cpp
     engine/core/src/DdsDecode.cpp
     engine/core/src/DynamicResolution.cpp
     engine/core/src/EngineInfo.cpp
@@ -39,7 +40,9 @@ add_library(sdie_core STATIC
     engine/core/src/RoadNetwork.cpp
     engine/core/src/SceneChunk.cpp
     engine/core/src/StoryMissions.cpp
+    engine/core/src/VehiclePhysics.cpp
     engine/core/src/WwiseAudio.cpp
+    engine/core/src/WwiseHirc.cpp
     engine/core/src/WorldStreaming.cpp
 )
 
@@ -67,6 +70,11 @@ if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     sdie_enable_warnings(sdie_story_tests)
     add_test(NAME sdie_story_tests COMMAND sdie_story_tests)
 
+    add_executable(sdie_vehicle_tests tests/unit/VehiclePhysicsTests.cpp)
+    target_link_libraries(sdie_vehicle_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_vehicle_tests)
+    add_test(NAME sdie_vehicle_tests COMMAND sdie_vehicle_tests)
+
     add_executable(sdie_wwise_tests tests/unit/WwiseAudioTests.cpp)
     target_link_libraries(sdie_wwise_tests PRIVATE sdie_core)
     sdie_enable_warnings(sdie_wwise_tests)
@@ -83,7 +91,7 @@ if(SDIE_BUILD_IPAD_APP)
 
     set(SDIE_BUNDLE_IDENTIFIER "com.burhan.sleepingdogsengine" CACHE STRING "iPad app bundle identifier")
     set(SDIE_DEVELOPMENT_TEAM "" CACHE STRING "Apple Developer Team ID")
-    set(SDIE_BUILD_NUMBER "30" CACHE STRING "CFBundleVersion")
+    set(SDIE_BUILD_NUMBER "31" CACHE STRING "CFBundleVersion")
 
     add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
         apps/ipad/SleepingDogsIPadApp.swift

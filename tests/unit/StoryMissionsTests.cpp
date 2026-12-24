@@ -35,12 +35,14 @@ int main() {
 
     std::size_t count = 0;
     const Mission* all = missions(count);
-    passed &= check(count == 5, "chain has five missions");
+    passed &= check(count == 9, "chain has nine missions");
     passed &= check(validateChain(), "chain validates");
     passed &= check(std::strcmp(all[0].id, "vendor-extortion") == 0,
                     "chain starts with vendor extortion");
     passed &= check(std::strcmp(all[4].id, "mrs-chus-revenge") == 0,
-                    "chain ends with mrs chu revenge");
+                    "mrs chu revenge is fifth");
+    passed &= check(std::strcmp(all[8].id, "hotshot-lead") == 0,
+                    "chain ends with hotshot lead");
 
     const Mission* amanda = findMission("amanda");
     passed &= check(amanda != nullptr && amanda->sceneCount == 4,
@@ -79,7 +81,11 @@ int main() {
     passed &= check(afterVendor != nullptr &&
                         std::strcmp(afterVendor->id, "amanda") == 0,
                     "amanda follows vendor extortion");
-    passed &= check(nextMission("mrs-chus-revenge") == nullptr,
+    const Mission* afterMrsChu = nextMission("mrs-chus-revenge");
+    passed &= check(afterMrsChu != nullptr &&
+                        std::strcmp(afterMrsChu->id, "club-bam-bam") == 0,
+                    "club bam bam follows mrs chu revenge");
+    passed &= check(nextMission("hotshot-lead") == nullptr,
                     "no mission after the last one");
 
     // Every objective key is nonzero and tables are german_*.
@@ -93,7 +99,7 @@ int main() {
     }
 
     // C bridge.
-    passed &= check(sdie_story_mission_count() == 5, "bridge mission count");
+    passed &= check(sdie_story_mission_count() == 9, "bridge mission count");
     passed &= check(sdie_story_scene_count(1) == 4, "bridge amanda scenes");
     passed &= check(sdie_story_scene_count(99) == -1, "bridge bad index");
     passed &= check(sdie_story_objective_count(0) == 10,
