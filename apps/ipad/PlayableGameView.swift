@@ -406,6 +406,12 @@ struct PlayableGameView: UIViewRepresentable {
         /// rate sags (bloom at quarter res is far cheaper); dynamic
         /// resolution handles the rest. Hysteresis in draw().
         private var postAOEnabled = true
+        private var aoRecoveryWindows = 0
+        /// Under frame pressure the 2048 shadow map refreshes
+        /// every 2nd frame (camera is texel-snapped, Wei moves
+        /// <15 cm/frame: invisible, halves shadow-pass cost).
+        private var shadowHalfRate = false
+        private var lastShadowMVP: simd_float4x4?
         private var postPipelinesReady: Bool {
             pipelineHDR != nil && instancedPipelineHDR != nil &&
                 contactShadowPipelineHDR != nil &&
@@ -789,7 +795,7 @@ struct PlayableGameView: UIViewRepresentable {
                                          sampler shadowSampler [[sampler(0)]]) {
                 constexpr sampler linearSampler(
                     mag_filter::linear, min_filter::linear,
-                    mip_filter::linear, max_anisotropy(8),
+                    mip_filter::linear, max_anisotropy(4),
                     address::repeat);
                 float3 geometricNormal = normalize(in.normal);
                 float3 lightDir = normalize(uniforms.lightDirection);
@@ -811,7 +817,13 @@ struct PlayableGameView: UIViewRepresentable {
                 // flagged alpha-test materials (color.a < 0.5:
                 // foliage/fence/hair) punch through.
                 if (in.color.a < 0.5 && tex.a < 0.3) discard_fragment();
-                float ambient = mix(0.55, 0.52, uniforms.night);
+                // Original 2012 grade (2.5 Teil C): the old flat
+                // 0.52 ambient x blue hemisphere washed the whole
+                // city blue-grey and killed texture contrast.
+                // Day = warm sun + warm ground bounce; night =
+                // low teal sky ambient so sodium/neon pools and
+                // emissive signs carry the scene, deep shadows.
+                float ambient = mix(0.42, 0.34, uniforms.night);
                 // Warm market lights along the street (night):
                 // three soft point lights, no shadow cost.
                 float3 warm = float3(0.0);
@@ -830,8 +842,8 @@ struct PlayableGameView: UIViewRepresentable {
                     for (int i = 0; i < 3; i++) {
                         float3 toLight = lp[i] - in.world;
                         float d = length(toLight);
-                        float att = min(26.0 / (1.0 + 0.22 * d * d), 0.85);
-                        warm += float3(1.0, 0.62, 0.32) * att *
+                        float att = min(30.0 / (1.0 + 0.20 * d * d), 1.10);
+                        warm += float3(1.0, 0.55, 0.25) * att *
                             max(dot(n, toLight / max(d, 0.001)), 0.0);
                     }
                 }
@@ -840,12 +852,19 @@ struct PlayableGameView: UIViewRepresentable {
                 float ao = mix(0.62, 1.0, clamp(
                     (in.world.y - groundRefY) / 3.5, 0.0, 1.0));
                 if (abs(geometricNormal.y) > 0.7) ao = 1.0;
-                float3 hemi = mix(float3(0.85, 0.9, 1.0),
-                                  float3(0.72, 0.76, 0.88),
-                                  clamp(geometricNormal.y * 0.5 + 0.5, 0.0, 1.0));
+                float3 hemiDay = mix(float3(0.52, 0.47, 0.42),
+                                     float3(0.92, 0.96, 0.98),
+                                     clamp(geometricNormal.y * 0.5 + 0.5, 0.0, 1.0));
+                float3 hemiNight = mix(float3(0.42, 0.30, 0.22),
+                                       float3(0.32, 0.46, 0.52),
+                                       clamp(geometricNormal.y * 0.5 + 0.5, 0.0, 1.0));
+                float3 hemi = mix(hemiDay, hemiNight, uniforms.night);
+                float3 keyTint = mix(float3(1.12, 1.04, 0.90),
+                                     float3(0.45, 0.58, 0.72),
+                                     uniforms.night);
                 float3 rgb = tex.rgb * in.color.rgb *
                     (ambient * hemi +
-                     0.9 * diffuse * shadowFactor + warm) * ao;
+                     keyTint * diffuse * shadowFactor + warm) * ao;
                 // World-space detail breakup on up-facing surfaces
                 // (2.5 fix): large ground/geo areas whose texture
                 // is missing, atlas-flat or mip-blurred must never
@@ -879,7 +898,7 @@ struct PlayableGameView: UIViewRepresentable {
                 float rim = pow(1.0 - max(dot(n, viewDir0), 0.0),
                                 3.0);
                 rgb += rim * uniforms.night *
-                    float3(0.10, 0.16, 0.30) *
+                    float3(0.06, 0.12, 0.16) *
                     clamp(1.0 - length(in.world -
                         uniforms.cameraPosition) / 60.0, 0.0, 1.0);
                 // Wet-street sheen: grazing view on upward faces.
@@ -893,8 +912,9 @@ struct PlayableGameView: UIViewRepresentable {
                     in.world.y < groundRefY + 1.4) {
                     float shimmer = 0.7 + 0.3 *
                         sin(uniforms.time * 2.0 + in.world.z);
-                    rgb += float3(0.10, 0.14, 0.22) * fresnel *
-                        shimmer;
+                    rgb += mix(float3(0.10, 0.10, 0.09),
+                               float3(0.05, 0.09, 0.13),
+                               uniforms.night) * fresnel * shimmer;
                     float band = 0.5 + 0.5 * sin(
                         in.world.z * 0.35 + in.world.x * 0.20);
                     float3 neonTint = mix(
@@ -917,19 +937,32 @@ struct PlayableGameView: UIViewRepresentable {
                 rgb += emissiveColor * 0.35;
                 float distance = length(in.world - uniforms.cameraPosition);
                 float fog = 1.0 - exp(-distance * uniforms.fogDensity);
-                float3 fogColor = mix(float3(0.35,0.55,0.75),
-                                      float3(0.10,0.12,0.20), uniforms.night);
+                // Warm humid haze by day, deep teal-black at
+                // night (was saturated blue = grey-blue wash).
+                float3 fogColor = mix(float3(0.66,0.71,0.72),
+                                      float3(0.04,0.08,0.10), uniforms.night);
                 rgb = mix(rgb, fogColor, clamp(fog, 0.0, 0.92));
                 // Colour grading: saturation, filmic shoulder
                 // (ACES approximation) so neon highlights roll
                 // off instead of clipping, then vignette.
+                // Exposure down at night (1.38 lifted blacks to
+                // grey), saturation up, ACES shoulder, then a
+                // mild S-curve + teal-shadow/warm-highlight split
+                // tone like the 2012 original.
+                float exposure = mix(1.05, 1.18, uniforms.night);
                 float luma = dot(rgb, float3(0.299, 0.587, 0.114));
-                rgb *= mix(1.10, 1.38, uniforms.night);
-                rgb = mix(float3(luma) *
-                          mix(1.10, 1.38, uniforms.night), rgb, 1.16);
+                rgb = mix(float3(luma), rgb,
+                          mix(1.22, 1.30, uniforms.night)) * exposure;
                 rgb = clamp(rgb * (2.51 * rgb + 0.03) /
                             (rgb * (2.43 * rgb + 0.59) + 0.14),
                             0.0, 1.0);
+                rgb = mix(rgb, rgb * rgb * (3.0 - 2.0 * rgb), 0.35);
+                float postLuma = dot(rgb, float3(0.299, 0.587, 0.114));
+                rgb += uniforms.night *
+                    (float3(0.00, 0.03, 0.04) *
+                         pow(1.0 - postLuma, 2.0) +
+                     float3(0.03, 0.015, 0.0) *
+                         pow(postLuma, 2.0));
                 // HDR emissive for bloom: signs/lamps exceed 1.0
                 // at night (sign tint 1.9 -> ~0.5 extra over the
                 // tonemapped face, lamps far more). The day factor
@@ -940,7 +973,7 @@ struct PlayableGameView: UIViewRepresentable {
                 rgb += emissiveColor *
                     mix(0.5, 1.15, uniforms.night);
                 float2 uv = in.position.xy / uniforms.viewport;
-                float vignette = 1.0 - 0.26 * pow(length(uv - 0.5) * 1.35, 2.0);
+                float vignette = 1.0 - 0.20 * pow(length(uv - 0.5) * 1.35, 2.0);
                 rgb *= clamp(vignette, 0.55, 1.0);
                 // Soft contact shadow discs encode alpha in
                 // color.a 0.5...0.9 (drawn last, blended, no
@@ -1234,7 +1267,7 @@ struct PlayableGameView: UIViewRepresentable {
                 float radius = u.ssao.x;
                 float bias = u.ssao.y * (1.0 + eye * 0.03);
                 float occlusion = 0.0;
-                for (int i = 0; i < 16; ++i) {
+                for (int i = 0; i < 12; ++i) {
                     float3 samplePos = viewPos + (tangent *
                         kernel[i].x + bitangent * kernel[i].y +
                         normal * kernel[i].z) * radius;
@@ -1264,7 +1297,7 @@ struct PlayableGameView: UIViewRepresentable {
                     occlusion += (sampleDepth <=
                         sampleEye - bias ? 1.0 : 0.0) * rangeCheck;
                 }
-                float ao = 1.0 - (occlusion / 16.0) * u.ssao.z;
+                float ao = 1.0 - (occlusion / 12.0) * u.ssao.z;
                 return clamp(ao, 0.32, 1.0);
             }
             // Separable bilateral blur for the half-res AO: depth
@@ -1288,7 +1321,7 @@ struct PlayableGameView: UIViewRepresentable {
                     u.ssao.w, u.proj.x);
                 float sum = 0.0;
                 float weightSum = 0.0;
-                for (int i = -4; i <= 4; ++i) {
+                for (int i = -2; i <= 2; ++i) {
                     float offset = float(i);
                     float2 tapUv = in.uv + texel * offset;
                     uint2 tapCoord = uint2(clamp(
@@ -1297,7 +1330,7 @@ struct PlayableGameView: UIViewRepresentable {
                     float tapEye = linearDepth(
                         depthTex.read(tapCoord, 0),
                         u.ssao.w, u.proj.x);
-                    float weight = exp(-offset * offset / 8.0) *
+                    float weight = exp(-offset * offset / 2.0) *
                         exp(-abs(tapEye - centerEye) / 0.4);
                     sum += aoTex.sample(linearSampler, tapUv).r *
                         weight;
@@ -6054,20 +6087,37 @@ struct PlayableGameView: UIViewRepresentable {
                 let fps = Double(frameCount) / max(fpsAccumulator, 0.001)
                 frameCount = 0
                 fpsAccumulator = 0
-                // Post perf cap (2.4.0): SSAO drops out before
-                // resolution does, and only returns with headroom.
-                if fps < 42 {
+                // Perf governor (2.5 Teil C): 60 FPS budget.
+                // Tier 1 drop SSAO (half-res 12-tap + blur) to
+                // protect resolution; tier 2 scale down to 0.65;
+                // recovery restores scale first, SSAO only after
+                // two consecutive >59 FPS windows (no oscillation
+                // around the old 58 threshold / 75% scale).
+                if fps < 52 && postAOEnabled {
                     postAOEnabled = false
-                } else if fps > 58 {
-                    postAOEnabled = true
+                    aoRecoveryWindows = 0
+                } else if fps < 55 && currentScale > 0.65 {
+                    currentScale = max(0.65, currentScale -
+                        (fps < 45 ? 0.10 : 0.05))
+                    view.contentScaleFactor =
+                        UIScreen.main.scale * currentScale
+                    aoRecoveryWindows = 0
+                } else if fps > 59 {
+                    if currentScale < 1 {
+                        currentScale = min(1, currentScale + 0.05)
+                        view.contentScaleFactor =
+                            UIScreen.main.scale * currentScale
+                    } else if !postAOEnabled {
+                        aoRecoveryWindows += 1
+                        if aoRecoveryWindows >= 2 {
+                            postAOEnabled = true
+                            aoRecoveryWindows = 0
+                        }
+                    }
+                } else {
+                    aoRecoveryWindows = 0
                 }
-                if fps < 50 && currentScale > 0.7 {
-                    currentScale = max(0.7, currentScale - 0.1)
-                    view.contentScaleFactor = UIScreen.main.scale * currentScale
-                } else if fps > 58 && currentScale < 1 {
-                    currentScale = min(1, currentScale + 0.05)
-                    view.contentScaleFactor = UIScreen.main.scale * currentScale
-                }
+                shadowHalfRate = fps < 57
                 let scale = currentScale
                 DispatchQueue.main.async { [input] in
                     input.framesPerSecond = fps
@@ -6182,8 +6232,8 @@ struct PlayableGameView: UIViewRepresentable {
                 eye: eye, center: target,
                 up: SIMD3<Float>(0, 1, 0))
             view.clearColor = input.isNight
-                ? MTLClearColor(red: 0.05, green: 0.07, blue: 0.14, alpha: 1)
-                : MTLClearColor(red: 0.35, green: 0.55, blue: 0.75, alpha: 1)
+                ? MTLClearColor(red: 0.02, green: 0.05, blue: 0.07, alpha: 1)
+                : MTLClearColor(red: 0.55, green: 0.68, blue: 0.78, alpha: 1)
             // Directional light (sun by day, moon at night) and
             // its shadow camera: 110 m ortho box centred on Wei,
             // snapped to shadow texels so edges do not shimmer
@@ -6218,6 +6268,8 @@ struct PlayableGameView: UIViewRepresentable {
                 left: -shadowRadius, right: shadowRadius,
                 bottom: -shadowRadius, top: shadowRadius,
                 near: 5, far: 185) * lightView
+            let renderShadow = !shadowHalfRate ||
+                frameCount % 2 == 0 || lastShadowMVP == nil
             var uniforms = Uniforms(
                 mvp: projection * viewMatrix,
                 lightDirection: lightDirection,
@@ -6227,11 +6279,12 @@ struct PlayableGameView: UIViewRepresentable {
                 // washed the streamed city grey-blue (2.2 test);
                 // the original keeps facades readable across the
                 // whole 340 m ring, fog only softens the skyline.
-                fogDensity: input.isNight ? 0.0017 : 0.0016,
+                fogDensity: input.isNight ? 0.0013 : 0.0012,
                 viewport: SIMD2<Float>(Float(view.drawableSize.width),
                                        Float(view.drawableSize.height)),
                 time: elapsed, normalStrength: 0.9,
-                shadowMVP: shadowMVP,
+                shadowMVP: renderShadow ? shadowMVP
+                    : (lastShadowMVP ?? shadowMVP),
                 shadowParams: SIMD4<Float>(
                     input.isNight ? 0.40 : 0.85,
                     1.0 / 2048, 0.035, 0.0004))
@@ -6244,7 +6297,9 @@ struct PlayableGameView: UIViewRepresentable {
             // Shadow depth pass: dynamic batches (Wei/NPCs/cars/
             // props) and the static city cast into the shadow map.
             // Contact discs (texture -1) never cast.
-            if let shadowMapPipeline, let shadowMapTexture {
+            if renderShadow, let shadowMapPipeline,
+               let shadowMapTexture {
+                lastShadowMVP = shadowMVP
                 let shadowPass = MTLRenderPassDescriptor()
                 shadowPass.depthAttachment.texture = shadowMapTexture
                 shadowPass.depthAttachment.loadAction = .clear
@@ -6331,10 +6386,10 @@ struct PlayableGameView: UIViewRepresentable {
                 postDescriptor.colorAttachments[0].loadAction = .clear
                 postDescriptor.colorAttachments[0].clearColor =
                     input.isNight
-                    ? MTLClearColor(red: 0.03, green: 0.05,
-                                    blue: 0.12, alpha: 1)
-                    : MTLClearColor(red: 0.35, green: 0.55,
-                                    blue: 0.75, alpha: 1)
+                    ? MTLClearColor(red: 0.02, green: 0.05,
+                                    blue: 0.07, alpha: 1)
+                    : MTLClearColor(red: 0.55, green: 0.68,
+                                    blue: 0.78, alpha: 1)
                 postDescriptor.colorAttachments[0].storeAction = .store
                 postDescriptor.depthAttachment.texture = sceneDepthMS
                 postDescriptor.depthAttachment.loadAction = .clear

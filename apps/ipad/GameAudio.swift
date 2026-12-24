@@ -91,6 +91,7 @@ final class GameAudioPlayer: ObservableObject {
     private let musicNode = AVAudioPlayerNode()
     private let sfxNode = AVAudioPlayerNode()
     private var started = false
+    private var attached = false
     private var folderURL: URL?
     // HIRC index over all banks of SFX.pck, built lazily on first
     // event. bankOffsets maps a bank id to its offset in SFX.pck so
@@ -130,6 +131,11 @@ final class GameAudioPlayer: ObservableObject {
 
     private func ensureEngine() -> Bool {
         if started { return true }
+        // Attach/connect exactly once: re-attaching an already
+        // attached node raises an ObjC exception. If start()
+        // failed once, later clicks must only retry start().
+        if !attached {
+        attached = true
         engine.attach(musicNode)
         engine.attach(sfxNode)
         engine.connect(musicNode, to: engine.mainMixerNode, format: nil)
@@ -143,6 +149,7 @@ final class GameAudioPlayer: ObservableObject {
         engine.connect(engineNode, to: enginePitch, format: nil)
         engine.connect(enginePitch, to: engine.mainMixerNode,
                        format: nil)
+        }
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback,
                                                             mode: .default)
@@ -208,7 +215,9 @@ final class GameAudioPlayer: ObservableObject {
                 raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                 raw.count, &samples, &frames, &channels, &rate)
         }
-        guard ok == 1, let samples, frames > 0, channels > 0, rate > 0 else {
+        guard ok == 1, let samples, frames > 0,
+              frames < 200_000_000, channels > 0, channels <= 8,
+              rate >= 8000, rate <= 192000 else {
             status = "Audio: Dekodierung fehlgeschlagen"
             return nil
         }
@@ -228,6 +237,59 @@ final class GameAudioPlayer: ObservableObject {
             }
         }
         return buffer
+    }
+
+
+    /// AVAudioPlayerNode raises an ObjC exception (hard crash, not a
+    /// Swift error) when a scheduled buffer's format differs from
+    /// the node's connection format. Nodes are connected with
+    /// format:nil (= mixer format, typically 48 kHz stereo) while
+    /// Wwise media is often 44.1 kHz and/or mono, so every buffer
+    /// is converted to the mixer format before scheduling. This
+    /// was the 2.6 "crashes on every click" bug: menu buttons play
+    /// the UI cue before their action.
+    private func mixerBuffer(_ buffer: AVAudioPCMBuffer)
+        -> AVAudioPCMBuffer?
+    {
+        let target = engine.mainMixerNode.outputFormat(forBus: 0)
+        if buffer.format == target { return buffer }
+        guard target.sampleRate > 0, target.channelCount > 0,
+              buffer.format.sampleRate > 0,
+              let converter = AVAudioConverter(
+                from: buffer.format, to: target) else { return nil }
+        let ratio = target.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(
+            Double(buffer.frameLength) * ratio) + 4096
+        guard let output = AVAudioPCMBuffer(
+            pcmFormat: target, frameCapacity: capacity) else {
+            return nil
+        }
+        var consumed = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) {
+            _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, output.frameLength > 0 else {
+            return nil
+        }
+        return output
+    }
+
+    @discardableResult
+    private func schedule(_ buffer: AVAudioPCMBuffer,
+                          on node: AVAudioPlayerNode,
+                          loops: Bool = false) -> Bool {
+        guard let converted = mixerBuffer(buffer) else { return false }
+        node.scheduleBuffer(converted, at: nil,
+                            options: loops ? .loops : [])
+        return true
     }
 
     // MARK: - HIRC events (2.4)
@@ -390,7 +452,7 @@ final class GameAudioPlayer: ObservableObject {
             let node = eventNodes[nextEventNode % eventNodes.count]
             nextEventNode += 1
             node.volume = volume
-            node.scheduleBuffer(buffer, at: nil, options: [])
+            guard schedule(buffer, on: node) else { continue }
             node.play()
             played += 1
         }
@@ -461,7 +523,9 @@ final class GameAudioPlayer: ObservableObject {
             return
         }
         engineNode.stop()
-        engineNode.scheduleBuffer(buffer, at: nil, options: .loops)
+        guard schedule(buffer, on: engineNode, loops: true) else {
+            return
+        }
         engineNode.volume = 0.35
         enginePitch.rate = 0.8
         engineNode.play()
@@ -521,7 +585,9 @@ final class GameAudioPlayer: ObservableObject {
               let buffer = decode(pckName: "sfx.pck", streamId: musicId)
         else { return }
         musicNode.stop()
-        musicNode.scheduleBuffer(buffer, at: nil, options: .loops)
+        guard schedule(buffer, on: musicNode, loops: true) else {
+            return
+        }
         musicNode.volume = 0.5
         musicNode.play()
         status = "Audio: echte Spielmusik läuft"
@@ -531,7 +597,7 @@ final class GameAudioPlayer: ObservableObject {
         guard ensureEngine(),
               let buffer = decode(pckName: "english(us).pck",
                                   streamId: voiceId) else { return }
-        sfxNode.scheduleBuffer(buffer, at: nil, options: [])
+        guard schedule(buffer, on: sfxNode) else { return }
         sfxNode.play()
         status = "Audio: echte Wei-Stimme"
     }
@@ -540,7 +606,7 @@ final class GameAudioPlayer: ObservableObject {
         guard ensureEngine(),
               let buffer = decode(pckName: "sfx.pck", streamId: sfxId)
         else { return }
-        sfxNode.scheduleBuffer(buffer, at: nil, options: [])
+        guard schedule(buffer, on: sfxNode) else { return }
         sfxNode.play()
         status = "Audio: echter SFX-Sound"
     }

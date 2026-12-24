@@ -199,7 +199,9 @@ struct ContentView: View {
     }
 
     private static func makeUIImage(_ texture: RealTexturePreview) -> UIImage? {
-        guard let rgba = texture.rgbaData,
+        guard texture.width > 0, texture.height > 0,
+              texture.width <= 8192, texture.height <= 8192,
+              let rgba = texture.rgbaData,
               rgba.count == texture.width * texture.height * 4,
               let provider = CGDataProvider(data: rgba as CFData),
               let image = CGImage(
@@ -310,6 +312,8 @@ struct ContentView: View {
                                    minHeight: 72,
                                    alignment: .topLeading)
                             .padding(.top, 6)
+                            .id(tipIndex)
+                            .transaction { $0.animation = nil }
                         HStack(alignment: .firstTextBaseline,
                                spacing: 14) {
                             Text(locDE(0xC8821675, "WIRD GELADEN ..."))
@@ -519,8 +523,10 @@ struct ContentView: View {
                           highlighted: Bool = false,
                           action: @escaping () -> Void) -> some View {
         Button(action: {
-            gameAudio.playUiAccept()
+            // Action first, cue deferred: audio must never block
+            // or take down a menu tap (2.6 crash on every click).
             action()
+            DispatchQueue.main.async { gameAudio.playUiAccept() }
         }) {
             ZStack(alignment: .leading) {
                 if let slot = uiImage(highlighted
@@ -726,8 +732,8 @@ struct ContentView: View {
                                  fill: Bool = false,
                                  action: @escaping () -> Void) -> some View {
         Button(action: {
-            gameAudio.playCue(sound)
             action()
+            DispatchQueue.main.async { gameAudio.playCue(sound) }
         }) {
             Text(title)
                 .font(.callout.bold())

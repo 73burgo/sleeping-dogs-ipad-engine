@@ -58,8 +58,12 @@ final class HUDLayoutStore: ObservableObject {
             // an update instead of vanishing from saved layouts.
             var merged = Self.defaultLayouts
             for (mode, controls) in decoded {
+                // uniquingKeysWith: duplicate ids in a saved
+                // layout must not crash (uniqueKeysWithValues
+                // traps), and values are sanitized below.
                 var byId = Dictionary(
-                    uniqueKeysWithValues: controls.map { ($0.id, $0) })
+                    controls.map { ($0.id, Self.sanitized($0)) },
+                    uniquingKeysWith: { first, _ in first })
                 merged[mode] = (merged[mode] ?? []).map {
                     byId.removeValue(forKey: $0.id) ?? $0
                 }
@@ -68,6 +72,22 @@ final class HUDLayoutStore: ObservableObject {
         } else {
             layouts = Self.defaultLayouts
         }
+    }
+
+    /// Clamp persisted values: a corrupt/old layout with NaN,
+    /// negative size or off-screen centre must never produce
+    /// invalid frames (negative diameter crashes layout).
+    static func sanitized(_ c: HUDControlLayout) -> HUDControlLayout {
+        func clamp(_ v: Double, _ lo: Double, _ hi: Double,
+                   _ fallback: Double) -> Double {
+            v.isFinite ? min(hi, max(lo, v)) : fallback
+        }
+        var out = c
+        out.x = clamp(c.x, 0, 1, 0.5)
+        out.y = clamp(c.y, 0, 1, 0.5)
+        out.size = clamp(c.size, 0.04, 0.30, 0.09)
+        out.opacity = clamp(c.opacity, 0.05, 1, 0.75)
+        return out
     }
 
     func controls(for mode: HUDMode) -> [HUDControlLayout] {
@@ -80,6 +100,7 @@ final class HUDLayoutStore: ObservableObject {
               let index = controls.firstIndex(where: { $0.id == id })
         else { return }
         change(&controls[index])
+        controls[index] = Self.sanitized(controls[index])
         layouts[mode.rawValue] = controls
         save()
     }
@@ -241,8 +262,8 @@ struct AdaptiveTouchHUD: View {
     @ViewBuilder
     private func controlView(_ control: HUDControlLayout,
                              safe: CGRect) -> some View {
-        let diameter = CGFloat(control.size)
-            * min(safe.width, safe.height)
+        let diameter = max(24, CGFloat(control.size)
+            * min(safe.width, safe.height))
         let center = CGPoint(
             x: safe.minX + CGFloat(control.x) * safe.width,
             y: safe.minY + CGFloat(control.y) * safe.height)
@@ -297,7 +318,7 @@ struct AdaptiveTouchHUD: View {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 if control.id == "move" || control.id == "steer" {
-                    let radius = diameter * 0.34
+                    let radius = max(1, diameter * 0.34)
                     var dx = value.translation.width
                     var dy = control.id == "steer"
                         ? 0 : value.translation.height
