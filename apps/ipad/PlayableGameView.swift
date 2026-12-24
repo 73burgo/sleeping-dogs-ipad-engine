@@ -90,8 +90,13 @@ struct PlayableGameView: UIViewRepresentable {
         private var collisionBoxes: [(min: SIMD2<Float>, max: SIMD2<Float>)] = []
         private var sceneActivated = false
         /// Game-space origin (x, y ground, z up) at the market spawn;
-        /// render space is relative to it: (x, z-up, -y).
-        private let sceneOrigin = SIMD3<Float>(1065, -235, 18)
+        /// render space is relative to it: (x, z-up, -y). Verified
+        /// offline against the scene instances: the market street
+        /// runs around x=1042 with stalls west (x 1029-1036) and
+        /// storefronts north, ground level z=16.1 (market floor /
+        /// stall bases). The old origin (1065,-235,18) was ~30 m
+        /// east in empty space, 1.9 m above the street.
+        private let sceneOrigin = SIMD3<Float>(1039, -240, 16.1)
         private var sceneActive: Bool { scene != nil }
         private var elapsed: Float = 0
         private var punchTime: Float = -10
@@ -180,12 +185,38 @@ struct PlayableGameView: UIViewRepresentable {
                 float3 n = normalize(in.normal);
                 float diffuse = max(dot(n, normalize(uniforms.lightDirection)), 0.0);
                 float4 tex = image.sample(linearSampler, in.uv);
+                // Punch-through alpha (foliage, signs, chain-link):
+                // fully transparent texels must not render as quads.
+                // Alpha is a specular mask on most diffuse maps;
+                // discarding on it ate alternate rows of Wei's
+                // jacket (stripes in the 1.6.1 preview). Only
+                // flagged alpha-test materials (color.a < 0.5:
+                // foliage/fence/hair) punch through.
+                if (in.color.a < 0.5 && tex.a < 0.08) discard_fragment();
                 float ambient = mix(0.46, 0.34, uniforms.night);
+                // Warm market lights along the street (night):
+                // three soft point lights, no shadow cost.
+                float3 warm = float3(0.0);
+                if (uniforms.night > 0.5) {
+                    float3 lp[3] = {float3(-3.0, 4.5, 6.0),
+                                    float3(3.0, 4.5, 18.0),
+                                    float3(-3.0, 4.5, 30.0)};
+                    for (int i = 0; i < 3; i++) {
+                        float3 toLight = lp[i] - in.world;
+                        float d = length(toLight);
+                        float att = 26.0 / (1.0 + 0.22 * d * d);
+                        warm += float3(1.0, 0.62, 0.32) * att *
+                            max(dot(n, toLight / max(d, 0.001)), 0.0);
+                    }
+                }
                 // Soft ambient occlusion near the ground on vertical faces.
                 float ao = mix(0.55, 1.0, clamp(in.world.y / 3.5, 0.0, 1.0));
                 if (abs(n.y) > 0.7) ao = 1.0;
+                float3 hemi = mix(float3(0.85, 0.9, 1.0),
+                                  float3(0.55, 0.65, 0.95),
+                                  clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
                 float3 rgb = tex.rgb * in.color.rgb *
-                    (ambient + 0.9 * diffuse) * ao;
+                    (ambient * hemi + 0.9 * diffuse + warm) * ao;
                 // Wet-street sheen: grazing view on upward faces.
                 float3 viewDir = normalize(uniforms.cameraPosition - in.world);
                 float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
@@ -205,7 +236,7 @@ struct PlayableGameView: UIViewRepresentable {
                 rgb = mix(rgb, fogColor, clamp(fog, 0.0, 0.92));
                 // Colour grading + vignette.
                 float luma = dot(rgb, float3(0.299, 0.587, 0.114));
-                rgb = mix(float3(luma), rgb, 1.18);
+                rgb = mix(float3(luma), rgb, 1.28);
                 rgb = (rgb - 0.5) * 1.06 + 0.5;
                 float2 uv = in.position.xy / uniforms.viewport;
                 float vignette = 1.0 - 0.38 * pow(length(uv - 0.5) * 1.35, 2.0);
@@ -266,7 +297,7 @@ struct PlayableGameView: UIViewRepresentable {
             var uploaded: [MTLTexture] = []
             var uploadedNames: [String] = []
             var uploadedScores: [Int] = []
-            for preview in previews.prefix(224) {
+            for preview in previews.prefix(384) {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: preview.bc7Data != nil ? .bc7_rgbaUnorm : .rgba8Unorm,
                     width: preview.width, height: preview.height,
@@ -274,7 +305,17 @@ struct PlayableGameView: UIViewRepresentable {
                 descriptor.usage = [.shaderRead, .renderTarget]
                 descriptor.storageMode = .shared
                 guard let texture = device.makeTexture(descriptor: descriptor)
-                else { continue }
+                else {
+                    // Placeholder keeps texture indices aligned with
+                    // mesh.textureIndex; skipping would shift them.
+                    if let placeholder = makeSolidTexture(
+                        red: 128, green: 128, blue: 128) {
+                        uploaded.append(placeholder)
+                        uploadedNames.append(preview.name.uppercased())
+                        uploadedScores.append(0)
+                    }
+                    continue
+                }
                 if let bc7 = preview.bc7Data {
                     let bytesPerRow = ((preview.width + 3) / 4) * 16
                     bc7.withUnsafeBytes { buffer in
@@ -285,6 +326,28 @@ struct PlayableGameView: UIViewRepresentable {
                             bytesPerRow: bytesPerRow)
                     }
                 } else if let rgba = preview.rgbaData {
+                    // DXT3/DXT5 alpha is usually specular-packed, not
+                    // transparency (18K body: 47% of texels below the
+                    // discard threshold). Only foliage/hair/eyelash/
+                    // chain-link style textures alpha-test; force
+                    // alpha opaque for everything else.
+                    let upperName = preview.name.uppercased()
+                    let alphaTest = ["FOL_", "LEAV", "IVY", "CHAINLINK",
+                                     "FENCE", "EYELASH", "HAIR", "GRASS",
+                                     "PALM", "ROOTS", "BARBWIRE"]
+                        .contains { upperName.contains($0) }
+                    var rgba = rgba
+                    if !alphaTest {
+                        rgba.withUnsafeMutableBytes { buffer in
+                            guard let base = buffer.baseAddress else { return }
+                            let pixels = base.assumingMemoryBound(to: UInt8.self)
+                            var offset = 3
+                            while offset < buffer.count {
+                                pixels[offset] = 255
+                                offset += 4
+                            }
+                        }
+                    }
                     rgba.withUnsafeBytes { buffer in
                         guard let base = buffer.baseAddress else { return }
                         texture.replace(
@@ -293,6 +356,12 @@ struct PlayableGameView: UIViewRepresentable {
                             bytesPerRow: preview.width * 4)
                     }
                 } else {
+                    if let placeholder = makeSolidTexture(
+                        red: 128, green: 128, blue: 128) {
+                        uploaded.append(placeholder)
+                        uploadedNames.append(preview.name.uppercased())
+                        uploadedScores.append(0)
+                    }
                     continue
                 }
                 uploaded.append(texture)
@@ -492,12 +561,25 @@ struct PlayableGameView: UIViewRepresentable {
             }.joined(separator: "|")
             guard key != sceneKey else { return }
             sceneKey = key
-            scene = scenes.max { $0.instances.count < $1.instances.count }
-            geoScene = scenes.min { $0.instances.count < $1.instances.count }
+            // Explicit slice: entry 1496 placement + 2033 merged
+            // geo. Max/min instance count would silently switch
+            // scenes if another NIGHTMARKET scene is extracted.
+            scene = scenes.first { $0.entryIndex == 1496 }
+                ?? scenes.max { $0.instances.count < $1.instances.count }
+            geoScene = scenes.first { $0.entryIndex == 2033 }
+                ?? scenes.min { $0.instances.count < $1.instances.count }
             staticDirty = true
             if sceneActive && !sceneActivated {
                 sceneActivated = true
                 player = SIMD3(0, 0, 0)
+                // Spawn looks south-west down the market street
+                // (stalls west, render z +5..+30); the default yaw
+                // faced a storefront wall 7 m ahead. Verified in
+                // the offline preview render.
+                facing = -0.35
+                input.cameraYaw = Float.pi - 0.35
+                input.cameraPitch = 0.16
+                input.cameraDistance = 7.2
                 driveCar = SIMD3(6, 0, 10)
                 carZ = -30
                 input.infoText =
@@ -526,11 +608,13 @@ struct PlayableGameView: UIViewRepresentable {
                 // Stage floor under the original geo; everything else
                 // is placed by the scene chunk.
                 let roadTex = namedTexture(
-                    ["ASPHALT", "ROAD", "STREET"], procedural: "asphalt")
+                    ["TRN_STREETGRND004_D", "TRN_STREETGRND003_D",
+                     "MARKETROAD001_D", "ASPHALTROUGH002_D"],
+                    procedural: "asphalt")
                 return [Box(center: SIMD3(0, -0.3, 0),
                             size: SIMD3(260, 0.5, 260), texture: roadTex,
-                            color: SIMD4(0.4, 0.4, 0.45, 1), solid: false,
-                            uvScale: 40)]
+                            color: SIMD4(0.32, 0.32, 0.38, 1), solid: false,
+                            uvScale: 65)]
             }
             let proceduralCycle = ["brick", "plaster", "concrete", "tile",
                                    "shutter", "wood", "facade"]
@@ -629,10 +713,15 @@ struct PlayableGameView: UIViewRepresentable {
             // Deterministic sidewalk loops.
             let speed: Float = 1.1 + Float(index) * 0.23
             let phase = elapsed * speed + Float(index) * 17
-            let span: Float = 72
+            // In the Night Market the street corridor around the
+            // spawn is only a few metres wide; the old +-6.8 m
+            // sidewalk loop put NPCs inside stalls/buildings.
+            let span: Float = sceneActive ? 28 : 72
             let t = phase.truncatingRemainder(dividingBy: span * 2)
-            let z = t < span ? -36 + t : 36 - (t - span)
-            let x: Float = index % 2 == 0 ? -6.8 : 6.8
+            let z = t < span ? -span / 2 + t : span / 2 - (t - span)
+            let x: Float = sceneActive
+                ? (index % 2 == 0 ? -1.8 : 1.8)
+                : (index % 2 == 0 ? -6.8 : 6.8)
             return SIMD3(x + npcKnockback[index] + npcFleeOffset[index].x, 0,
                          z + npcFleeOffset[index].y)
         }
@@ -641,8 +730,9 @@ struct PlayableGameView: UIViewRepresentable {
             elapsed += dt
             carZ += dt * 11
             if carZ > 52 { carZ = -52 }
-            // Simple car collision: push the player aside.
-            if abs(player.x + 2.5) < 1.6 && abs(player.z - carZ) < 2.6 && player.y < 1 {
+            // Simple car collision: push the player aside. No cars
+            // drive through the pedestrian Night Market.
+            if !sceneActive && abs(player.x + 2.5) < 1.6 && abs(player.z - carZ) < 2.6 && player.y < 1 {
                 player.x = player.x < -2.5 ? -4.4 : -0.6
                 input.infoText = "Watch the traffic!"
             }
@@ -687,7 +777,12 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
             // Mission chain with marker + reward.
-            let missionTargets: [(SIMD3<Float>, String, Int)] = [
+            let missionTargets: [(SIMD3<Float>, String, Int)] = sceneActive ? [
+                (SIMD3(-6, 0, 8), "Erreiche den Marktstand", 500),
+                (SIMD3(-4, 0, -8), "Geh zu den Storefronts", 300),
+                (SIMD3(-8, 0, 18), "Hol die Lockbox", 800),
+                (SIMD3(-6, 0, 8), "Zurück zum Marktstand", 1000),
+            ] : [
                 (SIMD3(8, 0, -18), "Erreiche den Marktstand", 500),
                 (SIMD3(6.4, 0, 10), "Geh zum Schrein", 300),
                 (SIMD3(-6.2, 0, 12), "Hol die Lockbox", 800),
@@ -946,6 +1041,28 @@ struct PlayableGameView: UIViewRepresentable {
                         $0.name.uppercased().contains("FRAME00")
                     } ?? frames[0]]
                 }
+                // Character entries ship A/B/C LOD variants of the
+                // same body as separate mesh names; rendering all of
+                // them stacks three bodies with z-fighting. Keep one
+                // variant (all its material submeshes).
+                func singleVariant(_ meshes: [RealMesh]) -> [RealMesh] {
+                    let names = Array(Set(meshes.map { $0.name }))
+                    guard names.count > 1 else { return meshes }
+                    func score(_ name: String) -> Int {
+                        let upper = name.uppercased()
+                        var value = meshes
+                            .filter { $0.name == name }
+                            .reduce(0) { $0 + $1.indices.count }
+                        if upper.contains("_A_") || upper.hasSuffix("_A") {
+                            value += 1_000_000
+                        }
+                        return value
+                    }
+                    guard let best = names.max(by: { score($0) < score($1) })
+                    else { return meshes }
+                    return meshes.filter { $0.name == best }
+                }
+                group = singleVariant(group)
                 let isWeiGroup = group.contains {
                     let name = $0.name.uppercased()
                     return name.contains("WEI_HEAD") || name.contains("WEI_HAIR")
@@ -971,7 +1088,7 @@ struct PlayableGameView: UIViewRepresentable {
                         ?? bodyGroup(matching: "18K_")
                         ?? bodyGroup(matching: "STREETWORKER")
                     if let bodyGroup {
-                        for mesh in bodyGroup where
+                        for mesh in singleVariant(bodyGroup) where
                             mesh.name.uppercased().contains("SKIN_BODY") {
                             appendRealMesh(
                                 mesh, origin: origin, targetHeight: 1.82,
@@ -1138,11 +1255,14 @@ struct PlayableGameView: UIViewRepresentable {
                                 punch: -10, shirt: npcShirts[index],
                                 into: &batches)
             }
-            // Traffic car + drivable car (real vehicle mesh if loaded).
-            appendCar(center: SIMD3(-2.5, 0, carZ), yaw: 0,
-                      color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
-            appendCar(center: driveCar, yaw: driveYaw,
-                      color: SIMD4(0.3, 0.4, 0.55, 1), into: &batches)
+            // Traffic car + drivable car (real vehicle mesh if
+            // loaded) - stage street only, not the Night Market.
+            if !sceneActive {
+                appendCar(center: SIMD3(-2.5, 0, carZ), yaw: 0,
+                          color: SIMD4(0.45, 0.45, 0.5, 1), into: &batches)
+                appendCar(center: driveCar, yaw: driveYaw,
+                          color: SIMD4(0.3, 0.4, 0.55, 1), into: &batches)
+            }
             // Punch arm swing.
             let punchPhase = elapsed - punchTime
             if punchPhase >= 0 && punchPhase < 0.35 {
@@ -1272,10 +1392,14 @@ struct PlayableGameView: UIViewRepresentable {
             for mesh in realMeshes where mesh.resourceId != 0 {
                 meshesById[mesh.resourceId, default: []].append(mesh)
             }
-            // Merged geo mesh from the small scene (entry 2033).
-            let geoMeshes = realMeshes.filter {
-                $0.name.uppercased().contains("NIGHTMARKET")
-            }
+            // Entry 2033 merged geo is NOT rendered: its mesh has no
+            // UV stream (field 19 points at the quantized vertex
+            // stream itself), so it is collision/occlusion geo.
+            // Rendering it produced huge pink atlas slabs over the
+            // street (offline preview, 24.12.). The visible city
+            // comes from entry 1496 instances, incl. w2=15 merged
+            // building meshes with real UVs.
+            let geoMeshes: [RealMesh] = []
             struct Placed {
                 var instance: SceneInstance
                 var meshes: [RealMesh]
@@ -1399,12 +1523,37 @@ struct PlayableGameView: UIViewRepresentable {
             _ mesh: RealMesh, matrix m: [Float],
             into batches: inout [Int: [Vertex]])
         {
+            // Road/ground materials reference shared-default
+            // diffuse ids that exist in no archive; dark asphalt
+            // fallback instead of bright concrete slabs.
+            let upperName = mesh.name.uppercased()
+            let isGround = upperName.hasPrefix("ROAD") ||
+                upperName.hasPrefix("RD_") || upperName.contains("GROUND") ||
+                upperName.contains("MARKETFLOOR")
             let textureIndex = mappedTextureValid(mesh.textureIndex)
                 ? mesh.textureIndex
-                : namedTexture(["BRICKWALLOLD001_D", "ALLEYGREYWALL001_D",
-                                "PLASTER001_D", "CONCRETEWALL001_D",
-                                "WALL_D"],
-                               procedural: "brick")
+                : isGround
+                    ? namedTexture(["MARKETROAD001_D", "ASPHALTROUGH002_D",
+                                    "HERRINGBONE001_D", "STREETGRND"],
+                                   procedural: "asphalt")
+                    : namedTexture(["BRICKWALLOLD001_D", "ALLEYGREYWALL001_D",
+                                    "PLASTER001_D", "CONCRETEWALL001_D",
+                                    "WALL_D"],
+                                   // Neutral concrete, not red brick:
+                                   // most unmapped scene meshes are
+                                   // pipes, AC units and stalls.
+                                   procedural: "concrete")
+            let texName = mappedTextureValid(mesh.textureIndex)
+                ? textureNames[mesh.textureIndex].uppercased() : ""
+            // Illuminated signs (_SI/_ASI/SGN) glow at night.
+            let isSign = texName.contains("_SI") || texName.contains("_ASI")
+                || texName.hasPrefix("SGN_") || upperName.contains("SIGN")
+            let tint: Float = isSign ? 1.9
+                : mappedTextureValid(mesh.textureIndex)
+                ? 1.15 : (isGround ? 0.55 : 0.8)
+            let alphaTest: Float = ["FOL_", "LEAV", "IVY", "CHAINLINK",
+                "FENCE", "GRASS", "PALM", "BARBWIRE"].contains {
+                texName.contains($0) } ? 0 : 1
             var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
             _ = floats.withUnsafeMutableBytes { destination in
                 mesh.vertexData.copyBytes(to: destination)
@@ -1430,7 +1579,7 @@ struct PlayableGameView: UIViewRepresentable {
                     px: position.x, py: position.y, pz: position.z,
                     nx: normal.x, ny: normal.y, nz: normal.z,
                     u: floats[base + 3], v: 1 - floats[base + 4],
-                    r: 1.15, g: 1.15, b: 1.15, a: 1)
+                    r: tint, g: tint, b: tint, a: alphaTest)
             }
             var triangle: [Vertex] = []
             triangle.reserveCapacity(3)
@@ -1495,7 +1644,7 @@ struct PlayableGameView: UIViewRepresentable {
                                    procedural: "plaster")
                     : namedTexture(["BRICKWALLOLD001_D","ALLEYGREYWALL001_D","PLASTER001_D","CONCRETEWALL001_D","WALL_D"],
                                    procedural: mesh.archivePath.lowercased().contains("vehicles")
-                                       ? "paintDark" : "brick")
+                                       ? "paintDark" : "concrete")
             var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
             _ = floats.withUnsafeMutableBytes { destination in
                 mesh.vertexData.copyBytes(to: destination)
@@ -1644,7 +1793,7 @@ struct PlayableGameView: UIViewRepresentable {
                     : SIMD3<Float>(-0.4, 0.85, 0.35)),
                 night: input.isNight ? 1 : 0,
                 cameraPosition: target + cameraOffset,
-                fogDensity: input.isNight ? 0.014 : 0.008,
+                fogDensity: input.isNight ? 0.008 : 0.006,
                 viewport: SIMD2<Float>(Float(view.drawableSize.width),
                                        Float(view.drawableSize.height)),
                 time: elapsed, pad: 0)

@@ -58,15 +58,21 @@ std::string hex32(std::uint32_t v) {
 std::size_t bcBytes(std::uint32_t w, std::uint32_t h, int mode) {
     return std::size_t((w + 3) / 4) * ((h + 3) / 4) * (mode == 1 ? 8 : 16);
 }
-std::size_t bcMipBytes(std::uint32_t w, std::uint32_t h, int mode) {
+// Descriptor temp length is a prefix sum of the mip chain: the
+// stored mip count varies (512x512 DXT1 stores 174768 bytes = levels
+// down to 2x2, 256x128 DXT5 stores 43680 = down to 8x4). Verified
+// on all 207 textures extracted offline from the real archives.
+bool bcMipPrefixMatch(std::uint32_t w, std::uint32_t h, int mode,
+                      std::size_t tempLength) {
     std::size_t total = 0;
     for (;;) {
         total += bcBytes(w, h, mode);
-        if (w == 1 && h == 1) break;
+        if (total == tempLength) return true;
+        if (total > tempLength) return false;
+        if (w == 1 && h == 1) return false;
         w = std::max(1u, w / 2);
         h = std::max(1u, h / 2);
     }
-    return total;
 }
 // Dimension code seen in texture descriptors: 65541..65547 encodes
 // 64..4096 square (low word = log2(size)-1, high word = 1).
@@ -249,16 +255,23 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                                         std::to_string(slotCount));
                 continue;
             }
-            std::size_t cursor = chunk.dataOffset + 8 * 4;
+            // Material layout verified on the real archives: 8-word
+            // header, one 16-word template slot (0x5C19C934), then
+            // 8-word slots with the texture id at +6 words, plus a
+            // 4-word trailer. The old 12-word stride read every
+            // second slot wrong and missed the diffuse slot
+            // (0xDCE06689) in most world materials, which left most
+            // of the city untextured.
+            std::size_t cursor = chunk.dataOffset + 24 * 4;
             for (std::int32_t i = 0; i < slotCount; ++i) {
-                if (!rangeOk(cursor, 12 * 4, chunk.offset + chunk.totalSize))
+                if (!rangeOk(cursor, 8 * 4, chunk.offset + chunk.totalSize))
                     break;
                 const std::uint32_t slotType = u32(perm + cursor);
                 const std::uint32_t textureId = u32(perm + cursor + 6 * 4);
                 MaterialSlotInfo slot{slotType, textureId, chunk.resourceId};
                 result.materialSlots.push_back(slot);
                 slotsByMaterial[chunk.resourceId].push_back(slot);
-                cursor += 12 * 4;
+                cursor += 8 * 4;
             }
         } else if (chunk.type == kSkeletonType) {
             ++result.skeletonChunks;
@@ -304,8 +317,23 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
             const auto& stats = slotTypeStats[slot.slotType];
             const bool isTemplate = stats.count >= 8 &&
                 stats.textureIds.size() <= 2;
+            // Slot semantics verified offline on the real archives
+            // (descriptor-name suffix per slot type): 0xCB460EC7 is
+            // specular (_S), 0xADBE1A5A / 0xA348DC23 / 0xECADC789 are
+            // normal (_N), 0xED7FCA06 is specular. Selecting them as
+            // diffuse produced magenta/alpha-packed surfaces and hid
+            // the real diffuse slot, so they are never diffuse.
+            if (slot.slotType == 0xCB460EC7u ||
+                slot.slotType == 0xADBE1A5Au ||
+                slot.slotType == 0xED7FCA06u ||
+                slot.slotType == 0xA348DC23u ||
+                slot.slotType == 0xECADC789u)
+                continue;
             int score = 0;
             if (slot.slotType == kDiffuseSlotType) score += 60;
+            // 0xBEFFB144 is emissive/sign (_SI): usable only when a
+            // material has no real diffuse slot.
+            if (slot.slotType == 0xBEFFB144u) score -= 30;
             if (slot.slotType == 0x5C19C934u) score -= 80; // template slot
             if (isTemplate) score -= 60;
             const auto nameIt = descriptorNameById.find(slot.textureId);
@@ -356,6 +384,21 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
               [&](const ChunkInfo* a, const ChunkInfo* b) {
                   auto rank = [&](const ChunkInfo* chunk) {
                       int score = textureNameScore(chunk->name);
+                      // _S/_N maps are never shown as diffuse; do not
+                      // let them consume the texture cap.
+                      std::string upper = chunk->name;
+                      for (char& c : upper)
+                          c = static_cast<char>(std::toupper(
+                              static_cast<unsigned char>(c)));
+                      auto endsWith = [&](const char* suffix) {
+                          const std::size_t n = std::strlen(suffix);
+                          return upper.size() >= n &&
+                                 upper.compare(upper.size() - n, n, suffix) == 0;
+                      };
+                      if (endsWith("_S") || endsWith("_N") ||
+                          upper.find("_S_") != std::string::npos ||
+                          upper.find("_N_") != std::string::npos)
+                          score -= 10000;
                       if (diffuseNeeded.count(chunk->resourceId)) score += 10000;
                       const auto vn = fields(*chunk, 14);
                       if (vn.size() >= 14 && vn[13] > 0)
@@ -449,10 +492,15 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
         texture.name = chunk.name;
         const int smoothness =
             imageSmoothnessScore(rgba.data(), width, height);
+        // Without the mip-prefix rule no texture counted as exact
+        // and legit diffuse maps with a low smoothness score
+        // (streetworker/Tiffany score 0) were rejected by the
+        // renderer as invalid.
         const bool exactLength =
             static_cast<std::size_t>(tempLength) == baseBytes ||
-            (mode != 0 && static_cast<std::size_t>(tempLength) ==
-                              bcMipBytes(width, height, mode));
+            (mode != 0 && bcMipPrefixMatch(
+                              width, height, mode,
+                              static_cast<std::size_t>(tempLength)));
         // Exact descriptor length + direct decode = validated real
         // texture; smoothness is only a sanity signal now.
         texture.validationScore =
@@ -531,7 +579,21 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
             const std::uint32_t materialId = static_cast<std::uint32_t>(field(3));
             const std::uint32_t indexStreamId = static_cast<std::uint32_t>(field(11));
             const std::uint32_t vertexStreamId = static_cast<std::uint32_t>(field(15));
-            const std::uint32_t uvStreamId = static_cast<std::uint32_t>(field(23));
+            // UV stream: skinned characters carry it in field 23
+            // (field 19 is bone indices/weights there), world and
+            // vehicle meshes carry UV+packed normal in field 19 and
+            // have no field-23 stream. Reading only field 23 left
+            // every city mesh with UV (0,0) - one solid texel.
+            const std::uint32_t uvStreamId23 =
+                static_cast<std::uint32_t>(field(23));
+            const std::uint32_t uvStreamId19 =
+                static_cast<std::uint32_t>(field(19));
+            std::uint32_t uvStreamId =
+                streams.count(uvStreamId23) ? uvStreamId23 : uvStreamId19;
+            // Merged geo (entry 2033) points field 19 at its own
+            // quantized vertex stream: no UVs exist, position bytes
+            // reinterpreted as half UVs produced atlas slabs.
+            if (uvStreamId == vertexStreamId) uvStreamId = 0;
             const std::int64_t indexStart = field(29);
             const std::int64_t triangleCount = field(30);
             const auto vertexIt = streams.find(vertexStreamId);
@@ -619,7 +681,7 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                 continue;
             }
             const auto uvIt = streams.find(uvStreamId);
-            if (vertexStream.stride != 8 && uvIt != streams.end() &&
+            if (uvIt != streams.end() &&
                 uvIt->second.stride >= 4 &&
                 uvIt->second.count > 0) {
                 const StreamInfo& uvStream = uvIt->second;
@@ -630,8 +692,11 @@ PermTempResult parsePermTempPair(const std::uint8_t* perm, std::size_t permSize,
                                             i * std::size_t(uvStream.stride);
                     float u = halfFloat(u16(p));
                     float v = halfFloat(u16(p + 2));
-                    if (!std::isfinite(u)) u = 0;
-                    if (!std::isfinite(v)) v = 0;
+                    // A few unused vertices carry garbage UVs
+                    // (streetworker: u=1349); tiling UVs stay
+                    // within roughly +-16 (merged geo v -10..3).
+                    if (!std::isfinite(u) || std::abs(u) > 64.0f) u = 0;
+                    if (!std::isfinite(v) || std::abs(v) > 64.0f) v = 0;
                     mesh.vertices[i].uv = {u, v};
                 }
             }

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SleepingDogsIPadEngine
-    VERSION 1.6.0
+    VERSION 1.6.1
     DESCRIPTION "Native iPadOS C++ and Metal engine research project"
     LANGUAGES C CXX
 )
@@ -65,7 +65,7 @@ if(SDIE_BUILD_IPAD_APP)
 
     set(SDIE_BUNDLE_IDENTIFIER "com.burhan.sleepingdogsengine" CACHE STRING "iPad app bundle identifier")
     set(SDIE_DEVELOPMENT_TEAM "" CACHE STRING "Apple Developer Team ID")
-    set(SDIE_BUILD_NUMBER "22" CACHE STRING "CFBundleVersion")
+    set(SDIE_BUILD_NUMBER "23" CACHE STRING "CFBundleVersion")
 
     add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
         apps/ipad/SleepingDogsIPadApp.swift

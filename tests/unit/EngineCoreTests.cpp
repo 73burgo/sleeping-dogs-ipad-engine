@@ -151,7 +151,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "1.6.0", "engine version is 1.6.0");
+    passed &= check(sdie::engineVersion() == "1.6.1", "engine version is 1.6.1");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -1017,9 +1017,13 @@ int main() {
         std::vector<std::uint8_t> perm;
         // Material 77 -> diffuse texture 42.
         {
+            // Real material layout: 8-word header, 16-word template
+            // slot, then 8-word slots (texture id at +6 words).
             auto fields = words({0, 0, 0, 0, 1, 0, 0, 0});
+            auto templ = words(std::vector<std::int32_t>(16, 0));
             auto slot = words({static_cast<std::int32_t>(0xDCE06689U),
-                               0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0});
+                               0, 0, 0, 0, 0, 42, 0});
+            fields.insert(fields.end(), templ.begin(), templ.end());
             fields.insert(fields.end(), slot.begin(), slot.end());
             auto chunk = resourceChunk(0xF5F8516FU, 77, fields);
             perm.insert(perm.end(), chunk.begin(), chunk.end());
@@ -1195,10 +1199,12 @@ int main() {
         std::vector<std::uint8_t> perm;
         {
             auto fields = words({0, 0, 0, 0, 2, 0, 0, 0});
+            auto templ = words(std::vector<std::int32_t>(16, 0));
             auto slotA = words({static_cast<std::int32_t>(0x5C19C934U),
-                                0, 0, 0, 0, 0, 999, 0, 0, 0, 0, 0});
+                                0, 0, 0, 0, 0, 999, 0});
             auto slotB = words({static_cast<std::int32_t>(0x63E8D31BU),
-                                0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0});
+                                0, 0, 0, 0, 0, 42, 0});
+            fields.insert(fields.end(), templ.begin(), templ.end());
             fields.insert(fields.end(), slotA.begin(), slotA.end());
             fields.insert(fields.end(), slotB.begin(), slotB.end());
             auto material = resourceChunk(0xF5F8516FU, 77, "mat", fields);

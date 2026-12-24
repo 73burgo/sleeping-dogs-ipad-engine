@@ -7,7 +7,7 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "1.6.0";
+    return "1.6.1";
 }
 
 std::string_view milestoneName() noexcept {
