@@ -185,6 +185,7 @@ struct ContentView: View {
                              femaleSkeletonChunk: gameDataImporter.extractionStats.femaleSkeletonChunk,
                              animationChunks: gameDataImporter.extractionStats.animationChunks,
                              roadChunk: gameDataImporter.extractionStats.roadChunk,
+                             vehicleDataPayload: gameDataImporter.extractionStats.vehicleDataPayload,
                              localizedChunks: gameDataImporter.extractionStats.localizedChunks,
                              catalog: gameDataImporter.extractionStats.cityCatalog,
                              cityStreamer: gameDataImporter.makeCityStreamer(),

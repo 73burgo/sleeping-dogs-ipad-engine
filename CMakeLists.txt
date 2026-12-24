@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SleepingDogsIPadEngine
-    VERSION 2.9.0
+    VERSION 1.0.0
     DESCRIPTION "Native iPadOS C++ and Metal engine research project"
     LANGUAGES C CXX
 )
@@ -38,12 +38,15 @@ add_library(sdie_core STATIC
     engine/core/src/Localization.cpp
     engine/core/src/Math.cpp
     engine/core/src/PermTemp.cpp
+    engine/core/src/Physics.cpp
     engine/core/src/Qcmp.cpp
     engine/core/src/ResourceSignature.cpp
     engine/core/src/RoadNetwork.cpp
     engine/core/src/SceneChunk.cpp
+    engine/core/src/Traffic.cpp
     engine/core/src/SkookumGameslice.cpp
     engine/core/src/StoryMissions.cpp
+    engine/core/src/VehicleData.cpp
     engine/core/src/VehiclePhysics.cpp
     engine/core/src/WwiseAudio.cpp
     engine/core/src/WwiseHirc.cpp
@@ -114,6 +117,16 @@ if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     sdie_enable_warnings(sdie_campaign_tests)
     add_test(NAME sdie_campaign_tests COMMAND sdie_campaign_tests)
 
+    add_executable(sdie_physics_tests tests/unit/PhysicsFoundationTests.cpp)
+    target_link_libraries(sdie_physics_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_physics_tests)
+    add_test(NAME sdie_physics_tests COMMAND sdie_physics_tests)
+
+    add_executable(sdie_traffic_tests tests/unit/TrafficTests.cpp)
+    target_link_libraries(sdie_traffic_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_traffic_tests)
+    add_test(NAME sdie_traffic_tests COMMAND sdie_traffic_tests)
+
     add_executable(sdie_wwise_tests tests/unit/WwiseAudioTests.cpp)
     target_link_libraries(sdie_wwise_tests PRIVATE sdie_core)
     sdie_enable_warnings(sdie_wwise_tests)
@@ -130,7 +143,7 @@ if(SDIE_BUILD_IPAD_APP)
 
     set(SDIE_BUNDLE_IDENTIFIER "com.burhan.sleepingdogsengine" CACHE STRING "iPad app bundle identifier")
     set(SDIE_DEVELOPMENT_TEAM "" CACHE STRING "Apple Developer Team ID")
-    set(SDIE_BUILD_NUMBER "36" CACHE STRING "CFBundleVersion")
+    set(SDIE_BUILD_NUMBER "37" CACHE STRING "CFBundleVersion")
 
     add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
         apps/ipad/SleepingDogsIPadApp.swift

@@ -24,7 +24,7 @@ Params sanitized(const Params& in) {
     p.wheelBase = clampf(finiteOr(p.wheelBase, 2.85f), 0.8f, 6.0f);
     p.topSpeed = clampf(finiteOr(p.topSpeed, 38.0f), 5.0f, 60.0f);
     p.boostTopSpeed = clampf(
-        finiteOr(p.boostTopSpeed, p.topSpeed * 1.18f), p.topSpeed,
+        finiteOr(p.boostTopSpeed, p.topSpeed), p.topSpeed,
         70.0f);
     p.reverseTopSpeed =
         clampf(finiteOr(p.reverseTopSpeed, 9.0f), 2.0f, 15.0f);
@@ -140,14 +140,18 @@ const HandlingSource& handlingSource(VehicleClass vehicleClass) {
 }
 
 Params paramsForClass(VehicleClass vehicleClass) {
-    const HandlingSource& s = handlingSource(vehicleClass);
+    return paramsForHandling(handlingSource(vehicleClass));
+}
+
+Params paramsForHandling(const HandlingSource& s) {
     Params p;
     p.massKg = s.massKg;
     p.wheelBase = s.wheelBaseM;
     p.topSpeed = s.topSpeedKmh / 3.6f;
-    // Boost ("Turbo") has no decoded field; +18% is the 2.4.0
-    // design ratio (46/38), kept for every class.
-    p.boostTopSpeed = p.topSpeed * 1.18f;
+    // Boost has no decoded original field; disabled instead
+    // of the invented +18% (FINAL RESET, BUG-014).
+    p.boostTopSpeed = p.topSpeed;
+    p.boostAccelScale = 1.0f;
     p.reverseTopSpeed = clampf(p.topSpeed * 0.25f, 6.0f, 10.0f);
     // Acceleration from the decoded power index, mass-adjusted:
     // sedan 85 -> ~11 m/s^2 (2.4.0 feel), sports 130 -> ~14.5,

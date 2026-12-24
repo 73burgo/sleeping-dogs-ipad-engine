@@ -63,6 +63,29 @@ StepResult stepEnemy(Enemy& enemy, float dt, float distance, bool aggro,
                      bool attackSlotFree, float playerHitDamage,
                      bool countered);
 
+// Hostility gate (translator rule): an NPC may only become
+// hostile when original mission/story data designates it as a
+// hostile AND gives a reason. Ambient civilians are never
+// designated, so they can never attack -- not on proximity,
+// not when Wei hits them, not randomly. No mission spawn data
+// is decoded/integrated yet, so in the runtime every NPC is
+// non-designated and combat stays honestly unreachable (OPEN)
+// instead of inventing encounters.
+enum class AggroReason {
+    None = 0,           // no reason: never hostile
+    MissionScript = 1,  // original mission script starts a fight
+    MissionObjective = 2, // original objective requires the fight
+};
+struct Hostility {
+    bool designatedHostile = false; // set only by mission data
+    AggroReason reason = AggroReason::None;
+};
+bool mayAggro(const Hostility& hostility);
+// stepEnemy with the gate applied: aggro = mayAggro(hostility).
+StepResult stepEnemy(Enemy& enemy, float dt, float distance,
+                     const Hostility& hostility, bool attackSlotFree,
+                     float playerHitDamage, bool countered);
+
 // Wei-side helpers (original values scaled to 100 HP).
 float comboDamage(int comboIndex);   // jab..uppercut..side kick
 constexpr float kCounterDamage = 22.0f;
@@ -144,6 +167,9 @@ void sdie_combat_step(const float* in, float dt, float distance,
                       int aggro, int attackSlotFree,
                       float playerHitDamage, int countered, float* out);
 float sdie_combo_damage(int comboIndex);
+// Hostility gate for Swift: 1 only for a mission-designated
+// hostile with a reason (see Hostility above).
+int sdie_combat_may_aggro(int designatedHostile, int reason);
 // Weapon bridge: state in/out [ammoInMagazine, reserveAmmo,
 // cooldown, reloadRemaining, triggerWasHeld]; params
 // [damage, range, fireInterval, magazineSize, reloadTime,

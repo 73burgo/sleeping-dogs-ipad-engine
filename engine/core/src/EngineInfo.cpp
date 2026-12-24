@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "2.8.0";
+    return "1.0.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 23: HIRC event audio, crowd, missions, SSAO/bloom, driving";
+    return "Foundation 1.0: genuine systems from Burhans game files, demo paths removed or marked";
 }
 
 } // namespace sdie

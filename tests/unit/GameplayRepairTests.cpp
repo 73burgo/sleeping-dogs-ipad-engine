@@ -182,6 +182,7 @@ int main() {
         crowd::Config cfg;
         cfg.maxPeds = 48;
         cfg.seed = 5;
+        cfg.densityPer100m = 9.0F; // test fixture, runtime is 0
         crowd::Crowd c(cfg);
         c.addSegment({{-500, 54}, {500, 54}, 0, 3,
                       crowd::SegmentKind::Sidewalk});
@@ -194,6 +195,8 @@ int main() {
         crowd::Config cfg;
         cfg.maxPeds = 500; // clamps to the 96 hard cap
         cfg.seed = 42;
+        cfg.densityPer100m = 9.0F;
+        cfg.marketDensityBoost = 2.2F;
         crowd::Crowd c(cfg);
         for (int i = -2; i <= 2; ++i) {
             const float p = static_cast<float>(i) * 30.0F;
@@ -261,6 +264,7 @@ int main() {
         crowd::Config cfg;
         cfg.seed = 3;
         cfg.minSpawnDistance = 4.0F;
+        cfg.densityPer100m = 9.0F;
         crowd::Crowd c(cfg);
         c.addSegment({{-60, 0}, {60, 0}, 0, 3,
                       crowd::SegmentKind::Sidewalk});
@@ -288,10 +292,163 @@ int main() {
                         "vehicle panic jumps perpendicular");
     }
 
-    // --- Vehicle: boost release, NaN, yaw, scrape. ---
+    // --- NPC foundation (FINAL RESET B): translator rule,
+    // hostility gate, density accounting, spread, remap. ---
     {
-        const auto p =
+        // Default density 0: spawning disabled until original
+        // TrueCrowd data is decoded (no invented population).
+        crowd::Crowd c;
+        c.addSegment({{-90, 20}, {90, 20}, 0, 3,
+                      crowd::SegmentKind::Sidewalk});
+        const auto stats = c.step(1.0F / 30, {0, 0}, 0, {0, 0},
+                                  nullptr, 0);
+        passed &= check(stats.target == 0 && stats.active == 0,
+                        "crowd disabled without original density");
+        // Duplicate / reversed pieces are rejected so lane
+        // length is never double-counted.
+        passed &= check(
+            c.addSegment({{-90, 20}, {90, 20}, 0, 3,
+                          crowd::SegmentKind::Sidewalk}) == -1 &&
+                c.addSegment({{90, 20}, {-90, 20}, 0, 3,
+                              crowd::SegmentKind::Sidewalk}) == -1 &&
+                c.segmentCount() == 1,
+            "crowd rejects duplicate segments");
+    }
+    {
+        // Annulus accounting: segment through the centre,
+        // length in 55 m ring = 110 m, inside the 16 m
+        // no-spawn circle = 32 m, annulus = 78 m; density
+        // 10/100 m -> target 8, not the old full-circle 11.
+        crowd::Config cfg;
+        cfg.seed = 7;
+        cfg.densityPer100m = 10.0F;
+        crowd::Crowd c(cfg);
+        c.addSegment({{-90, 0}, {90, 0}, 0, 3,
+                      crowd::SegmentKind::Sidewalk});
+        const auto stats = c.step(1.0F / 30, {0, 0}, 0, {0, 0},
+                                  nullptr, 0);
+        passed &= check(stats.target == 8,
+                        "density counts spawn annulus only");
+    }
+    {
+        // Occupancy spread: two parallel directed lanes both
+        // receive peds; neither carries the whole population.
+        crowd::Config cfg;
+        cfg.seed = 11;
+        cfg.maxPeds = 48;
+        cfg.densityPer100m = 20.0F;
+        crowd::Crowd c(cfg);
+        crowd::Segment a;
+        a.a = {-90, 25}; a.b = {90, 25}; a.width = 1.5F;
+        a.directed = true;
+        crowd::Segment b;
+        b.a = {90, 28}; b.b = {-90, 28}; b.width = 1.5F;
+        b.directed = true;
+        c.addSegment(a);
+        c.addSegment(b);
+        for (int f = 0; f < 600; ++f) {
+            c.step(1.0F / 30, {0, 0}, 0, {0, 0}, nullptr, 0);
+        }
+        int perSegment[2] = {0, 0};
+        for (const auto& ped : c.peds()) {
+            if (ped.active && ped.segment >= 0 && ped.segment < 2) {
+                ++perSegment[ped.segment];
+            }
+        }
+        passed &= check(perSegment[0] >= 3 && perSegment[1] >= 3,
+                        "spawns spread over resident lanes");
+        // Segment-window remap: identical pieces re-registered
+        // keep peds walking instead of mass-rejoining.
+        const int before = c.activeCount();
+        c.beginSegmentReplace();
+        c.addSegment(a);
+        c.addSegment(b);
+        c.step(1.0F / 30, {0, 0}, 0, {0, 0}, nullptr, 0);
+        int walking = 0;
+        int rejoining = 0;
+        for (const auto& ped : c.peds()) {
+            if (!ped.active) continue;
+            walking += ped.state == crowd::PedState::Walk ? 1 : 0;
+            rejoining += ped.state == crowd::PedState::Rejoin ? 1 : 0;
+        }
+        passed &= check(before > 0 && walking >= before - 2 &&
+                            rejoining <= 2,
+                        "segment remap keeps crowd walking");
+    }
+    {
+        // Persistent separation + follow: on one directed
+        // lane, walkers do not end up stacked on each other.
+        crowd::Config cfg;
+        cfg.seed = 13;
+        cfg.maxPeds = 32;
+        cfg.densityPer100m = 20.0F;
+        crowd::Crowd c(cfg);
+        crowd::Segment seg;
+        seg.a = {-90, 25}; seg.b = {90, 25}; seg.width = 1.5F;
+        seg.directed = true;
+        c.addSegment(seg);
+        for (int f = 0; f < 900; ++f) {
+            c.step(1.0F / 30, {0, 0}, 0, {0, 0}, nullptr, 0);
+        }
+        float minPair = 1e9F;
+        const auto& peds = c.peds();
+        for (std::size_t i = 0; i < peds.size(); ++i) {
+            if (!peds[i].active ||
+                peds[i].state != crowd::PedState::Walk) continue;
+            for (std::size_t j = i + 1; j < peds.size(); ++j) {
+                if (!peds[j].active ||
+                    peds[j].state != crowd::PedState::Walk) continue;
+                const float dx = peds[i].pos.x - peds[j].pos.x;
+                const float dy = peds[i].pos.y - peds[j].pos.y;
+                minPair = std::min(minPair, std::sqrt(dx * dx + dy * dy));
+            }
+        }
+        passed &= check(c.activeCount() >= 6 && minPair > 0.25F,
+                        "walkers separate instead of stacking");
+    }
+    {
+        // Hostility gate: designation AND reason required;
+        // civilians never attack through the gated overload.
+        using namespace combat;
+        passed &= check(!mayAggro(Hostility{}),
+                        "hostility gate: default never hostile");
+        passed &= check(!mayAggro(Hostility{false,
+                                            AggroReason::MissionScript}),
+                        "hostility gate: civilian with reason safe");
+        passed &= check(!mayAggro(Hostility{true, AggroReason::None}),
+                        "hostility gate: designated without reason safe");
+        passed &= check(mayAggro(Hostility{true,
+                                           AggroReason::MissionObjective}),
+                        "hostility gate: mission hostile may aggro");
+        passed &= check(sdie_combat_may_aggro(0, 1) == 0 &&
+                            sdie_combat_may_aggro(1, 0) == 0 &&
+                            sdie_combat_may_aggro(1, 99) == 0 &&
+                            sdie_combat_may_aggro(1, 2) == 1,
+                        "hostility gate bridge");
+        Enemy civilian;
+        float damage = 0.0F;
+        for (int i = 0; i < 100; ++i) {
+            damage += stepEnemy(civilian, 0.1F, 1.2F,
+                                Hostility{false,
+                                          AggroReason::MissionScript},
+                                true, i == 10 ? 7.0F : 0.0F, false)
+                          .damageToPlayer;
+        }
+        passed &= check(damage == 0.0F &&
+                            civilian.state == EnemyState::Idle,
+                        "gated civilian never attacks, even hit");
+    }
+
+    // --- Vehicle: overspeed decay, NaN, yaw, scrape. ---
+    // Boost itself is disabled (no decoded original field,
+    // FINAL RESET); the decay path is exercised with explicit
+    // overspeed params so a future decoded boost field does
+    // not reintroduce the hard cut.
+    {
+        auto p =
             vehicle::paramsForClass(vehicle::VehicleClass::Sedan);
+        p.boostTopSpeed = p.topSpeed * 1.18F;
+        p.boostAccelScale = 1.35F;
         vehicle::State s;
         vehicle::Input in;
         in.throttle = 1.0F;

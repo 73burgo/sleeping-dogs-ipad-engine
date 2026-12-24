@@ -28,6 +28,11 @@ private func sdieCombatStep(
     _ countered: Int32, _ stateOut: UnsafeMutablePointer<Float>?)
 @_silgen_name("sdie_combo_damage")
 private func sdieComboDamage(_ comboIndex: Int32) -> Float
+// Hostility gate: 1 only for a mission-designated hostile
+// with a reason; civilians can never become hostile.
+@_silgen_name("sdie_combat_may_aggro")
+private func sdieCombatMayAggro(_ designatedHostile: Int32,
+                                _ reason: Int32) -> Int32
 
 // Footstep cadence bridge (engine/core/src/AudioPlayback.cpp, 2.5.0).
 @_silgen_name("sdie_footstep_update")
@@ -101,6 +106,75 @@ private func sdieVehicleCollideClass(
 @_silgen_name("sdie_vehicle_class_for_name")
 private func sdieVehicleClassForName(
     _ name: UnsafePointer<CChar>?) -> Int32
+
+// Vehicle property converter + traffic bridge (FINAL RESET
+// Vehicle/Traffic): Global.big entry 421 property sets ->
+// spawnset composition + AI handling; traffic drives original
+// RoadNetwork lanes only and stays inert without either data
+// set (no invented fallback cars).
+@_silgen_name("sdie_vehicledata_load")
+private func sdieVehicleDataLoad(
+    _ payload: UnsafePointer<UInt8>?, _ size: Int) -> Int32
+@_silgen_name("sdie_traffic_reset")
+private func sdieTrafficReset(_ maxVehicles: Int32)
+@_silgen_name("sdie_traffic_set_spawnset")
+private func sdieTrafficSetSpawnset(_ name: UnsafePointer<CChar>?)
+@_silgen_name("sdie_traffic_step")
+private func sdieTrafficStep(
+    _ dt: Float, _ playerX: Float, _ playerY: Float,
+    _ obstacles: UnsafePointer<Float>?, _ obstacleCount: Int32,
+    _ footprintLength: Float, _ footprintWidth: Float) -> Int32
+@_silgen_name("sdie_traffic_get")
+private func sdieTrafficGet(
+    _ index: Int32, _ out: UnsafeMutablePointer<Float>?) -> Int32
+
+// Physics foundation bridge (engine/core/src/Physics.cpp): ONE
+// persistent role-filtered collision world (solid vs ground
+// shapes from the original placement incl. BLOCKING/COLLISION
+// proxies), fixed 60 Hz steps, shared character body for
+// player/NPC/enemy, oriented vehicle footprint, camera raycast.
+// MOPP/Parkour/NavMesh internals are OPEN (not decoded); no
+// invented fallback floor or reaction is substituted.
+@_silgen_name("sdie_physics_world_set")
+private func sdiePhysicsWorldSet(
+    _ boxes: UnsafePointer<Float>?, _ boxFlags: UnsafePointer<Float>?,
+    _ boxCount: Int32, _ triangles: UnsafePointer<Float>?,
+    _ triangleFlags: UnsafePointer<Float>?,
+    _ triangleCount: Int32) -> Int32
+@_silgen_name("sdie_physics_world_clear")
+private func sdiePhysicsWorldClear()
+@_silgen_name("sdie_physics_fixed_advance")
+private func sdiePhysicsFixedAdvance(
+    _ accumulator: UnsafeMutablePointer<Float>?, _ frameDt: Float,
+    _ outAlpha: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_physics_character_step")
+private func sdiePhysicsCharacterStep(
+    _ state: UnsafeMutablePointer<Float>?,
+    _ wish: UnsafePointer<Float>?, _ jump: Int32, _ dt: Float,
+    _ out: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_physics_move_capsule")
+private func sdiePhysicsMoveCapsule(
+    _ capsule: UnsafePointer<Float>?,
+    _ displacement: UnsafePointer<Float>?, _ wasGrounded: Int32,
+    _ out: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_physics_depenetrate")
+private func sdiePhysicsDepenetrate(
+    _ capsule: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_physics_ground_height")
+private func sdiePhysicsGroundHeight(
+    _ x: Float, _ z: Float, _ referenceY: Float,
+    _ upTolerance: Float, _ downTolerance: Float,
+    _ outHeight: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_physics_vehicle_move")
+private func sdiePhysicsVehicleMove(
+    _ pose: UnsafeMutablePointer<Float>?,
+    _ delta: UnsafePointer<Float>?, _ yawDelta: Float,
+    _ footprint: UnsafePointer<Float>?,
+    _ out: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_physics_raycast")
+private func sdiePhysicsRaycast(
+    _ origin: UnsafePointer<Float>?,
+    _ direction: UnsafePointer<Float>?, _ maxDistance: Float) -> Float
 
 // Crowd bridge (engine/core/src/Crowd.cpp, 2.4.0 logic, 2.5.0
 // Swift rendering): TrueCrowd-style ambient pedestrians over
@@ -255,6 +329,7 @@ struct PlayableGameView: UIViewRepresentable {
     var femaleSkeletonChunk: Data? = nil
     var animationChunks: [String: Data] = [:]
     var roadChunk: Data? = nil
+    var vehicleDataPayload: Data? = nil
     var localizedChunks: [String: Data] = [:]
     var catalog = CityCatalogData()
     var cityStreamer: ((Int, Set<UInt32>?) -> StreamedCityEntry?)?
@@ -281,6 +356,7 @@ struct PlayableGameView: UIViewRepresentable {
                                          clips: animationChunks)
         context.coordinator.setCatalog(catalog, streamer: cityStreamer)
         context.coordinator.setRoadNetwork(roadChunk)
+        context.coordinator.setVehicleData(vehicleDataPayload)
         context.coordinator.setLocalization(localizedChunks)
         return view
     }
@@ -294,6 +370,7 @@ struct PlayableGameView: UIViewRepresentable {
                                          clips: animationChunks)
         context.coordinator.setCatalog(catalog, streamer: cityStreamer)
         context.coordinator.setRoadNetwork(roadChunk)
+        context.coordinator.setVehicleData(vehicleDataPayload)
         context.coordinator.setLocalization(localizedChunks)
     }
 
@@ -473,21 +550,6 @@ struct PlayableGameView: UIViewRepresentable {
             var ground: Bool; var solid: Bool
         }
         private var collisionTriangles: [CollisionTriangle] = []
-        /// 1 m-grid ground height cache (60 FPS): crowd peds,
-        /// legacy NPCs, cars and Wei query ground every frame;
-        /// each query scans a 4 m triangle-grid cell. Cleared
-        /// whenever collision geometry rebuilds.
-        private var groundHeightCache: [Int: Float] = [:]
-        private var triangleGrid: [Int: [Int]] = [:]
-        private var boxGrid: [Int: [Int]] = [:]
-        private var groundGrid: [Int: [Int]] = [:]
-        /// Shapes too wide for the 4 m grid (merged-geo ground
-        /// triangles span whole cells). They used to be dropped
-        /// from collision entirely = holes in the ground and
-        /// walk-through walls; now always checked (few).
-        private var overflowTriangles: [Int] = []
-        private var overflowBoxes: [Int] = []
-        private var overflowGroundBoxes: [Int] = []
         private var shadowPipeline: MTLRenderPipelineState?
         private var shadowDepthState: MTLDepthStencilState?
         // Directional shadow map + normal mapping (2.3.0 graphics):
@@ -589,10 +651,20 @@ struct PlayableGameView: UIViewRepresentable {
             var pendingHit: Float = 0
             var pendingCounter = false
             var counterWindow = false
-            /// Explicit mission/story aggro only. Civilians are
-            /// crowd peds, never Enemy instances, and proximity
-            /// must not turn anyone hostile.
-            var aggro = false
+            /// Hostility gate (translator rule): only original
+            /// mission data may designate a hostile and give a
+            /// reason (1 script, 2 objective). Defaults are
+            /// non-hostile; civilians are crowd peds, never
+            /// Enemy instances, and proximity/hits must not
+            /// turn anyone hostile. No mission spawn data is
+            /// integrated yet, so no Enemy is ever created
+            /// (OPEN) instead of inventing encounters.
+            var designatedHostile = false
+            var aggroReason: Int32 = 0
+            var aggro: Bool {
+                sdieCombatMayAggro(designatedHostile ? 1 : 0,
+                                   aggroReason) == 1
+            }
         }
         private var enemies: [Enemy] = []
         private var playerHealth: Float = 100
@@ -610,7 +682,9 @@ struct PlayableGameView: UIViewRepresentable {
         // lanes (left-hand traffic, segment speed limits).
         private var roadLoaded = false
         private var roadChunkKey = 0
-        private var laneCars: [(lane: Int, dist: Float, speed: Float, lap: Int)] = []
+        private var vehicleDataLoaded = false
+        private var vehicleDataKey = 0
+        private var trafficSpawnSetName = ""
         private var sceneActivated = false
         /// Game-space origin (x, y ground, z up) at the market spawn;
         /// render space is relative to it: (x, z-up, -y). Verified
@@ -624,7 +698,6 @@ struct PlayableGameView: UIViewRepresentable {
         private var elapsed: Float = 0
         private var punchTime: Float = -10
         private var wasPunchPressed = false
-        private var carZ: Float = -34
         private var vertexBuffers: [MTLBuffer] = []
         private var bufferIndex = 0
         private let semaphore = DispatchSemaphore(value: 3)
@@ -653,6 +726,18 @@ struct PlayableGameView: UIViewRepresentable {
         /// changes, so direction changes curve like the original
         /// instead of snapping Wei (and the camera) around.
         private var moveVelocity = SIMD2<Float>(0, 0)
+        /// Fixed-step physics accumulator (60 Hz simulation
+        /// independent of display rate; hitch time is dropped,
+        /// never stretched into one tunnelling step).
+        private var physicsAccumulator: Float = 0
+        /// Vehicle footprint measured from the original mesh
+        /// bounds in appendCar ([halfLength, halfWidth, height,
+        /// stepHeight]); nil until a real vehicle mesh is
+        /// resident, in which case vehicle collision is OPEN/
+        /// disabled instead of using an invented box.
+        private var driveFootprint: [Float]?
+        private var drivePitch: Float = 0
+        private var driveRoll: Float = 0
         private var driveSpeedSmooth: Float = 0
         // Havok animation state (1.7.0): current clip + crossfade
         // from the previous clip. Clips are in-place cycles (root
@@ -2311,7 +2396,6 @@ struct PlayableGameView: UIViewRepresentable {
                 input.cameraPitch = 0.16
                 input.cameraDistance = 4.3
                 driveCar = SIMD3(6, 0, 10)
-                carZ = -30
                 input.infoText =
                     "North Point Night Market — echtes Sleeping Dogs, Original-Platzierung."
                 input.missionText = "Erkunde den Night Market"
@@ -3043,7 +3127,28 @@ struct PlayableGameView: UIViewRepresentable {
                     bytes.count)
             }
             roadLoaded = lanes > 0
-            laneCars = []
+            sdieTrafficReset(6)
+            trafficSpawnSetName = ""
+            trafficCars = []
+        }
+
+        /// Global.big entry 421 property sets (vehicle handling
+        /// + spawnsets). Traffic stays inert until this and the
+        /// RoadNetwork chunk are both resident.
+        func setVehicleData(_ payload: Data?) {
+            guard let payload, payload.count != vehicleDataKey
+            else { return }
+            vehicleDataKey = payload.count
+            let sets = payload.withUnsafeBytes { bytes in
+                sdieVehicleDataLoad(
+                    bytes.baseAddress?
+                        .assumingMemoryBound(to: UInt8.self),
+                    bytes.count)
+            }
+            vehicleDataLoaded = sets > 0
+            sdieTrafficReset(6)
+            trafficSpawnSetName = ""
+            trafficCars = []
         }
 
         /// Nominal ground speed of each locomotion cycle; playback
@@ -3193,367 +3298,95 @@ struct PlayableGameView: UIViewRepresentable {
         }
 
 
-        // MARK: - Real collision / ground (2.0.0)
+        // MARK: - Physics world (C++ foundation)
+        // The old Swift 2D circle resolver + three spatial
+        // grids + ground cache are deleted: every actor now
+        // queries the one C++ collision::World uploaded below,
+        // with the same radius/step/slope/ground semantics.
 
-        private func gridKey(_ x: Float, _ z: Float) -> Int {
-            // Clamp before Int(): a non-finite or far-out
-            // position must not trap the conversion.
-            let gx = Int(min(4000, max(-4000,
-                floor((x.isFinite ? x : 0) / 4)))) + 4096
-            let gz = Int(min(4000, max(-4000,
-                floor((z.isFinite ? z : 0) / 4)))) + 4096
-            return gx * 16384 + gz
-        }
-
-        /// Grid cells overlapped by a capsule of `radius` at
-        /// (x, z): centre cell plus neighbours. Querying only
-        /// the centre cell missed walls whose footprint ends
-        /// across a cell boundary within the capsule radius
-        /// (walk-through at every 4 m grid line).
-        private func gridKeysAround(x: Float, z: Float,
-                                    radius: Float) -> [Int] {
-            var keys: [Int] = []
-            let reach = max(radius, 0.01)
-            for sampleX in [x - reach, x + reach] {
-                for sampleZ in [z - reach, z + reach] {
-                    let key = gridKey(sampleX, sampleZ)
-                    if !keys.contains(key) { keys.append(key) }
-                }
+        /// Upload the resident shapes to the C++ physics world
+        /// with explicit roles: collisionBoxes = solid,
+        /// groundBoxes = ground, triangles carry both flags from
+        /// their classification. Called on every collision
+        /// rebuild; queries then run against the grid broadphase
+        /// instead of per-actor Swift scans with different
+        /// constants.
+        private func uploadPhysicsWorld() {
+            var boxes: [Float] = []
+            var boxFlags: [Float] = []
+            boxes.reserveCapacity(
+                (collisionBoxes.count + groundBoxes.count) * 6)
+            for box in collisionBoxes {
+                boxes += [box.min.x, box.bottom, box.min.y,
+                          box.max.x, box.top, box.max.y]
+                boxFlags.append(1)
             }
-            let centre = gridKey(x, z)
-            if !keys.contains(centre) { keys.append(centre) }
-            return keys
-        }
-
-        private func rebuildCollisionGrids() {
-            triangleGrid = [:]; boxGrid = [:]; groundGrid = [:]
-            overflowTriangles = []
-            overflowBoxes = []
-            overflowGroundBoxes = []
-            for (index, tri) in collisionTriangles.enumerated() {
-                let loX = min(tri.a.x, tri.b.x, tri.c.x)
-                let hiX = max(tri.a.x, tri.b.x, tri.c.x)
-                let loZ = min(tri.a.z, tri.b.z, tri.c.z)
-                let hiZ = max(tri.a.z, tri.b.z, tri.c.z)
-                guard loX.isFinite, hiX.isFinite,
-                      loZ.isFinite, hiZ.isFinite else { continue }
-                if hiX - loX >= 40 || hiZ - loZ >= 40 ||
-                    abs(loX) > 16000 || abs(hiX) > 16000 ||
-                    abs(loZ) > 16000 || abs(hiZ) > 16000 {
-                    overflowTriangles.append(index)
-                    continue
-                }
-                for gx in Int(floor(loX / 4))...Int(floor(hiX / 4)) {
-                    for gz in Int(floor(loZ / 4))...Int(floor(hiZ / 4)) {
-                        triangleGrid[(gx + 4096) * 16384 + gz + 4096,
-                                     default: []].append(index)
-                    }
-                }
+            for box in groundBoxes {
+                boxes += [box.min.x, box.bottom, box.min.y,
+                          box.max.x, box.top, box.max.y]
+                boxFlags.append(2)
             }
-            func fill(_ boxes: [CollisionBox],
-                      into grid: inout [Int: [Int]],
-                      overflow: inout [Int]) {
-                for (index, box) in boxes.enumerated() {
-                    guard box.min.x.isFinite, box.max.x.isFinite,
-                          box.min.y.isFinite, box.max.y.isFinite
-                    else { continue }
-                    if box.max.x - box.min.x >= 120 ||
-                        box.max.y - box.min.y >= 120 ||
-                        abs(box.min.x) > 16000 ||
-                        abs(box.max.x) > 16000 ||
-                        abs(box.min.y) > 16000 ||
-                        abs(box.max.y) > 16000 {
-                        overflow.append(index)
-                        continue
-                    }
-                    for gx in Int(floor(box.min.x / 4))...Int(floor(box.max.x / 4)) {
-                        for gz in Int(floor(box.min.y / 4))...Int(floor(box.max.y / 4)) {
-                            grid[(gx + 4096) * 16384 + gz + 4096,
-                                 default: []].append(index)
+            var triangles: [Float] = []
+            var triangleFlags: [Float] = []
+            triangles.reserveCapacity(collisionTriangles.count * 9)
+            for tri in collisionTriangles {
+                triangles += [tri.a.x, tri.a.y, tri.a.z,
+                              tri.b.x, tri.b.y, tri.b.z,
+                              tri.c.x, tri.c.y, tri.c.z]
+                triangleFlags.append(
+                    (tri.solid ? 1 : 0) + (tri.ground ? 2 : 0))
+            }
+            _ = boxes.withUnsafeBufferPointer { boxPtr in
+                boxFlags.withUnsafeBufferPointer { flagPtr in
+                    triangles.withUnsafeBufferPointer { triPtr in
+                        triangleFlags.withUnsafeBufferPointer {
+                            triFlagPtr in
+                            sdiePhysicsWorldSet(
+                                boxPtr.baseAddress,
+                                flagPtr.baseAddress,
+                                Int32(boxFlags.count),
+                                triPtr.baseAddress,
+                                triFlagPtr.baseAddress,
+                                Int32(triangleFlags.count))
                         }
                     }
                 }
             }
-            fill(collisionBoxes, into: &boxGrid,
-                 overflow: &overflowBoxes)
-            fill(groundBoxes, into: &groundGrid,
-                 overflow: &overflowGroundBoxes)
         }
 
-        /// Highest walkable surface under (x,z) from real scene
-        /// triangles and ground AABB tops, within step-up/down
-        /// tolerance of the reference height. Nil = no geometry
-        /// there (caller keeps the last known street level).
-        private func groundHeightAt(x: Float, z: Float,
-                                    referenceY: Float) -> Float? {
-            guard sceneActive else { return 0 }
-            guard x.isFinite, z.isFinite, referenceY.isFinite
-            else { return nil }
-            // Half-metre cells (1 m cells made crowd/Wei pop
-            // on slopes and kerbs) and a reference bucket that
-            // does not saturate at district heights. NaN in
-            // the cache is a negative entry: off-geometry
-            // queries used to rescan the grid every frame.
-            // Reference bucket at 0.05 m: the old 0.5 m bucket
-            // reused a result computed with a different
-            // step-up window (surface up to 0.5 m too high/low
-            // at bucket edges = kerb pop / sink).
-            let cacheKey = ((Int(min(7000, max(-7000,
-                                floor(x * 2)))) + 8192) * 16384 +
-                            (Int(min(7000, max(-7000,
-                                floor(z * 2)))) + 8192)) * 16384 +
-                min(16383, max(0, Int(
-                    (min(255, max(-256, referenceY)) + 256) * 20)))
-            if let cached = groundHeightCache[cacheKey] {
-                return cached.isNaN ? nil : cached
-            }
-            // Step-up is 0.45 m from the feet, never a ratchet:
-            // the old reference=max(feet,lastGround-0.35) with a
-            // +0.9 window over ANY flat triangle let Wei climb
-            // awning/canopy triangles frame by frame into trees.
-            // Only ground-role triangles/boxes lift him now.
-            let reference = referenceY
-            var best: Float?
-            func consider(_ y: Float) {
-                if y <= reference + 0.45 && y >= reference - 4.5 {
-                    if best == nil || y > best! { best = y }
-                }
-            }
-            for index in (groundGrid[gridKey(x, z)] ?? []) +
-                    overflowGroundBoxes {
-                let box = groundBoxes[index]
-                if x >= box.min.x && x <= box.max.x &&
-                    z >= box.min.y && z <= box.max.y {
-                    consider(box.top)
-                }
-            }
-            for index in (triangleGrid[gridKey(x, z)] ?? []) +
-                    overflowTriangles {
-                let tri = collisionTriangles[index]
-                guard tri.ground else { continue }
-                let a = tri.a, b = tri.b, c = tri.c
-                // Only mostly-flat triangles are floors/ramps.
-                let normal = simd_cross(b - a, c - a)
-                let length = simd_length(normal)
-                guard length > 0.0001,
-                      abs(normal.y) / length > 0.55 else { continue }
-                let denom = (b.z - c.z) * (a.x - c.x) +
-                    (c.x - b.x) * (a.z - c.z)
-                guard abs(denom) > 0.0001 else { continue }
-                let w0 = ((b.z - c.z) * (x - c.x) +
-                          (c.x - b.x) * (z - c.z)) / denom
-                let w1 = ((c.z - a.z) * (x - c.x) +
-                          (a.x - c.x) * (z - c.z)) / denom
-                let w2 = 1 - w0 - w1
-                if w0 >= -0.001 && w1 >= -0.001 && w2 >= -0.001 {
-                    consider(w0 * a.y + w1 * b.y + w2 * c.y)
-                }
-            }
-            if groundHeightCache.count > 4096 {
-                groundHeightCache = [:]
-            }
-            groundHeightCache[cacheKey] = best ?? .nan
-            return best
-        }
-
-        /// Push a vertical capsule (circle in XZ) out of walls:
-        /// building/prop AABBs of every size plus steep scene
-        /// triangles. Step-up surfaces (top within 0.5 m of the
-        /// feet) do not block. Returns the corrected position;
-        /// sliding along walls falls out of the push-out.
-        private func resolveCollisions(
-            _ position: SIMD3<Float>, radius: Float) -> SIMD3<Float>
+        /// Ground height from ground-role shapes in the physics
+        /// world (same query for player/NPC/enemy/car/traffic).
+        private func physicsGroundHeight(
+            x: Float, z: Float, referenceY: Float,
+            up: Float = 0.45, down: Float = 4.5) -> Float?
         {
-            guard sceneActive else { return position }
-            guard position.x.isFinite, position.y.isFinite,
-                  position.z.isFinite, radius.isFinite,
-                  radius > 0 else { return position }
-            var pos = position
-            for _ in 0..<3 {
-                var moved = false
-                var seenBoxes = Set<Int>()
-                var boxIndices: [Int] = []
-                for key in gridKeysAround(x: pos.x, z: pos.z,
-                                          radius: radius) {
-                    for index in boxGrid[key] ?? []
-                    where seenBoxes.insert(index).inserted {
-                        boxIndices.append(index)
-                    }
-                }
-                boxIndices.append(contentsOf: overflowBoxes)
-                for index in boxIndices {
-                    let box = collisionBoxes[index]
-                    // Above the feet + step-up, or below the head:
-                    // not a wall for this capsule.
-                    if box.top <= pos.y + 0.5 ||
-                        box.bottom >= pos.y + 1.7 { continue }
-                    let closestX = min(max(pos.x, box.min.x), box.max.x)
-                    let closestZ = min(max(pos.z, box.min.y), box.max.y)
-                    let dx = pos.x - closestX
-                    let dz = pos.z - closestZ
-                    let distSq = dx * dx + dz * dz
-                    if distSq >= radius * radius { continue }
-                    if distSq > 0.000001 {
-                        let dist = sqrt(distSq)
-                        pos.x = closestX + dx / dist * radius
-                        pos.z = closestZ + dz / dist * radius
-                    } else {
-                        // Centre inside: exit through the nearest face.
-                        let exits: [(Float, Float, Float)] = [
-                            (pos.x - box.min.x, box.min.x - radius, pos.z),
-                            (box.max.x - pos.x, box.max.x + radius, pos.z),
-                            (pos.z - box.min.y, pos.x, box.min.y - radius),
-                            (box.max.y - pos.z, pos.x, box.max.y + radius)]
-                        let exit = exits.min { $0.0 < $1.0 }!
-                        // Streaming/spawn can place a huge
-                        // building AABB over Wei; teleporting
-                        // him to its nearest face (metres away,
-                        // possibly into a tree/wall) is worse
-                        // than letting him walk out.
-                        if exit.0 > 2.0 { continue }
-                        pos.x = exit.1; pos.z = exit.2
-                    }
-                    moved = true
-                }
-                var seenTriangles = Set<Int>()
-                var triangleIndices: [Int] = []
-                for key in gridKeysAround(x: pos.x, z: pos.z,
-                                          radius: radius) {
-                    for index in triangleGrid[key] ?? []
-                    where seenTriangles.insert(index).inserted {
-                        triangleIndices.append(index)
-                    }
-                }
-                triangleIndices.append(
-                    contentsOf: overflowTriangles)
-                for index in triangleIndices {
-                    let tri = collisionTriangles[index]
-                    guard tri.solid else { continue }
-                    // Wide steep triangles are merged-geo
-                    // facades: geo instances get no wall AABB
-                    // (their box spans whole blocks), so these
-                    // triangles are the only thing stopping Wei
-                    // walking through geo buildings. The old
-                    // span>2.5 skip removed exactly them.
-                    // Canopy/awning sheets are already non-solid
-                    // by name classification; the inside-exit
-                    // below is capped at 2 m so a huge facade
-                    // can never teleport Wei across a building.
-                    let minY = min(tri.a.y, tri.b.y, tri.c.y)
-                    let maxY = max(tri.a.y, tri.b.y, tri.c.y)
-                    if maxY <= pos.y + 0.5 || minY >= pos.y + 1.7 {
-                        continue
-                    }
-                    let normal = simd_cross(tri.b - tri.a, tri.c - tri.a)
-                    let length = simd_length(normal)
-                    guard length > 0.0001,
-                          abs(normal.y) / length <= 0.55 else { continue }
-                    // Closest point on the XZ-projected triangle.
-                    let p = SIMD2(pos.x, pos.z)
-                    let a = SIMD2(tri.a.x, tri.a.z)
-                    let b = SIMD2(tri.b.x, tri.b.z)
-                    let c = SIMD2(tri.c.x, tri.c.z)
-                    func closestOnSegment(
-                        _ p: SIMD2<Float>, _ a: SIMD2<Float>,
-                        _ b: SIMD2<Float>) -> SIMD2<Float> {
-                        let ab = b - a
-                        let t = min(1, max(0, simd_dot(p - a, ab) /
-                            max(simd_dot(ab, ab), 0.000001)))
-                        return a + ab * t
-                    }
-                    var closest = closestOnSegment(p, a, b)
-                    for candidate in [closestOnSegment(p, b, c),
-                                      closestOnSegment(p, c, a)]
-                    where simd_length(p - candidate) <
-                        simd_length(p - closest) {
-                        closest = candidate
-                    }
-                    let delta = p - closest
-                    let dist = simd_length(delta)
-                    // Inside the projected triangle the closest
-                    // edge point lies outward: pushing along
-                    // delta would push Wei further in. Exit
-                    // through the nearest edge instead.
-                    func cross2(_ u: SIMD2<Float>,
-                                _ v: SIMD2<Float>) -> Float {
-                        u.x * v.y - u.y * v.x
-                    }
-                    let sign0 = cross2(b - a, p - a)
-                    let sign1 = cross2(c - b, p - b)
-                    let sign2 = cross2(a - c, p - c)
-                    let inside = (sign0 >= 0 && sign1 >= 0 &&
-                                  sign2 >= 0) ||
-                        (sign0 <= 0 && sign1 <= 0 && sign2 <= 0)
-                    if inside {
-                        let edges: [(SIMD2<Float>, SIMD2<Float>)] =
-                            [(a, b), (b, c), (c, a)]
-                        var bestExit: SIMD2<Float>?
-                        var bestDist = Float.greatestFiniteMagnitude
-                        for (e0, e1) in edges {
-                            let edge = e1 - e0
-                            let edgeLength = simd_length(edge)
-                            guard edgeLength > 0.0001 else {
-                                continue
-                            }
-                            let normal = SIMD2<Float>(
-                                edge.y, -edge.x) / edgeLength
-                            let signed = simd_dot(p - e0, normal)
-                            let exitPoint = p +
-                                normal * ((signed >= 0 ? 1 : -1) *
-                                          radius - signed)
-                            let exitDist = simd_length(
-                                exitPoint - p)
-                            if exitDist < bestDist {
-                                bestDist = exitDist
-                                bestExit = exitPoint
-                            }
-                        }
-                        if let bestExit, bestDist < 2.0 {
-                            pos.x = bestExit.x
-                            pos.z = bestExit.y
-                            moved = true
-                        }
-                    } else if dist < radius && dist > 0.0001 {
-                        let pushed = closest + delta / dist * radius
-                        pos.x = pushed.x; pos.z = pushed.y
-                        moved = true
-                    }
-                }
-                if !moved { break }
-            }
-            return pos
+            var height: Float = 0
+            let found = sdiePhysicsGroundHeight(
+                x, z, referenceY, up, down, &height)
+            return found == 1 ? height : nil
         }
 
-        /// Swept move: substeps of at most 0.15 m so a sprinting
-        /// player or a car can never tunnel through a wall.
-        private func moveWithCollision(
-            from start: SIMD3<Float>, delta: SIMD2<Float>,
-            radius: Float) -> SIMD3<Float>
+        /// Push a capsule out of solid shapes in the physics
+        /// world (NPC/crowd depenetration after steering).
+        private func physicsDepenetrate(
+            _ position: SIMD3<Float>, radius: Float = 0.38)
+            -> SIMD3<Float>
         {
-            var pos = start
-            guard delta.x.isFinite, delta.y.isFinite,
-                  start.x.isFinite, start.z.isFinite
-            else { return start }
-            let distance = simd_length(delta)
-            // Cap substeps: a teleport-sized delta must not
-            // turn into thousands of grid scans in one frame.
-            let steps = max(1, min(128,
-                Int(ceil(distance / 0.15))))
-            for _ in 0..<steps {
-                pos.x += delta.x / Float(steps)
-                pos.z += delta.y / Float(steps)
-                pos = resolveCollisions(pos, radius: radius)
+            var capsule: [Float] = [position.x, position.y,
+                                    position.z, radius, 1.8]
+            _ = capsule.withUnsafeMutableBufferPointer {
+                sdiePhysicsDepenetrate($0.baseAddress)
             }
-            return pos
+            return SIMD3(capsule[0], capsule[1], capsule[2])
         }
 
         /// Capsule at `pos` touches no solid box/triangle and
         /// stands on real ground geometry.
         private func capsuleClear(_ pos: SIMD3<Float>) -> Bool {
-            guard groundHeightAt(x: pos.x, z: pos.z,
-                                 referenceY: pos.y) != nil
+            guard physicsGroundHeight(x: pos.x, z: pos.z,
+                                      referenceY: pos.y) != nil
             else { return false }
-            let resolved = resolveCollisions(pos, radius: 0.38)
+            let resolved = physicsDepenetrate(pos, radius: 0.38)
             return simd_length(SIMD2(resolved.x - pos.x,
                                      resolved.z - pos.z)) < 0.01
         }
@@ -3580,7 +3413,7 @@ struct PlayableGameView: UIViewRepresentable {
                         ring * 0.37
                     let x = player.x + cos(angle) * ring
                     let z = player.z + sin(angle) * ring
-                    guard let y = groundHeightAt(
+                    guard let y = physicsGroundHeight(
                         x: x, z: z, referenceY: player.y),
                         abs(y - player.y) <= 1.5 else { continue }
                     let candidate = SIMD3<Float>(x, y, z)
@@ -3647,10 +3480,13 @@ struct PlayableGameView: UIViewRepresentable {
                     let infoOk = info.withUnsafeMutableBufferPointer {
                         sdieRoadLaneInfo(Int32(lane), $0.baseAddress)
                     }
-                    // Intersection connector = crossing pace,
-                    // pedestrian segment = market pace.
+                    // Original lane class only: intersection
+                    // connector = crossing, pedestrian segment
+                    // = sidewalk. Labelling every segment
+                    // "market" (old code) multiplied the
+                    // density by the market boost everywhere.
                     let kind: Int32 =
-                        infoOk == 1 && info[6] > 0.5 ? 3 : 2
+                        infoOk == 1 && info[6] > 0.5 ? 3 : 0
                     let length = first[4]
                     var prev: [Float]? = first
                     var dist: Float = 12
@@ -3667,7 +3503,13 @@ struct PlayableGameView: UIViewRepresentable {
                                 sdieCrowdAddSegmentDirected(
                                     a.x, a.y, b.x, b.y,
                                     (prev[2] + sample[2]) / 2,
-                                    1.2, kind) >= 0 {
+                                    // Opposing ped lanes at the
+                                    // Night Market are 1.5 m
+                                    // apart (measured on the
+                                    // original chunk); wider
+                                    // would push peds into the
+                                    // opposing flow.
+                                    1.5, kind) >= 0 {
                                 added += 1
                             }
                         }
@@ -3713,13 +3555,20 @@ struct PlayableGameView: UIViewRepresentable {
                 rebuildCrowdSegments(gamePos: gamePos)
             }
             crowdRoadWasLoaded = roadLoaded
-            // Density is a frame-budget target, not original
-            // TrueCrowd data (unproven); placement/direction
-            // are original pedestrian lanes only.
-            let nearMarket =
-                simd_length(gamePos - Self.crowdMarketSpawn) < 75
-            sdieCrowdConfigure(nearMarket ? 13 : 11,
-                               nearMarket ? 3.8 : 3.2, 16)
+            // TRANSLATOR RULE: no original TrueCrowd density
+            // is decoded, so crowd spawning stays DISABLED
+            // (density 0, OPEN) instead of inventing numbers.
+            // The old 13/100 m x 3.8 boost on all-Market
+            // segments meant ~49 peds/100 m on the single
+            // Night-Market corridor (192 m of lane in the
+            // spawn ring) and pinned the cap at 64 -- the
+            // concentration root cause. Placement/direction
+            // (original ped lanes) and all crowd mechanics
+            // stay wired and host-tested; only the missing
+            // original density data blocks population.
+            // See docs/FINAL-RESET-NPC.md.
+            _ = Self.crowdMarketSpawn
+            sdieCrowdConfigure(0, 1, 16)
             var threats = crowdThreatPulse
             crowdThreatPulse = []
             func vehicleThreat(pos: SIMD3<Float>, yaw: Float,
@@ -3734,14 +3583,21 @@ struct PlayableGameView: UIViewRepresentable {
                 vehicleThreat(pos: driveCar, yaw: driveYaw,
                               speed: driveSpeedSmooth)
             }
-            var trafficThreats = 0
-            for car in trafficCars
-            where car.speed > 4 && trafficThreats < 3 &&
-                simd_length(SIMD2(car.pos.x - player.x,
-                                  car.pos.z - player.z)) < 48 {
+            // Nearest fast cars first (the old arbitrary-order
+            // cap of 3 could spend every threat slot on far
+            // cars while the nearest one drove through peds).
+            let threatCars = trafficCars
+                .filter { $0.speed > 4 }
+                .map { car in
+                    (car, simd_length(SIMD2(car.pos.x - player.x,
+                                            car.pos.z - player.z)))
+                }
+                .filter { $0.1 < 48 }
+                .sorted { $0.1 < $1.1 }
+                .prefix(6)
+            for (car, _) in threatCars {
                 vehicleThreat(pos: car.pos, yaw: car.yaw,
                               speed: car.speed)
-                trafficThreats += 1
             }
             if enemies.contains(where: {
                 $0.state[1] == 3 || $0.state[1] == 4
@@ -3785,6 +3641,26 @@ struct PlayableGameView: UIViewRepresentable {
                 simd_length(SIMD2($1.pos.x - player.x,
                                   $1.pos.z - player.z))
             }
+            // World collision for peds (technique): the C++
+            // sim follows original lanes but flee/rejoin paths
+            // are straight lines; push the rendered capsule
+            // out of original-geometry walls/stalls like Wei
+            // and enemies instead of clipping through them.
+            if sceneActive {
+                for index in peds.indices
+                where simd_length(SIMD2(peds[index].pos.x - player.x,
+                                        peds[index].pos.z - player.z)) < 52 {
+                    if let y = physicsGroundHeight(
+                        x: peds[index].pos.x,
+                        z: peds[index].pos.z,
+                        referenceY: peds[index].pos.y,
+                        up: 1.0, down: 4.5) {
+                        peds[index].pos.y = y
+                    }
+                    peds[index].pos = physicsDepenetrate(
+                        peds[index].pos, radius: 0.38)
+                }
+            }
             crowdPeds = peds
             if !peds.isEmpty {
                 input.npcPositions = peds.prefix(4).map { $0.pos }
@@ -3804,7 +3680,8 @@ struct PlayableGameView: UIViewRepresentable {
                 spawnAnchor = player
                 driveCar = SIMD3(5, 0, 12)
                 trafficCars = []
-                laneCars = []
+                sdieTrafficReset(6)
+                trafficSpawnSetName = ""
                 enemies = []
                 // Teleport: the crowd ring belongs to the old
                 // district; reseed around the new spawn (2.5.0).
@@ -3816,7 +3693,8 @@ struct PlayableGameView: UIViewRepresentable {
                 collisionBoxes = []; groundBoxes = []
                 collisionTriangles = []
                 instanceDraws = []
-                rebuildCollisionGrids()
+                sdiePhysicsWorldClear()
+                physicsAccumulator = 0
                 velocityY = 0
                 moveVelocity = SIMD2(0, 0)
                 driveSpeedSmooth = 0
@@ -3855,157 +3733,92 @@ struct PlayableGameView: UIViewRepresentable {
                     replanStreaming(force: true)
                 }
             }
-            carZ += dt * 11
-            if carZ > 52 { carZ = -52 }
-            // Lane traffic: cars drive ONLY original RoadNetwork
-            // lanes (left-hand traffic, segment speed limits,
-            // original directed topology at junctions incl. turn
-            // choices). No RoadNetwork chunk -> no traffic at
-            // all; the old straight-line fallback cars beside
-            // Wei were invented and are gone. Car count is a
-            // frame budget, not original density (segment
-            // density fields are exposed but unproven).
-            if sceneActive && roadLoaded {
+            // Traffic (FINAL RESET Vehicle/Traffic): C++ system
+            // over the ORIGINAL RoadNetwork lanes/topology/
+            // segment speed limits, vehicle composition and AI
+            // handling converted from Global.big entry 421
+            // spawnsets/property sets. Deterministic spawns in a
+            // ring outside render range, following across
+            // junctions, braking for Wei/NPCs/player car instead
+            // of pushing through them. Without road chunk or
+            // entry 421: inert, no fallback cars, no stage car.
+            // Spawnset district/time mapping is not decoded yet:
+            // North Point commercial set near the market (name
+            // derived), original default set elsewhere; density
+            // (6) is a frame budget, not original data.
+            if sceneActive && roadLoaded && vehicleDataLoaded {
                 let gamePos = playerGamePosition()
-                func spawnLaneCar(_ index: Int)
-                    -> (lane: Int, dist: Float, speed: Float,
-                        lap: Int)? {
-                    // Nearest drivable spline point, then offset
-                    // along the lane so the car never pops in
-                    // beside Wei or at a distant lane start.
-                    for attempt in 0..<8 {
-                        var pick = [Float](repeating: 0, count: 3)
-                        let lane = pick.withUnsafeMutableBufferPointer {
-                            sdieRoadNearestEx(
-                                gamePos.x, gamePos.y, 260,
-                                Int32(index * 7 + attempt * 13 + 1),
-                                0, $0.baseAddress)
-                        }
-                        guard lane >= 0 else { return nil }
-                        if laneCars.contains(where: {
-                            $0.lane == Int(lane)
-                        }) { continue }
-                        var info = [Float](repeating: 0, count: 7)
-                        let infoOk =
-                            info.withUnsafeMutableBufferPointer {
-                                sdieRoadLaneInfo(lane, $0.baseAddress)
-                            }
-                        guard infoOk == 1, info[0] > 0,
-                              info[2] < 0.5 else { continue }
-                        let length = info[1]
-                        let along = pick[1]
-                        let offset = Float(45 + index * 9)
-                        var dist = index % 2 == 0
-                            ? along + offset : along - offset
-                        if dist < 0 || dist > length {
-                            dist = index % 2 == 0
-                                ? along - offset : along + offset
-                        }
-                        guard dist >= 0, dist <= length else {
-                            continue
-                        }
-                        return (lane: Int(lane), dist: dist,
-                                speed: info[0] * 0.7, lap: 0)
-                    }
-                    return nil
+                let nearMarket = simd_length(
+                    gamePos - SIMD2(sceneOrigin.x, sceneOrigin.y)) < 400
+                let spawnSet = nearMarket
+                    ? (input.isNight
+                        ? "default-vehiclespawnset-np_comm_nig"
+                        : "default-vehiclespawnset-np_comm_day")
+                    : "default-vehiclespawnset-default"
+                if spawnSet != trafficSpawnSetName {
+                    trafficSpawnSetName = spawnSet
+                    spawnSet.withCString { sdieTrafficSetSpawnset($0) }
                 }
-                if laneCars.isEmpty {
-                    for i in 0..<6 {
-                        if let car = spawnLaneCar(i) {
-                            laneCars.append(car)
-                        }
-                    }
+                // Obstacles in game coordinates: Wei on foot or
+                // Wei's car, plus nearest crowd NPCs (previous
+                // frame positions). Traffic brakes for them; it
+                // never shoves Wei aside or runs NPCs over.
+                var obstacles: [Float] = []
+                if driving {
+                    let carGame = SIMD2(
+                        sceneOrigin.x + driveCar.x,
+                        sceneOrigin.y - driveCar.z)
+                    obstacles += [carGame.x, carGame.y,
+                                  sin(driveYaw) * driveSpeedSmooth,
+                                  -cos(driveYaw) * driveSpeedSmooth,
+                                  1.04, 3.57, 1.04,
+                                  Float.pi - driveYaw, 1]
+                } else {
+                    obstacles += [gamePos.x, gamePos.y,
+                                  moveVelocity.x, -moveVelocity.y,
+                                  0.38, 0.38, 0.38, 0, 0]
+                }
+                for ped in crowdPeds.prefix(24) {
+                    obstacles += [sceneOrigin.x + ped.pos.x,
+                                  sceneOrigin.y - ped.pos.z,
+                                  sin(ped.heading) * ped.speed,
+                                  cos(ped.heading) * ped.speed,
+                                  0.38, 0.38, 0.38, 0, 0]
+                }
+                // Footprint of the rendered mesh (LIMO01 bounds
+                // 7.14 x 2.08 m, offline-verified); per-vehicle
+                // mesh variety is still OPEN (BUG-014).
+                let active = obstacles.withUnsafeBufferPointer { ptr in
+                    sdieTrafficStep(dt, gamePos.x, gamePos.y,
+                                    ptr.baseAddress,
+                                    Int32(obstacles.count / 9),
+                                    7.14, 2.08)
                 }
                 trafficCars = []
-                var survivors: [(lane: Int, dist: Float,
-                                 speed: Float, lap: Int)] = []
-                for i in laneCars.indices {
-                    var car = laneCars[i]
-                    var out = [Float](repeating: 0, count: 7)
-                    let ok = out.withUnsafeMutableBufferPointer {
-                        sdieRoadSample(Int32(car.lane), car.dist,
-                                       $0.baseAddress)
-                    }
-                    // Speed 0 = pedestrian lane: traffic must
-                    // never be here; despawn instead of the old
-                    // invented 4 m/s floor through the market.
-                    guard ok == 1, out[5] > 0 else { continue }
-                    var limit = out[5]
-                    // Headway: same-lane car ahead caps speed so
-                    // the fleet cannot overlap/merge through
-                    // each other at junctions.
-                    for other in laneCars where other.lane == car.lane
-                        && other.dist > car.dist {
-                        let gap = other.dist - car.dist
-                        if gap < 10 {
-                            limit = min(limit, other.speed *
-                                max(0, (gap - 5) / 5))
-                        }
-                    }
-                    car.speed += (limit - car.speed) * min(1, dt)
-                    car.dist += car.speed * dt
-                    if car.dist >= out[4] {
-                        car.lap += 1
-                        let successor = sdieRoadPickSuccessor(
-                            Int32(car.lane),
-                            Int32(i * 31 + car.lap * 7), 0)
-                        if successor >= 0 {
-                            car.lane = Int(successor)
-                            car.dist = 0
-                        } else if let respawn = spawnLaneCar(i) {
-                            car = respawn
-                        } else {
-                            continue
-                        }
-                        survivors.append(car)
-                        continue
-                    }
-                    let render = SIMD3<Float>(
+                for index in 0..<max(0, Int(active)) {
+                    var out = [Float](repeating: 0, count: 8)
+                    guard sdieTrafficGet(Int32(index), &out) == 1
+                    else { break }
+                    var trafficPos = SIMD3<Float>(
                         out[0] - sceneOrigin.x,
                         out[2] - sceneOrigin.z,
                         -(out[1] - sceneOrigin.y))
-                    if simd_length(SIMD2(render.x - player.x,
-                                         render.z - player.z)) > 190 {
-                        if let respawn = spawnLaneCar(i) {
-                            survivors.append(respawn)
-                        }
-                        continue
+                    // Ground from original geometry, not only
+                    // the lane spline height (cars floated/sank
+                    // where lane z and street mesh disagree).
+                    if let y = physicsGroundHeight(
+                        x: trafficPos.x, z: trafficPos.z,
+                        referenceY: trafficPos.y,
+                        up: 1.0, down: 4.5) {
+                        trafficPos.y = y
                     }
                     trafficCars.append((
-                        pos: render, yaw: Float.pi - out[3],
-                        speed: car.speed))
-                    survivors.append(car)
+                        pos: trafficPos, yaw: Float.pi - out[3],
+                        speed: out[4]))
                 }
-                laneCars = survivors
             } else if sceneActive {
-                // No original lane data resident: inert.
-                laneCars = []
+                // Original lane/vehicle data not resident: inert.
                 trafficCars = []
-            }
-            // Lane cars push Wei aside instead of driving
-            // through him (circle approximation of the car
-            // footprint; original vehicle-pedestrian reaction
-            // is not decoded).
-            if sceneActive && !driving {
-                for car in trafficCars {
-                    let delta = SIMD2(player.x - car.pos.x,
-                                      player.z - car.pos.z)
-                    let dist = simd_length(delta)
-                    if dist > 0.01 && dist < 2.0 &&
-                        abs(player.y - car.pos.y) < 1.5 {
-                        let push = delta / dist * (2.0 - dist)
-                        player.x += push.x
-                        player.z += push.y
-                        player = resolveCollisions(
-                            player, radius: 0.38)
-                    }
-                }
-            }
-            // Simple car collision: push the player aside. No cars
-            // drive through the pedestrian Night Market.
-            if !sceneActive && abs(player.x + 2.5) < 1.6 && abs(player.z - carZ) < 2.6 && player.y < 1 {
-                player.x = player.x < -2.5 ? -4.4 : -0.6
-                input.infoText = "Pass auf den Verkehr auf!"
             }
             // Story NIS (2.1.0): first mission intro, real Wei
             // clip (110 s, multi-block) + German subtitles.
@@ -4281,17 +4094,45 @@ struct PlayableGameView: UIViewRepresentable {
                 let forward = dist > 0.01 ? toPlayer / dist
                                           : SIMD2<Float>(0, 1)
                 let tangent = SIMD2(-forward.y, forward.x)
-                let delta = (forward * out[7] + tangent * out[8]) *
+                var delta = (forward * out[7] + tangent * out[8]) *
                     out[9] * dt
-                if simd_length(delta) > 0.0001 && enemy.state[1] != 7 {
-                    enemy.pos = moveWithCollision(
-                        from: enemy.pos, delta: delta, radius: 0.38)
+                // Enemy separation (technique): fighters used
+                // to stack on the identical approach/circle
+                // point; push apart inside 0.9 m.
+                for other in enemies
+                where other.state[1] != 7 {
+                    let apart = SIMD2(enemy.pos.x - other.pos.x,
+                                      enemy.pos.z - other.pos.z)
+                    let apartDist = simd_length(apart)
+                    if apartDist > 0.001 && apartDist < 0.9 {
+                        delta += apart / apartDist *
+                            (0.9 - apartDist) * dt * 2.5
+                    }
                 }
-                enemy.pos.y = sceneActive
-                    ? (groundHeightAt(x: enemy.pos.x, z: enemy.pos.z,
-                                      referenceY: enemy.pos.y)
-                        ?? enemy.pos.y)
-                    : 0
+                if sceneActive && enemy.state[1] != 7 {
+                    // Same capsule/world as Wei: step-up, ground
+                    // snap and wall slide included; the old path
+                    // teleported y to the ground query (4.5 m
+                    // instant drops, 0.45 m/frame climbs).
+                    let capsule: [Float] = [
+                        enemy.pos.x, enemy.pos.y, enemy.pos.z,
+                        0.38, 1.8]
+                    let displacement: [Float] = [delta.x, 0, delta.y]
+                    var out = [Float](repeating: 0, count: 7)
+                    _ = capsule.withUnsafeBufferPointer { capPtr in
+                        displacement.withUnsafeBufferPointer { dispPtr in
+                            out.withUnsafeMutableBufferPointer { outPtr in
+                                sdiePhysicsMoveCapsule(
+                                    capPtr.baseAddress,
+                                    dispPtr.baseAddress, 1,
+                                    outPtr.baseAddress)
+                            }
+                        }
+                    }
+                    enemy.pos = SIMD3(out[0], out[1], out[2])
+                } else if !sceneActive {
+                    enemy.pos.y = 0
+                }
                 enemy.facing = atan2(toPlayer.x, toPlayer.y)
                 // Clip by state: real thug/reactions/KO clips.
                 let attackClips = [
@@ -4361,7 +4202,7 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
             input.npcPositions = crowdPeds.prefix(4).map { $0.pos }
-            input.carPosition = SIMD3(-2.5, 0, carZ)
+            input.carPosition = driveCar
             var move = SIMD2<Float>(Float(input.joystick.dx), Float(input.joystick.dy))
             var running = input.isRunning
             var jump = input.jumpPressed
@@ -4404,6 +4245,12 @@ struct PlayableGameView: UIViewRepresentable {
             }
             let magnitude = min(simd_length(move), 1)
             moveSpeed = 0
+            // Wish velocity for the shared C++ character body;
+            // horizontal motion, gravity, jump, step-up, ground
+            // snap and ceiling resolve in ONE fixed step below
+            // instead of three Swift passes with different
+            // constants (radius 0.38/0.45, step 0.5, head 1.7).
+            var physicsWish = SIMD2<Float>(0, 0)
             if driving {
                 // Vehicle physics (2.4.0, engine/core
                 // VehiclePhysics.cpp): bicycle model with
@@ -4440,27 +4287,120 @@ struct PlayableGameView: UIViewRepresentable {
                             outPtr.baseAddress)
                     }
                 }
+                let yawBefore = driveYaw
                 driveYaw = vehicleState[2]
                 let intended = SIMD2<Float>(vehicleOut[0],
                                             vehicleOut[1])
                 let carBefore = driveCar
                 moveVelocity = SIMD2(0, 0)
-                driveCar = moveWithCollision(
-                    from: driveCar, delta: intended, radius: 1.15)
-                // Capsule-ish car body: also resolve front and rear
-                // axle points so the 4.4 m car does not clip its
-                // corners through walls the centre circle misses.
-                let carForward = SIMD2<Float>(sin(driveYaw),
-                                              cos(driveYaw))
-                for axleOffset: Float in [1.35, -1.35] {
-                    let point = SIMD3<Float>(
-                        driveCar.x + carForward.x * axleOffset,
-                        driveCar.y,
-                        driveCar.z + carForward.y * axleOffset)
-                    let resolved = resolveCollisions(
-                        point, radius: 0.95)
-                    driveCar.x += resolved.x - point.x
-                    driveCar.z += resolved.z - point.z
+                if sceneActive, let footprint = driveFootprint {
+                    // Oriented footprint measured from the
+                    // original mesh bounds, rotation swept,
+                    // four-wheel ground (pitch/roll). Replaces
+                    // three sequentially resolved circles whose
+                    // order could push the centre back into a
+                    // wall and which ignored yaw sweep/height.
+                    var pose: [Float] = [carBefore.x, carBefore.y,
+                                         carBefore.z, yawBefore]
+                    let delta: [Float] = [intended.x, 0, intended.y]
+                    var out = [Float](repeating: 0, count: 8)
+                    _ = pose.withUnsafeMutableBufferPointer { posePtr in
+                        delta.withUnsafeBufferPointer { deltaPtr in
+                            footprint.withUnsafeBufferPointer { fpPtr in
+                                out.withUnsafeMutableBufferPointer {
+                                    outPtr in
+                                    sdiePhysicsVehicleMove(
+                                        posePtr.baseAddress,
+                                        deltaPtr.baseAddress,
+                                        driveYaw - yawBefore,
+                                        fpPtr.baseAddress,
+                                        outPtr.baseAddress)
+                                }
+                            }
+                        }
+                    }
+                    driveCar = SIMD3(pose[0], pose[1], pose[2])
+                    drivePitch = out[6]
+                    driveRoll = out[7]
+                } else {
+                    // No measured original footprint resident
+                    // yet: vehicle collision is OPEN/disabled,
+                    // no invented box is substituted.
+                    driveCar.x += intended.x
+                    driveCar.z += intended.y
+                    if sceneActive,
+                       let y = physicsGroundHeight(
+                           x: driveCar.x, z: driveCar.z,
+                           referenceY: driveCar.y,
+                           up: 1.0, down: 4.5) {
+                        driveCar.y = y
+                    }
+                }
+                // Actor collision (FINAL RESET Vehicle/Traffic):
+                // Wei's car must not drive through traffic cars
+                // or NPCs. Capsule (axle segment + half width of
+                // the rendered LIMO01 footprint) vs traffic
+                // capsules / NPC circles; the car is pushed out
+                // and the blocked displacement is fed to the
+                // physics below, so impact kills speed. NPCs are
+                // never shoved or run over by this resolution;
+                // their dodge reaction is the crowd threat path.
+                if sceneActive {
+                    let carForward = SIMD2<Float>(
+                        sin(driveYaw), cos(driveYaw))
+                    func closestOnSegment(
+                        _ point: SIMD2<Float>, _ a: SIMD2<Float>,
+                        _ b: SIMD2<Float>) -> SIMD2<Float> {
+                        let ab = b - a
+                        let length2 = simd_dot(ab, ab)
+                        let t = length2 > 0.0001
+                            ? min(1, max(0, simd_dot(point - a, ab)
+                                            / length2))
+                            : 0
+                        return a + ab * t
+                    }
+                    func resolveCapsule(
+                        center: SIMD2<Float>, forward: SIMD2<Float>,
+                        halfLength: Float, radius: Float) {
+                        let carCenter = SIMD2(driveCar.x, driveCar.z)
+                        let carA = carCenter - carForward * 2.2
+                        let carB = carCenter + carForward * 2.2
+                        let otherA = center - forward * halfLength
+                        let otherB = center + forward * halfLength
+                        // Two closest-point iterations are enough
+                        // for capsule separation at frame scale.
+                        var onCar = closestOnSegment(
+                            center, carA, carB)
+                        var onOther = closestOnSegment(
+                            onCar, otherA, otherB)
+                        onCar = closestOnSegment(onOther, carA, carB)
+                        onOther = closestOnSegment(
+                            onCar, otherA, otherB)
+                        let delta = onCar - onOther
+                        let dist = simd_length(delta)
+                        let minDist = radius + 1.04
+                        if dist < minDist {
+                            let push = dist > 0.001
+                                ? delta / dist * (minDist - dist)
+                                : SIMD2<Float>(carForward.y,
+                                               -carForward.x)
+                                    * minDist
+                            driveCar.x += push.x
+                            driveCar.z += push.y
+                        }
+                    }
+                    for car in trafficCars {
+                        resolveCapsule(
+                            center: SIMD2(car.pos.x, car.pos.z),
+                            forward: SIMD2(sin(car.yaw), cos(car.yaw)),
+                            halfLength: 2.2, radius: 1.04)
+                    }
+                    for ped in crowdPeds.prefix(24) {
+                        resolveCapsule(
+                            center: SIMD2(ped.pos.x, ped.pos.z),
+                            forward: SIMD2(0, 0),
+                            halfLength: 0, radius: 0.38)
+                    }
                 }
                 let actual = SIMD2<Float>(
                     driveCar.x - carBefore.x,
@@ -4480,9 +4420,8 @@ struct PlayableGameView: UIViewRepresentable {
                 if sceneActive {
                     driveCar.x = min(3600, max(-3600, driveCar.x))
                     driveCar.z = min(3600, max(-3600, driveCar.z))
-                    driveCar.y = groundHeightAt(
-                        x: driveCar.x, z: driveCar.z,
-                        referenceY: driveCar.y) ?? driveCar.y
+                    // driveCar.y already set by four-wheel
+                    // ground sampling in the vehicle move.
                 } else {
                     driveCar.x = min(40, max(-40, driveCar.x))
                     driveCar.z = min(47, max(-47, driveCar.z))
@@ -4491,10 +4430,15 @@ struct PlayableGameView: UIViewRepresentable {
                 facing = driveYaw
                 moveSpeed = abs(speed)
             } else if elapsed < dodgeUntil {
-                // Dodge: quick step back, collision-checked.
-                player = moveWithCollision(
-                    from: player, delta: dodgeDirection * 6.5 * dt,
-                    radius: 0.38)
+                // Dodge: quick step back through the same
+                // character body as walking (stage fallback
+                // keeps the old 2D resolver).
+                if sceneActive {
+                    physicsWish = dodgeDirection * 6.5
+                } else {
+                    player.x += dodgeDirection.x * 6.5 * dt
+                    player.z += dodgeDirection.y * 6.5 * dt
+                }
                 moveVelocity = dodgeDirection * 6.5
                 moveSpeed = 6.5
             } else {
@@ -4526,10 +4470,11 @@ struct PlayableGameView: UIViewRepresentable {
                 let easing: Float = magnitude > 0.08 ? 7 : 10
                 moveVelocity += (desiredVelocity - moveVelocity) *
                     min(1, dt * easing)
-                if simd_length(moveVelocity) > 0.02 {
-                    player = moveWithCollision(
-                        from: player, delta: moveVelocity * dt,
-                        radius: 0.38)
+                if sceneActive {
+                    physicsWish = moveVelocity
+                } else if simd_length(moveVelocity) > 0.02 {
+                    player.x += moveVelocity.x * dt
+                    player.z += moveVelocity.y * dt
                 }
                 if magnitude > 0.08 &&
                     elapsed >= combatUntil && elapsed >= blockUntil &&
@@ -4560,92 +4505,78 @@ struct PlayableGameView: UIViewRepresentable {
                 GameAudioPlayer.engineSpeed(
                     driveSpeedSmooth)
             }
-            if jump && !wasJumpPressed && grounded && !driving {
-                velocityY = 6.2
-                grounded = false
-            }
+            let jumpEdge = jump && !wasJumpPressed
             wasJumpPressed = jump
-            velocityY -= 16 * dt
-            player.y += velocityY * dt
-            // Ground from real geometry (2.0.0): highest walkable
-            // triangle/AABB top under Wei. The histogram street
-            // level is only the fallback where no geometry is
-            // resident yet - no more glitching through the floor.
-            // 2.2.0 foot-exact ground: sample centre + 4 points
-            // at capsule radius, take the highest walkable
-            // surface; grounded Wei snaps to it every frame and
-            // can never end a frame below it (was: centre-only
-            // sample + 0.6 m stick window = sinking into steps,
-            // kerbs and stall floors).
-            let floorY: Float
-            if sceneActive {
-                // Centre sample first: max-of-5 samples lifted
-                // Wei onto kerbs/canopy edges beside his feet
-                // before he stepped there. Offsets only fill a
-                // centre hole (edge of a geo triangle).
-                var sampled = groundHeightAt(
-                    x: player.x, z: player.z,
-                    referenceY: player.y)
-                if sampled == nil {
-                    for offset in [SIMD2<Float>(0.3, 0),
-                                   SIMD2(-0.3, 0), SIMD2(0, 0.3),
-                                   SIMD2(0, -0.3)] {
-                        if let y = groundHeightAt(
-                            x: player.x + offset.x,
-                            z: player.z + offset.y,
-                            referenceY: player.y) {
-                            sampled = max(sampled ?? y, y)
+            if driving {
+                // Vehicle ground sampling owns driveCar.y;
+                // character gravity must not also integrate
+                // player.y and resolve a 0.38 capsule around
+                // the car (the old code did both every frame).
+                velocityY = 0
+                grounded = true
+                player = driveCar
+            } else if sceneActive {
+                var state: [Float] = [player.x, player.y, player.z,
+                                      velocityY,
+                                      grounded ? 1 : 0]
+                let wish: [Float] = [physicsWish.x, 0, physicsWish.y]
+                var out = [Float](repeating: 0, count: 5)
+                _ = state.withUnsafeMutableBufferPointer { statePtr in
+                    wish.withUnsafeBufferPointer { wishPtr in
+                        out.withUnsafeMutableBufferPointer { outPtr in
+                            sdiePhysicsCharacterStep(
+                                statePtr.baseAddress,
+                                wishPtr.baseAddress,
+                                jumpEdge ? 1 : 0, dt,
+                                outPtr.baseAddress)
                         }
                     }
                 }
-                // No geometry: fall to the street-level
-                // estimate. The old lastGroundY-0.5 fallback
-                // ratcheted an invisible floor down 0.5 m
-                // per frame over streaming holes.
-                floorY = sampled ?? groundY
-            } else {
-                floorY = 0
-            }
-            if grounded && velocityY <= 0 &&
-                floorY > player.y - 1.25 && floorY < player.y + 0.5 {
-                player.y = floorY
-                velocityY = 0
-            } else if grounded && velocityY <= 0 &&
-                        floorY < player.y - 1.25 {
-                // Walked off a ledge: grounded stayed true
-                // while falling (jump allowed mid-air,
-                // footsteps continued).
-                grounded = false
-            }
-            if player.y <= floorY + 0.02 {
-                player.y = floorY
-                velocityY = 0
-                grounded = true
-            }
-            if grounded { lastGroundY = player.y }
-            if sceneActive {
+                player = SIMD3(state[0], state[1], state[2])
+                velocityY = state[3]
+                grounded = state[4] != 0
+                if grounded { lastGroundY = player.y }
                 player.x = min(3600, max(-3600, player.x))
                 player.z = min(3600, max(-3600, player.z))
-                player = resolveCollisions(player, radius: 0.38)
+                // No histogram fallback floor and no invented
+                // stage boxes in the real city: where no
+                // original ground shape is resident Wei falls
+                // and the streaming gap stays visible/OPEN.
             } else {
+                // Pre-data stage only (OPEN placeholder domain,
+                // not original content): flat floor + stage
+                // boxes, never mixed into the real city.
+                if jumpEdge && grounded {
+                    velocityY = 6.2
+                    grounded = false
+                }
+                velocityY -= 16 * dt
+                player.y += velocityY * dt
+                if player.y <= 0 {
+                    player.y = 0
+                    velocityY = 0
+                    grounded = true
+                }
+                if grounded { lastGroundY = player.y }
                 player.x = min(42, max(-42, player.x))
                 player.z = min(48, max(-48, player.z))
-            }
-            for box in sceneBoxes() where box.solid && box.size.y > 0.4 {
-                let half = box.size / 2
-                let closestX = min(max(player.x, box.center.x - half.x), box.center.x + half.x)
-                let closestZ = min(max(player.z, box.center.z - half.z), box.center.z + half.z)
-                let dx = player.x - closestX
-                let dz = player.z - closestZ
-                let distanceSquared = dx * dx + dz * dz
-                let radius: Float = 0.45
-                if distanceSquared < radius * radius {
-                    if distanceSquared > 0.0001 {
-                        let distance = sqrt(distanceSquared)
-                        player.x = closestX + dx / distance * radius
-                        player.z = closestZ + dz / distance * radius
-                    } else {
-                        player.x = box.center.x + (player.x >= box.center.x ? half.x + radius : -half.x - radius)
+                for box in sceneBoxes()
+                where box.solid && box.size.y > 0.4 {
+                    let half = box.size / 2
+                    let closestX = min(max(player.x, box.center.x - half.x), box.center.x + half.x)
+                    let closestZ = min(max(player.z, box.center.z - half.z), box.center.z + half.z)
+                    let dx = player.x - closestX
+                    let dz = player.z - closestZ
+                    let distanceSquared = dx * dx + dz * dz
+                    let radius: Float = 0.45
+                    if distanceSquared < radius * radius {
+                        if distanceSquared > 0.0001 {
+                            let distance = sqrt(distanceSquared)
+                            player.x = closestX + dx / distance * radius
+                            player.z = closestZ + dz / distance * radius
+                        } else {
+                            player.x = box.center.x + (player.x >= box.center.x ? half.x + radius : -half.x - radius)
+                        }
                     }
                 }
             }
@@ -4680,6 +4611,9 @@ struct PlayableGameView: UIViewRepresentable {
                     vehicleImpactShake = 0
                     moveVelocity = SIMD2(0, 0)
                     player.x += 2.2
+                    if sceneActive {
+                        player = physicsDepenetrate(player)
+                    }
                     input.infoText = "Ausgestiegen. Einsteigen am Auto = wieder fahren."
                 } else if carDistance < 3.2 {
                     driving = true
@@ -5229,6 +5163,16 @@ struct PlayableGameView: UIViewRepresentable {
                 let width = max(unionMax.y - unionMin.y, 0.1)
                 // Metres already; only cap absurd lengths.
                 let frameScale = min(1, 7.3 / length)
+                // Physics footprint measured from these original
+                // mesh bounds (authoring x=length, y=width,
+                // z=height), same scale as rendering. Until a
+                // real mesh is resident it stays nil and vehicle
+                // collision is OPEN/disabled.
+                driveFootprint = [
+                    length * frameScale / 2,
+                    width * frameScale / 2,
+                    max(unionMax.z - unionMin.z, 0.1) * frameScale,
+                    0.25]
                 let frameCenter = remap(
                     (unionMin + unionMax) / 2)
                 // Authoring z=0 is the ground (body bottom sits
@@ -5563,9 +5507,9 @@ struct PlayableGameView: UIViewRepresentable {
                     clip = idleClips[abs(ped.clipVariant) %
                                      idleClips.count]
                     rate = 1
-                case 2: // flee
+                case 2: // flee: rate follows actual ground speed
                     clip = "LOC_Run_CYC"
-                    rate = 1.35
+                    rate = min(1.5, max(0.8, ped.speed / 3.4))
                 default: // walk / rejoin
                     clip = walkClips[abs(ped.clipVariant) %
                                      walkClips.count]
@@ -5586,12 +5530,10 @@ struct PlayableGameView: UIViewRepresentable {
                         ?? Self.identitySkinMatrices
                     matrixCache[key] = matrices
                 }
-                var origin = ped.pos
-                origin.y = sceneActive
-                    ? (groundHeightAt(x: origin.x, z: origin.z,
-                                      referenceY: origin.y)
-                        ?? origin.y)
-                    : 0
+                // Render uses the simulated position verbatim;
+                // re-querying ground here desynced mesh from
+                // physics (shadow/body at different heights).
+                let origin = ped.pos
                 if dist <= 30 {
                     appendSoftShadow(origin: origin, radius: 0.5,
                                      into: &batches)
@@ -5760,12 +5702,8 @@ struct PlayableGameView: UIViewRepresentable {
                         into: &batches)
                 }
             }
-            // Drivable car everywhere (real vehicle mesh), plus
-            // ambient traffic outside the pedestrian market.
-            if !sceneActive {
-                appendCar(center: SIMD3(-2.5, 0, carZ), yaw: 0,
-                          color: SIMD4(0.62, 0.63, 0.65, 1), into: &batches)
-            }
+            // Ambient traffic (original lanes only; no stage
+            // car when the scene/data is not resident).
             for car in trafficCars where sceneActive &&
                 simd_length(SIMD2(car.pos.x - player.x,
                                   car.pos.z - player.z)) < 80 {
@@ -5994,7 +5932,6 @@ struct PlayableGameView: UIViewRepresentable {
             collisionBoxes = []
             groundBoxes = []
             collisionTriangles = []
-            groundHeightCache = [:]
             var meshesById: [UInt32: [RealMesh]] = [:]
             for mesh in realMeshes where mesh.resourceId != 0 {
                 meshesById[mesh.resourceId, default: []].append(mesh)
@@ -6449,7 +6386,7 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                 }
             }
-            rebuildCollisionGrids()
+            uploadPhysicsWorld()
             // Spawn may only become provably blocked once the
             // stall/building around it streams in; revalidate
             // while Wei is still at the spawn anchor.
@@ -7161,7 +7098,23 @@ struct PlayableGameView: UIViewRepresentable {
             let firstFrame = lastTime == 0
             lastTime = now
             if !input.isPaused && !input.isOverlayPaused {
-                update(dt: dt)
+                // Fixed 60 Hz simulation: 30 Hz frames run two
+                // steps, hitches drop time instead of stretching
+                // one step (tunnelling / frame-rate-dependent
+                // gravity, easing and collision). Input edge
+                // detection inside update() consumes a press on
+                // the first substep only. Rendering uses the
+                // latest state (presentation is locked to 60 Hz,
+                // so no interpolation judder); the C++ stepper
+                // also reports alpha for a future 120 Hz mode.
+                var alpha: Float = 0
+                let steps = sdiePhysicsFixedAdvance(
+                    &physicsAccumulator, Float(rawDt), &alpha)
+                for _ in 0..<max(0, steps) {
+                    update(dt: 1.0 / 60.0)
+                }
+            } else {
+                physicsAccumulator = 0
             }
             // Frozen pause frame does not need 60 Hz rendering
             // (battery/heat); pause frames are excluded from
@@ -7293,75 +7246,28 @@ struct PlayableGameView: UIViewRepresentable {
                 sin(yaw) * cos(pitch),
                 sin(pitch),
                 cos(yaw) * cos(pitch))
-            // Wall pull-in (2.3.0): orbiting 360 degrees in the
-            // market used to put the camera inside stalls and
-            // storefronts. Sample the orbit ray against the real
-            // collision AABBs (spatial hash, ~22 samples/frame);
-            // snap in before a wall, ease back out. Boxes that
-            // already contain the target are ignored so Wei
-            // standing close to a prop cannot collapse the camera.
+            // Wall pull-in: exact raycast against the physics
+            // world (solid+ground shapes incl. geo shells and
+            // BLOCKING proxies). The old 0.35 m sampling could
+            // step over thin stall walls and only knew AABBs,
+            // not triangles. Origin-inside shapes report no hit
+            // in C++, so standing close to a prop cannot
+            // collapse the orbit.
             var allowedDistance = cameraDistanceSmooth
-            if sceneActive && (!collisionBoxes.isEmpty ||
-                    !groundBoxes.isEmpty) {
-                let steps = max(1, Int(cameraDistanceSmooth / 0.35))
-                for step in 1...steps {
-                    let distance = min(cameraDistanceSmooth,
-                                       Float(step) * 0.35)
-                    let point = target + orbitDirection * distance
-                    var blocked = false
-                    // Collision boxes plus geo/ground boxes:
-                    // merged building shells live in the
-                    // latter, so the camera used to orbit
-                    // straight through buildings.
-                    func boxBlocks(_ box: CollisionBox) -> Bool {
-                        guard point.x >= box.min.x - 0.25,
-                              point.x <= box.max.x + 0.25,
-                              point.z >= box.min.y - 0.25,
-                              point.z <= box.max.y + 0.25,
-                              point.y > box.bottom,
-                              point.y < box.top else {
-                            return false
-                        }
-                        let targetInside =
-                            target.x >= box.min.x &&
-                            target.x <= box.max.x &&
-                            target.z >= box.min.y &&
-                            target.z <= box.max.y &&
-                            target.y > box.bottom &&
-                            target.y < box.top
-                        return !targetInside
+            if sceneActive {
+                let origin: [Float] = [target.x, target.y, target.z]
+                let direction: [Float] = [orbitDirection.x,
+                                          orbitDirection.y,
+                                          orbitDirection.z]
+                let hit = origin.withUnsafeBufferPointer { oPtr in
+                    direction.withUnsafeBufferPointer { dPtr in
+                        sdiePhysicsRaycast(oPtr.baseAddress,
+                                           dPtr.baseAddress,
+                                           cameraDistanceSmooth)
                     }
-                    let cellKey = gridKey(point.x, point.z)
-                    for index in boxGrid[cellKey] ?? []
-                    where boxBlocks(collisionBoxes[index]) {
-                        blocked = true
-                        break
-                    }
-                    if !blocked {
-                        for index in groundGrid[cellKey] ?? []
-                        where boxBlocks(groundBoxes[index]) {
-                            blocked = true
-                            break
-                        }
-                    }
-                    if !blocked {
-                        for index in overflowBoxes
-                        where boxBlocks(collisionBoxes[index]) {
-                            blocked = true
-                            break
-                        }
-                    }
-                    if !blocked {
-                        for index in overflowGroundBoxes
-                        where boxBlocks(groundBoxes[index]) {
-                            blocked = true
-                            break
-                        }
-                    }
-                    if blocked {
-                        allowedDistance = max(0.7, distance - 0.45)
-                        break
-                    }
+                }
+                if hit > 0 {
+                    allowedDistance = max(0.7, hit - 0.45)
                 }
             }
             cameraCollisionDistance =

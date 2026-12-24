@@ -27,6 +27,20 @@
 // pause/sidestep, panic flee + rejoin. All inputs sanitised
 // against NaN; spawn position/heading include the lateral flow
 // offset; separation steering is budgeted nearest-first.
+//
+// TRANSLATOR RULE (Burhan, 24.12.2026): only original data is
+// translated in; anything without decoded original data stays
+// disabled/OPEN instead of being invented. No original
+// TrueCrowd density/behaviour data is decoded yet (the
+// RoadNetwork segment fields +60/+64 do not prove pedestrian
+// density: at the Night Market they read 10/0, and +64 is 0 on
+// every pedestrian segment), so the default density is 0 =
+// crowd spawning DISABLED. The mechanics below (directed
+// lanes, annulus accounting, occupancy spread, persistent
+// separation, segment-window remap) are engine technique and
+// host-tested with explicit test densities; the runtime must
+// not pass an invented density until original data is decoded
+// (see docs/FINAL-RESET-NPC.md).
 
 #include <cstddef>
 #include <cstdint>
@@ -105,12 +119,16 @@ struct Config {
     float spawnRadius = 55.0F; // spawn annulus outer edge
     float minSpawnDistance = 16.0F; // no pop-in closer than this
     float despawnRadius = 78.0F;
-    // TrueCrowd density (2.5.0) is applied live via configure():
-    // Swift raises these near the Night Market (13 / 3.8) so the
-    // market lanes pack shoulder-to-shoulder while side streets
-    // stay sparse. Defaults stay the 2.4.0 baseline.
-    float densityPer100m = 9.0F; // target peds per 100 m of segment
-    float marketDensityBoost = 2.2F;
+    // Density is original TrueCrowd data that is NOT decoded
+    // yet: default 0 keeps spawning disabled (OPEN, translator
+    // rule). The old runtime values (13/100 m x 3.8 market
+    // boost, every segment labelled Market) multiplied to
+    // ~49 peds/100 m on the single Night-Market corridor and
+    // pinned the population at the cap -- the concentration
+    // root cause. marketDensityBoost defaults to 1 (no boost);
+    // kind weights below only distribute a given density.
+    float densityPer100m = 0.0F; // target peds per 100 m of segment
+    float marketDensityBoost = 1.0F;
     int maxSpawnPerStep = 6;   // amortise spawning over frames
     int fullSteerBudget = 40;  // peds with separation steering/step
     std::uint32_t seed = 0x5D1E2401U;
@@ -135,6 +153,11 @@ struct Ped {
     float stateTime = 0.0F;
     float threatCooldown = 0.0F; // panic re-decision timer
     Vec2 fleeDir;
+    // Persistent separation offset from the segment anchor.
+    // The old per-frame push was erased by the next frame's
+    // anchor recompute, so overlapping peds never actually
+    // separated; the offset accumulates and decays instead.
+    Vec2 steerOffset;
 };
 
 struct StepStats {
@@ -187,6 +210,12 @@ class Crowd {
     Config config_;
     std::vector<Segment> segments_;
     std::vector<float> segmentLength_;
+    // Segment-window swap: previous segments + remap pending.
+    // Peds whose piece reappears identically keep walking it
+    // instead of the whole crowd mass-rejoining (convergence
+    // clump) on every 45 m anchor move.
+    std::vector<Segment> previousSegments_;
+    bool remapPending_ = false;
     std::vector<Ped> peds_;
     std::uint32_t rngState_;
     int setCursor_ = 0;

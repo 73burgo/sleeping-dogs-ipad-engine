@@ -58,11 +58,13 @@ int main() {
                             top.speed > params.topSpeed - 3.0f,
                         "settles near top speed");
         passed &= check(top.fovKick > 0.9f, "fov kick at top speed");
+        // Boost has no decoded original field and is disabled
+        // (FINAL RESET): boost input must not raise top speed.
         State boosted;
         in.boost = true;
         const auto rb = drive(boosted, in, 25.0f);
-        passed &= check(rb.speed > top.speed + 3.0f,
-                        "boost raises top speed");
+        passed &= check(rb.speed <= params.topSpeed + 0.5f,
+                        "boost inert without original data");
     }
 
     // Braking: negative throttle stops the car quickly and only then

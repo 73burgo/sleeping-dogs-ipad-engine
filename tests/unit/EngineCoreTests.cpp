@@ -159,7 +159,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "2.8.0", "engine version is 2.8.0");
+    passed &= check(sdie::engineVersion() == "1.0.0", "engine version is 1.0.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -2101,6 +2101,10 @@ int main() {
         Config config;
         config.maxPeds = 500; // must clamp to the iPad hard cap
         config.seed = 42;
+        // Explicit test density: the runtime default is 0
+        // (disabled) until original TrueCrowd data is decoded.
+        config.densityPer100m = 9.0F;
+        config.marketDensityBoost = 2.2F;
         Crowd crowd(config);
         passed &= check(crowd.config().maxPeds == 96,
                         "crowd population hard cap clamps");
@@ -2213,8 +2217,10 @@ int main() {
         passed &= check(crowdStats.active == 0,
                         "crowd despawns outside segment area");
 
-        // C bridge used by Swift.
+        // C bridge used by Swift. Explicit test density: the
+        // runtime default is 0/disabled (translator rule).
         sdie_crowd_reset(7, 32);
+        sdie_crowd_configure(9.0F, 2.2F, 16.0F);
         passed &= check(sdie_crowd_add_segment(-80.0F, 20.0F, 80.0F,
                                                20.0F, 10.0F, 3.0F,
                                                0) == 0,

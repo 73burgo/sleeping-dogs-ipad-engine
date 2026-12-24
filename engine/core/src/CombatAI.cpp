@@ -189,6 +189,21 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
     return result;
 }
 
+bool mayAggro(const Hostility& hostility) {
+    // Both halves are required: mission designation AND a
+    // reason. A civilian (never designated) cannot become
+    // hostile through any caller mistake.
+    return hostility.designatedHostile &&
+           hostility.reason != AggroReason::None;
+}
+
+StepResult stepEnemy(Enemy& enemy, float dt, float distance,
+                     const Hostility& hostility, bool attackSlotFree,
+                     float playerHitDamage, bool countered) {
+    return stepEnemy(enemy, dt, distance, mayAggro(hostility),
+                     attackSlotFree, playerHitDamage, countered);
+}
+
 ShotResult stepWeapon(WeaponState& w, const WeaponParams& p, float dt,
                       bool triggerHeld, bool reloadPressed,
                       float targetDistance, float targetAngleRad,
@@ -311,6 +326,17 @@ extern "C" void sdie_combat_step(const float* in, float dt, float distance,
 
 extern "C" float sdie_combo_damage(int comboIndex) {
     return sdie::combat::comboDamage(comboIndex);
+}
+
+extern "C" int sdie_combat_may_aggro(int designatedHostile,
+                                     int reason) {
+    sdie::combat::Hostility hostility;
+    hostility.designatedHostile = designatedHostile != 0;
+    hostility.reason =
+        reason == 1 ? sdie::combat::AggroReason::MissionScript
+        : reason == 2 ? sdie::combat::AggroReason::MissionObjective
+                      : sdie::combat::AggroReason::None;
+    return sdie::combat::mayAggro(hostility) ? 1 : 0;
 }
 
 extern "C" void sdie_weapon_step(float* state, const float* params,

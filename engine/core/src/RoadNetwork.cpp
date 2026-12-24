@@ -127,7 +127,8 @@ bool parseRoadNetwork(const std::uint8_t* data, std::size_t size,
                     {r.f32(at), r.f32(at + 4), r.f32(at + 8)});
             }
             if (lane.control.size() < 4 || lane.length <= 0.0f ||
-                !std::isfinite(lane.length)) continue;
+                !std::isfinite(lane.length) ||
+                !std::isfinite(speed) || speed < 0.0f) continue;
             bool finite = true;
             lane.bbox[0] = lane.bbox[2] = lane.control.front().x;
             lane.bbox[1] = lane.bbox[3] = lane.control.front().y;
@@ -240,39 +241,75 @@ bool parseRoadNetwork(const std::uint8_t* data, std::size_t size,
 bool sampleLane(const Network& net, int laneId, float distance,
                 Vec3f& pos, float& heading) {
     if (laneId < 0 ||
-        laneId >= static_cast<int>(net.lanes.size())) {
+        laneId >= static_cast<int>(net.lanes.size()) ||
+        !std::isfinite(distance)) {
         return false;
     }
     const Lane& lane = net.lanes[static_cast<std::size_t>(laneId)];
     const int segments =
         static_cast<int>((lane.control.size() + 2) / 3) - 1;
     if (segments < 1) return false;
-    float remaining = std::clamp(distance, 0.0f, lane.length);
-    // Walk Bezier segments with numeric arc length (16 steps each);
-    // lanes near the player only, so this stays cheap.
-    for (int s = 0; s < segments; ++s) {
-        const Vec3f& a = lane.control[static_cast<std::size_t>(3 * s)];
-        const Vec3f& b = lane.control[static_cast<std::size_t>(3 * s + 1)];
-        const Vec3f& c = lane.control[static_cast<std::size_t>(3 * s + 2)];
-        const Vec3f& e = lane.control[static_cast<std::size_t>(3 * s + 3)];
+    // Subdivide once and rescale arc distance to the chunk's
+    // own length field: the chord sum underestimates the true
+    // arc, and closestOnLane already rescales, so spawn
+    // distance and travelled distance must use the same scale
+    // (they diverged before, shifting spawn/headway points).
+    struct SubPoint {
+        Vec3f pos;
+        float chord; // length of the sub-chord ending here
+    };
+    std::vector<SubPoint> points;
+    points.reserve(static_cast<std::size_t>(segments) * 16 + 1);
+    points.push_back({lane.control.front(), 0.0f});
+    float total = 0.0f;
+    for (int seg = 0; seg < segments; ++seg) {
+        const Vec3f& a = lane.control[static_cast<std::size_t>(3 * seg)];
+        const Vec3f& b =
+            lane.control[static_cast<std::size_t>(3 * seg + 1)];
+        const Vec3f& c =
+            lane.control[static_cast<std::size_t>(3 * seg + 2)];
+        const Vec3f& e =
+            lane.control[static_cast<std::size_t>(3 * seg + 3)];
         Vec3f prev = a;
         for (int step = 1; step <= 16; ++step) {
-            const float t = static_cast<float>(step) / 16.0f;
-            const Vec3f p = bezier(a, b, c, e, t);
-            const float segLen = dist3(prev, p);
-            if (remaining <= segLen || (s == segments - 1 && step == 16)) {
-                const float f = segLen > 0.0001f
-                                    ? std::clamp(remaining / segLen, 0.0f, 1.0f)
-                                    : 0.0f;
-                pos = {prev.x + (p.x - prev.x) * f,
-                       prev.y + (p.y - prev.y) * f,
-                       prev.z + (p.z - prev.z) * f};
-                heading = std::atan2(p.x - prev.x, p.y - prev.y);
-                return true;
-            }
-            remaining -= segLen;
+            const Vec3f p = bezier(
+                a, b, c, e, static_cast<float>(step) / 16.0f);
+            const float chord = dist3(prev, p);
+            total += chord;
+            points.push_back({p, chord});
             prev = p;
         }
+    }
+    if (total <= 0.0001f) return false;
+    float remaining = std::clamp(distance, 0.0f, lane.length) /
+                      lane.length * total;
+    for (std::size_t i = 1; i < points.size(); ++i) {
+        const float chord = points[i].chord;
+        if (remaining <= chord || i + 1 == points.size()) {
+            const float f = chord > 0.0001f
+                                ? std::clamp(remaining / chord, 0.0f, 1.0f)
+                                : 0.0f;
+            const Vec3f& prev = points[i - 1].pos;
+            const Vec3f& p = points[i].pos;
+            pos = {prev.x + (p.x - prev.x) * f,
+                   prev.y + (p.y - prev.y) * f,
+                   prev.z + (p.z - prev.z) * f};
+            // Heading from the nearest non-degenerate chord:
+            // atan2(0, 0) = 0 used to snap cars north on
+            // duplicate control points.
+            heading = 0.0f;
+            for (std::size_t j = i; j >= 1; --j) {
+                const float dx = points[j].pos.x - points[j - 1].pos.x;
+                const float dy = points[j].pos.y - points[j - 1].pos.y;
+                if (dx * dx + dy * dy > 1e-8f) {
+                    heading = std::atan2(dx, dy);
+                    break;
+                }
+                if (j == 1) break;
+            }
+            return true;
+        }
+        remaining -= chord;
     }
     pos = lane.control.back();
     heading = 0.0f;
@@ -399,6 +436,17 @@ std::vector<int> lanesNear(const Network& net, float x, float y,
     return out;
 }
 
+bool laneClosest(const Network& net, int laneId, float x, float y,
+                 float& lateralDistance, float& distanceAlong) {
+    if (laneId < 0 ||
+        laneId >= static_cast<int>(net.lanes.size()) ||
+        !std::isfinite(x) || !std::isfinite(y)) {
+        return false;
+    }
+    return closestOnLane(net.lanes[static_cast<std::size_t>(laneId)],
+                         x, y, lateralDistance, distanceAlong);
+}
+
 int pickSuccessor(const Network& net, int laneId, int seed,
                   bool pedestrianOnly) {
     if (laneId < 0 || laneId >= static_cast<int>(net.lanes.size())) {
@@ -407,7 +455,12 @@ int pickSuccessor(const Network& net, int laneId, int seed,
     std::vector<int> options;
     for (int succ : net.lanes[static_cast<std::size_t>(laneId)].successors) {
         const Lane& lane = net.lanes[static_cast<std::size_t>(succ)];
-        if (pedestrianOnly ? lane.pedestrian : !lane.pedestrian) {
+        // Traffic additionally requires a positive speed: an
+        // intersection lane whose derived speed stayed 0 has no
+        // drivable continuation and must end the route here,
+        // not after entering it.
+        if (pedestrianOnly ? lane.pedestrian
+                           : (!lane.pedestrian && lane.speed > 0.0f)) {
             options.push_back(succ);
         }
     }
@@ -424,6 +477,12 @@ namespace {
 sdie::road::Network gNetwork;
 bool gLoaded = false;
 } // namespace
+
+namespace sdie::road {
+const Network* loadedNetwork() {
+    return gLoaded ? &gNetwork : nullptr;
+}
+} // namespace sdie::road
 
 extern "C" int sdie_road_load(const std::uint8_t* chunk,
                               std::size_t size) {

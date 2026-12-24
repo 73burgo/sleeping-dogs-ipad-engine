@@ -112,6 +112,15 @@ std::vector<int> lanesNear(const Network& net, float x, float y,
                            float radius, bool pedestrianOnly,
                            std::size_t maxOut);
 
+// Closest point on one lane's spline to (x, y): lateral
+// distance and arc distance along the lane. False for bad id.
+bool laneClosest(const Network& net, int laneId, float x, float y,
+                 float& lateralDistance, float& distanceAlong);
+
+// Network loaded through the C bridge (nullptr when the
+// RoadNetwork chunk was not extracted: traffic stays inert).
+const Network* loadedNetwork();
+
 // Deterministic successor choice among the original topology
 // edges of the requested class (traffic: non-pedestrian;
 // pedestrian: pedestrian only). -1 when the lane has no such

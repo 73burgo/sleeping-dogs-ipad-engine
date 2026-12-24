@@ -57,10 +57,13 @@ struct Params {
     float steerAttackRate = 5.5f;   // 1/s toward target angle
     float steerReturnRate = 7.5f;   // 1/s back to centre
     float topSpeed = 38.0f;         // m/s forward (~137 km/h)
-    float boostTopSpeed = 46.0f;    // m/s with boost ("Turbo")
+    // Boost ("Turbo") has no decoded original field: the old
+    // +18% was invented and is disabled (FINAL RESET). Boost
+    // input is inert until a real field is identified.
+    float boostTopSpeed = 38.0f;    // == topSpeed, no boost
     float reverseTopSpeed = 9.0f;   // m/s
     float engineAccel = 11.5f;      // m/s^2 at standstill
-    float boostAccelScale = 1.35f;
+    float boostAccelScale = 1.0f;   // inert, see above
     float brakeDecel = 15.0f;       // m/s^2 service brake
     float handbrakeDecel = 8.5f;    // m/s^2 rear-axle only
     float rollingDrag = 0.55f;      // m/s^2 constant
@@ -121,6 +124,12 @@ const HandlingSource& handlingSource(VehicleClass vehicleClass);
 // Formulas are calibrated so the sedan lands on the 2.4.0 feel
 // (grip 9.0, lateral cap 11.0, brake ~15, steer lock 0.62).
 Params paramsForClass(VehicleClass vehicleClass);
+
+// Derive Params from one converted original property set
+// (VehicleData converter, Global.big entry 421). Same formulas
+// as paramsForClass; the class table is only the fallback when
+// entry 421 was not extracted.
+Params paramsForHandling(const HandlingSource& source);
 
 // Map a mesh/vehicle name (LIMO01, CUNGSAU, BLAST, CS750R, ...)
 // to a class, case-insensitive substring match. Unknown names fall

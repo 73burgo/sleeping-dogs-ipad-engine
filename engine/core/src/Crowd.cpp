@@ -151,10 +151,12 @@ Crowd::Crowd(Config config) : config_(config), rngState_(config.seed) {
     config_.despawnRadius = std::max(
         finiteOr(config_.despawnRadius, 78.0F),
         config_.spawnRadius + 5.0F);
+    // Density default 0 = disabled until original TrueCrowd
+    // data is decoded (translator rule, see header).
     config_.densityPer100m =
-        std::clamp(finiteOr(config_.densityPer100m, 9.0F), 0.0F, 30.0F);
+        std::clamp(finiteOr(config_.densityPer100m, 0.0F), 0.0F, 30.0F);
     config_.marketDensityBoost =
-        std::clamp(finiteOr(config_.marketDensityBoost, 2.2F), 1.0F, 6.0F);
+        std::clamp(finiteOr(config_.marketDensityBoost, 1.0F), 1.0F, 6.0F);
     config_.maxSpawnPerStep = std::clamp(config_.maxSpawnPerStep, 1, 24);
     config_.fullSteerBudget =
         std::clamp(config_.fullSteerBudget, 0, config_.maxPeds);
@@ -175,6 +177,8 @@ float Crowd::rand01() {
 void Crowd::clearSegments() {
     segments_.clear();
     segmentLength_.clear();
+    previousSegments_.clear();
+    remapPending_ = false;
     for (Ped& ped : peds_) {
         ped.active = false;
         ped.segment = -1;
@@ -182,22 +186,14 @@ void Crowd::clearSegments() {
 }
 
 void Crowd::beginSegmentReplace() {
+    // Keep the old pieces: lane sampling is deterministic, so
+    // most pieces reappear identically in the new window and
+    // their peds keep walking (remap on the next step) instead
+    // of the whole crowd converging on nearest points.
+    previousSegments_ = segments_;
+    remapPending_ = true;
     segments_.clear();
     segmentLength_.clear();
-    for (Ped& ped : peds_) {
-        if (!ped.active) {
-            continue;
-        }
-        ped.segment = -1;
-        if (ped.state == PedState::Walk ||
-            ped.state == PedState::Idle) {
-            // Rejoin picks the closest replacement segment on the
-            // next step; fleeing peds finish their panic first.
-            ped.state = PedState::Rejoin;
-            ped.stateTime = 0.0F;
-            ped.speed = 0.0F;
-        }
-    }
 }
 
 void Crowd::configure(float densityPer100m, float marketDensityBoost,
@@ -220,6 +216,19 @@ int Crowd::addSegment(const Segment& segment) {
     const float len = dist(segment.a, segment.b);
     if (len < 1.0F) {
         return -1;
+    }
+    // Reject exact duplicates (same or reversed endpoints):
+    // overlapping connector/segment pieces registered twice
+    // double-counted lane length in the density target and
+    // stacked spawns on the same corridor.
+    for (const Segment& existing : segments_) {
+        const bool same = dist(existing.a, segment.a) < 0.05F &&
+                          dist(existing.b, segment.b) < 0.05F;
+        const bool reversed = dist(existing.a, segment.b) < 0.05F &&
+                              dist(existing.b, segment.a) < 0.05F;
+        if (same || reversed) {
+            return -1;
+        }
     }
     Segment copy = segment;
     copy.width =
@@ -254,14 +263,20 @@ int Crowd::targetPopulation(Vec2 playerPos) const {
     float weightedLength = 0.0F;
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         const Segment& seg = segments_[i];
-        // Only the part inside the spawn ring feeds the density
-        // target; a long segment clipping the ring edge must not
-        // count its full length (that pinned the target at the
-        // population cap along every long road).
-        weightedLength +=
+        // Only the spawn ANNULUS feeds the density target: the
+        // part inside minSpawnDistance can never spawn there,
+        // yet it used to inflate the target and concentrate
+        // every spawn in the remaining ring. A long segment
+        // clipping the ring edge likewise counts only its
+        // in-annulus length, never its full length.
+        const float annulus =
             lengthInsideCircle(seg.a, seg.b, playerPos,
-                               config_.spawnRadius) *
-            kindDensity(seg.kind, config_.marketDensityBoost);
+                               config_.spawnRadius) -
+            lengthInsideCircle(seg.a, seg.b, playerPos,
+                               config_.minSpawnDistance);
+        weightedLength += std::max(0.0F, annulus) *
+                          kindDensity(seg.kind,
+                                      config_.marketDensityBoost);
     }
     const float target = weightedLength / 100.0F * config_.densityPer100m;
     return std::clamp(static_cast<int>(std::lround(target)), 0,
@@ -287,9 +302,26 @@ bool Crowd::spawnOne(Vec2 playerPos) {
     float totalWeight = 0.0F;
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         const Segment& seg = segments_[i];
-        weights[i] = lengthInsideCircle(seg.a, seg.b, playerPos,
-                                        config_.spawnRadius) *
-                     kindDensity(seg.kind, config_.marketDensityBoost);
+        const float annulus =
+            lengthInsideCircle(seg.a, seg.b, playerPos,
+                               config_.spawnRadius) -
+            lengthInsideCircle(seg.a, seg.b, playerPos,
+                               config_.minSpawnDistance);
+        // Occupancy penalty: a piece already carrying peds is
+        // less likely to receive the next spawn, so the
+        // population spreads over the resident lanes instead of
+        // stacking on the single heaviest corridor piece.
+        int occupants = 0;
+        for (const Ped& other : peds_) {
+            if (other.active &&
+                other.segment == static_cast<int>(i)) {
+                ++occupants;
+            }
+        }
+        weights[i] = std::max(0.0F, annulus) *
+                     kindDensity(seg.kind,
+                                 config_.marketDensityBoost) /
+                     (1.0F + static_cast<float>(occupants));
         totalWeight += weights[i];
     }
     if (totalWeight <= 0.0F) {
@@ -402,9 +434,18 @@ int Crowd::nextSegment(int current, Vec2 at, Vec2 headingDir) {
                                         : sub(seg.a, seg.b));
         const float straight =
             dir.x * headingDir.x + dir.y * headingDir.y; // -1..1
-        const float score = (straight + 1.4F) * (0.55F + rand01() * 0.7F) *
-                            kindDensity(seg.kind,
-                                        config_.marketDensityBoost);
+        // No U-turn onto the opposing lane at a piece boundary,
+        // and no kind-density funnel: the old score multiplied
+        // by the market boost, so every junction choice drained
+        // the crowd into market pieces (concentration). Choice
+        // is straightness with a deterministic spread only;
+        // original successor topology is OPEN (pieces lose lane
+        // identity, see docs/FINAL-RESET-NPC.md).
+        if (straight < -0.5F) {
+            continue;
+        }
+        const float score =
+            (straight + 1.4F) * (0.55F + rand01() * 0.7F);
         if (score > bestScore) {
             bestScore = score;
             best = static_cast<int>(i);
@@ -444,6 +485,41 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
             ped.threatCooldown =
                 std::max(0.0F, ped.threatCooldown - dt);
         }
+    }
+
+    if (remapPending_) {
+        remapPending_ = false;
+        for (Ped& ped : peds_) {
+            if (!ped.active || ped.segment < 0 ||
+                ped.segment >=
+                    static_cast<int>(previousSegments_.size())) {
+                continue;
+            }
+            const Segment& old =
+                previousSegments_[static_cast<std::size_t>(ped.segment)];
+            int match = -1;
+            for (std::size_t i = 0; i < segments_.size(); ++i) {
+                if (dist(segments_[i].a, old.a) < 0.6F &&
+                    dist(segments_[i].b, old.b) < 0.6F) {
+                    match = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (match >= 0) {
+                // Same original lane piece in the new window:
+                // keep walking it, no rejoin convergence.
+                ped.segment = match;
+            } else {
+                ped.segment = -1;
+                if (ped.state == PedState::Walk ||
+                    ped.state == PedState::Idle) {
+                    ped.state = PedState::Rejoin;
+                    ped.stateTime = 0.0F;
+                    ped.speed = 0.0F;
+                }
+            }
+        }
+        previousSegments_.clear();
     }
 
     despawnFar(playerPos, stats);
@@ -560,7 +636,7 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
         std::vector<std::pair<float, int>> byDistance;
         for (int i = 0; i < static_cast<int>(peds_.size()); ++i) {
             const Ped& ped = peds_[static_cast<std::size_t>(i)];
-            if (ped.active && ped.state == PedState::Walk) {
+            if (ped.active) {
                 const float d = dist(ped.pos, playerPos);
                 if (d < 34.0F) {
                     byDistance.emplace_back(d, i);
@@ -627,6 +703,14 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                     0.0F, 1.0F);
                 const Vec2 point = add(seg.a, scale(ab, t));
                 const float d = dist(ped.pos, point);
+                // Rejoining a directed piece at its very end
+                // despawns the ped a frame later (visible pop);
+                // prefer a piece with room to walk.
+                if (seg.directed &&
+                    t * segmentLength_[i] >
+                        segmentLength_[i] - 1.5F) {
+                    continue;
+                }
                 if (d < bestDist) {
                     bestDist = d;
                     bestSeg = static_cast<int>(i);
@@ -694,10 +778,35 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
             const Vec2 dir = scale(sub(seg.b, seg.a), 1.0F / len);
             const Vec2 walkDir =
                 scale(dir, static_cast<float>(ped.direction));
+            // Follow behaviour (technique): a ped close ahead
+            // in the same flow caps this ped's speed instead of
+            // being walked through -- the old constant speed
+            // funnelled faster peds into slower ones and the
+            // separation push could not undo the overlap.
+            float effectiveSpeed = ped.walkSpeed;
+            for (const Ped& other : peds_) {
+                if (!other.active || &other == &ped ||
+                    other.state != PedState::Walk) {
+                    continue;
+                }
+                const Vec2 delta = sub(other.pos, ped.pos);
+                const float ahead =
+                    delta.x * walkDir.x + delta.y * walkDir.y;
+                const float side =
+                    std::abs(delta.x * walkDir.y -
+                             delta.y * walkDir.x);
+                if (ahead > 0.05F && ahead < 1.1F && side < 0.6F) {
+                    const float factor = std::clamp(
+                        (ahead - 0.45F) / 0.65F, 0.2F, 1.0F);
+                    effectiveSpeed =
+                        std::min(effectiveSpeed,
+                                 ped.walkSpeed * factor);
+                }
+            }
             ped.along += static_cast<float>(ped.direction) *
-                         ped.walkSpeed * dt;
-            ped.speed = ped.walkSpeed;
-            velocity = scale(walkDir, ped.walkSpeed);
+                         effectiveSpeed * dt;
+            ped.speed = effectiveSpeed;
+            velocity = scale(walkDir, effectiveSpeed);
             // Occasional pause, more often in the market.
             const float pauseChance =
                 (seg.kind == SegmentKind::Market ? 0.010F : 0.004F) * dt;
@@ -755,8 +864,9 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                 segmentLength_[static_cast<std::size_t>(ped.segment)];
             const Vec2 curDir = scale(sub(cur.b, cur.a), 1.0F / curLen);
             const Vec2 normal{-curDir.y, curDir.x};
-            ped.pos = add(add(cur.a, scale(curDir, ped.along)),
-                          scale(normal, ped.lateral));
+            ped.pos = add(add(add(cur.a, scale(curDir, ped.along)),
+                              scale(normal, ped.lateral)),
+                          ped.steerOffset);
             ped.z = cur.z;
             break;
         }
@@ -781,7 +891,12 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
         if (steerThisPed) {
             ++steerCursor;
         }
-        if (ped.state == PedState::Walk && steerThisPed) {
+        // Separation applies in every state (fleeing/rejoining
+        // peds used to stack on the same escape line) and
+        // accumulates into steerOffset for anchored walkers.
+        ped.steerOffset =
+            scale(ped.steerOffset, std::max(0.0F, 1.0F - dt * 1.5F));
+        if (steerThisPed) {
             Vec2 push{0.0F, 0.0F};
             for (const Ped& other : peds_) {
                 if (!other.active || &other == &ped) {
@@ -806,7 +921,18 @@ StepStats Crowd::step(float dt, Vec2 playerPos, float playerZ,
                     (playerSpeed > 2.5F ? 1.15F : 0.55F);
                 push = add(push, scale(away, strength));
             }
-            ped.pos = add(ped.pos, scale(push, dt * 3.0F));
+            if (ped.state == PedState::Walk) {
+                ped.steerOffset =
+                    add(ped.steerOffset, scale(push, dt * 3.0F));
+                const float offsetLen = length(ped.steerOffset);
+                if (offsetLen > 1.2F) {
+                    ped.steerOffset =
+                        scale(ped.steerOffset, 1.2F / offsetLen);
+                }
+                ped.pos = add(ped.pos, scale(push, dt * 3.0F));
+            } else {
+                ped.pos = add(ped.pos, scale(push, dt * 3.0F));
+            }
         }
 
         if (length(velocity) > 0.05F) {

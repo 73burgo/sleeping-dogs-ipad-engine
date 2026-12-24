@@ -211,9 +211,18 @@ bool passesFilter(Vec3 normal, ContactFilter filter,
     return true;
 }
 
+// Contacts deeper than this only happen when the capsule centre
+// is already inside a box (spawn/streaming placed it there).
+// Pushing out along the least-overlap axis then teleports the
+// actor metres, possibly through other geometry; the mover
+// ignores such contacts and lets the actor walk out, while
+// spawn-clearance queries (capDeepInside=false) still see them.
+constexpr float kMaxDepenetrationDepth = 2.0F;
+
 Contact deepestContact(const Capsule& capsule, std::span<const Aabb> boxes,
                        std::span<const Triangle> triangles,
-                       const Params& params, ContactFilter filter) noexcept {
+                       const Params& params, ContactFilter filter,
+                       bool capDeepInside = true) noexcept {
     Contact deepest{};
     for (const Aabb& box : boxes) {
         if (!capsuleBoundsOverlap(capsule, box.min, box.max, 0.0F)) {
@@ -221,6 +230,8 @@ Contact deepestContact(const Capsule& capsule, std::span<const Aabb> boxes,
         }
         const Contact contact = capsuleVsAabb(capsule, box);
         if (contact.hit && contact.depth > deepest.depth &&
+            (!capDeepInside ||
+             contact.depth <= kMaxDepenetrationDepth) &&
             passesFilter(contact.normal, filter, params)) {
             deepest = contact;
         }
@@ -252,7 +263,7 @@ Params sanitise(const Params& params) noexcept {
     out.stepHeight = std::max(finiteOr(params.stepHeight, 0.45F), 0.0F);
     out.snapDistance = std::max(finiteOr(params.snapDistance, 0.5F), 0.0F);
     out.maxSlopeCos =
-        clampFloat(finiteOr(params.maxSlopeCos, 0.643F), 0.0F, 1.0F);
+        clampFloat(finiteOr(params.maxSlopeCos, 0.643F), 0.05F, 0.99F);
     out.maxIterations = std::max(1, std::min(params.maxIterations, 16));
     return out;
 }
@@ -375,15 +386,45 @@ Contact capsuleVsAabb(const Capsule& capsule, const Aabb& box) noexcept {
     int axis = 0;
     float overlap = 0.0F;
     float direction = 1.0F;
+    bool haveCandidate = false;
     for (int i = 0; i < 3; ++i) {
         const float pushPositive = boxMax[i] - capMin[i];
         const float pushNegative = capMax[i] - boxMin[i];
-        const float least = std::min(pushPositive, pushNegative);
-        if (i == 0 || least < overlap) {
+        // Vertical exits are special: pushing DOWN through the
+        // floor is never a valid depenetration (it buries the
+        // capsule and hid deep-inside spawns from wall checks,
+        // because the least overlap of a tall building is the
+        // capsule height), and popping UP onto a roof is only
+        // plausible for a shallow step-sized overlap. Head
+        // penetration into a ceiling keeps its small downward
+        // exit via pushNegative when the head is near the
+        // box bottom.
+        float least;
+        float dir;
+        if (i == 1) {
+            if (pushNegative < pushPositive &&
+                pushNegative <= 0.6F) {
+                least = pushNegative;
+                dir = -1.0F;
+            } else if (pushPositive <= 0.6F) {
+                least = pushPositive;
+                dir = 1.0F;
+            } else {
+                continue;
+            }
+        } else {
+            least = std::min(pushPositive, pushNegative);
+            dir = pushPositive <= pushNegative ? 1.0F : -1.0F;
+        }
+        if (!haveCandidate || least < overlap) {
             axis = i;
             overlap = least;
-            direction = pushPositive <= pushNegative ? 1.0F : -1.0F;
+            direction = dir;
+            haveCandidate = true;
         }
+    }
+    if (!haveCandidate) {
+        return contact;
     }
     if (overlap <= kDepthEpsilon) {
         return contact;
@@ -446,7 +487,13 @@ Contact capsuleVsTriangle(const Capsule& capsule,
         normal = scale(normal, -1.0F);
     }
     contact.hit = true;
-    contact.depth = radius;
+    // Penetration along the normal: how far the segment still has
+    // to travel before the capsule surface clears the plane.
+    // The old constant `radius` popped the capsule a full radius
+    // out on a grazing crossing.
+    const float signedDistance =
+        std::fabs(dotV(sub(pair.onSegment, triangle.a), normal));
+    contact.depth = std::max(radius - signedDistance, kDepthEpsilon);
     contact.point = pair.onShape;
     contact.normal = normal;
     return contact;
@@ -457,7 +504,8 @@ Contact deepestWallContact(const Capsule& capsule,
                            std::span<const Triangle> triangles,
                            const Params& params) noexcept {
     return deepestContact(capsule, boxes, triangles, sanitise(params),
-                          ContactFilter::Wall);
+                          ContactFilter::Wall,
+                          /*capDeepInside=*/false);
 }
 
 bool groundHeightInternal(float x, float z, float referenceY,
@@ -575,10 +623,13 @@ Vec3 slideMovement(Vec3 movement, Vec3 normal) noexcept {
     return sub(movement, scale(unit, into));
 }
 
-MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
-                       bool wasGrounded, std::span<const Aabb> boxes,
-                       std::span<const Triangle> triangles,
-                       const Params& params) noexcept {
+MoveResult moveCapsuleImpl(const Capsule& capsule, Vec3 displacement,
+                           bool wasGrounded,
+                           std::span<const Aabb> wallBoxes,
+                           std::span<const Triangle> wallTriangles,
+                           std::span<const Aabb> groundBoxes,
+                           std::span<const Triangle> groundTriangles,
+                           const Params& params) noexcept {
     const Params clean = sanitise(params);
     MoveResult result{};
     result.feet = capsule.feet;
@@ -592,14 +643,28 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
         return result;
     }
 
-    // Substeps of at most radius/2 against tunnelling. The cap bounds
-    // the safe speed: 32 * radius/2 per call (7.2 m/frame at the
-    // default radius, far beyond walk/run/jump speeds).
-    const float distance = lengthV(displacement);
+    // Substeps of at most min(radius/2, 0.15 m) against
+    // tunnelling through thin proxies (railings, stall walls).
+    // The old cap of 32 silently tunnelled on teleport-sized
+    // displacements; now the budget is 512 substeps (76.8 m) and
+    // anything longer is scaled down and flagged truncated
+    // instead of passing through geometry.
+    constexpr int kMaxSubsteps = 512;
+    const float maxSubstep = std::min(0.5F * capsule.radius, 0.15F);
+    float distance = lengthV(displacement);
+    Vec3 totalDisplacement = displacement;
+    if (distance > maxSubstep * static_cast<float>(kMaxSubsteps)) {
+        totalDisplacement = scale(
+            displacement,
+            maxSubstep * static_cast<float>(kMaxSubsteps) / distance);
+        distance = maxSubstep * static_cast<float>(kMaxSubsteps);
+        result.truncated = true;
+    }
     const int substeps = std::max(
-        1, std::min(32, static_cast<int>(std::ceil(
-                            distance / (0.5F * capsule.radius)))));
-    const Vec3 step = scale(displacement, 1.0F / static_cast<float>(substeps));
+        1, std::min(kMaxSubsteps, static_cast<int>(std::ceil(
+                                      distance / maxSubstep))));
+    const Vec3 step =
+        scale(totalDisplacement, 1.0F / static_cast<float>(substeps));
 
     Capsule current = capsule;
     bool grounded = wasGrounded;
@@ -609,19 +674,19 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
         const Vec3 horizontal{step.x, 0.0F, step.z};
         if (lengthSquared(horizontal) > kEpsilon * kEpsilon) {
             const SlideOutcome slid =
-                slideHorizontal(current, horizontal, boxes, triangles, clean);
+                slideHorizontal(current, horizontal, wallBoxes, wallTriangles, clean);
             result.hitWall = result.hitWall || slid.hitWall;
             bool acceptedStep = false;
             const float desired = lengthV(horizontal);
-            if (clean.stepHeight > 0.0F &&
+            if (grounded && clean.stepHeight > 0.0F &&
                 slid.progress < desired - 1.0e-4F) {
                 Capsule lifted = current;
                 lifted.feet.y += clean.stepHeight;
                 const Contact headroom = deepestContact(
-                    lifted, boxes, triangles, clean, ContactFilter::All);
+                    lifted, wallBoxes, wallTriangles, clean, ContactFilter::All);
                 if (!headroom.hit) {
                     const SlideOutcome liftedSlide = slideHorizontal(
-                        lifted, horizontal, boxes, triangles, clean);
+                        lifted, horizontal, wallBoxes, wallTriangles, clean);
                     float groundY = 0.0F;
                     Vec3 groundNormal{0.0F, 1.0F, 0.0F};
                     // Landing query expands AABB footprints by the
@@ -631,8 +696,8 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
                     const bool hasGround = groundHeightInternal(
                         liftedSlide.feet.x, liftedSlide.feet.z,
                         current.feet.y + clean.stepHeight, 0.01F,
-                        clean.stepHeight + clean.snapDistance, boxes,
-                        triangles, clean, capsule.radius,
+                        clean.stepHeight + clean.snapDistance, groundBoxes,
+                        groundTriangles, clean, capsule.radius,
                         current.feet.y + clean.stepHeight + 0.01F, groundY,
                         groundNormal);
                     if (hasGround &&
@@ -642,7 +707,7 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
                         landed.feet = {liftedSlide.feet.x, groundY,
                                        liftedSlide.feet.z};
                         const Contact wall = deepestContact(
-                            landed, boxes, triangles, clean,
+                            landed, wallBoxes, wallTriangles, clean,
                             ContactFilter::Wall);
                         if (!wall.hit) {
                             current.feet = landed.feet;
@@ -672,7 +737,7 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
             grounded = false;
             for (int j = 0; j < clean.maxIterations; ++j) {
                 const Contact ceiling = deepestContact(
-                    current, boxes, triangles, clean, ContactFilter::Ceiling);
+                    current, wallBoxes, wallTriangles, clean, ContactFilter::Ceiling);
                 if (!ceiling.hit) {
                     break;
                 }
@@ -697,7 +762,7 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
             // the street does not snap up onto it.
             const bool hasGround = groundHeightInternal(
                 current.feet.x, current.feet.z, preVerticalY, upTolerance,
-                downTolerance, boxes, triangles, clean, capsule.radius,
+                downTolerance, groundBoxes, groundTriangles, clean, capsule.radius,
                 preVerticalY + 0.02F, groundY, groundNormal);
             if (hasGround &&
                 current.feet.y <= groundY + clean.snapDistance) {
@@ -708,15 +773,38 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
             } else if (hasGround && grounded &&
                        current.feet.y > groundY + clean.snapDistance) {
                 grounded = false; // walked off a drop: start falling
-            } else if (!hasGround && step.y < 0.0F) {
+            } else if (!hasGround && grounded &&
+                       step.y <= 0.0F) {
+                // No walkable surface within snap range below:
+                // airborne, even when this substep had no
+                // vertical displacement yet (gravity starts
+                // next step). Previously grounded stuck true.
                 grounded = false;
             }
         }
 
-        // 4) Final wall depenetration (vertical motion can push the
+        // 4) Ceiling depenetration: horizontal motion into a low
+        // solid (awning, stall roof) must stop the head, not
+        // just push the capsule sideways through it.
+        for (int j = 0; j < clean.maxIterations; ++j) {
+            const Contact ceiling = deepestContact(
+                current, wallBoxes, wallTriangles, clean,
+                ContactFilter::Ceiling);
+            if (!ceiling.hit) {
+                break;
+            }
+            current.feet = add(current.feet,
+                               scale(ceiling.normal, ceiling.depth));
+            result.hitCeiling = true;
+            if (ceiling.normal.y < 0.0F) {
+                grounded = false;
+            }
+        }
+
+        // 5) Final wall depenetration (vertical motion can push the
         // capsule into a slope/wall the horizontal pass cleared).
         for (int j = 0; j < clean.maxIterations; ++j) {
-            const Contact wall = deepestContact(current, boxes, triangles,
+            const Contact wall = deepestContact(current, wallBoxes, wallTriangles,
                                                 clean, ContactFilter::Wall);
             if (!wall.hit) {
                 break;
@@ -739,6 +827,402 @@ MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
         result.groundHeight = current.feet.y;
     }
     return result;
+}
+
+MoveResult moveCapsule(const Capsule& capsule, Vec3 displacement,
+                       bool wasGrounded, std::span<const Aabb> boxes,
+                       std::span<const Triangle> triangles,
+                       const Params& params) noexcept {
+    return moveCapsuleImpl(capsule, displacement, wasGrounded, boxes,
+                           triangles, boxes, triangles, params);
+}
+
+// --- World -----------------------------------------------------
+
+namespace {
+
+constexpr float kGridCell = 4.0F;
+// Shapes spanning at least this in XZ go to the always-checked
+// overflow list instead of exploding the grid (merged-geo shells
+// span whole cells; there are few of them near the player).
+constexpr float kOverflowSpan = 40.0F;
+
+bool finiteShape(const Aabb& box) noexcept {
+    return finiteVec(box.min) && finiteVec(box.max);
+}
+bool finiteShape(const Triangle& tri) noexcept {
+    return finiteVec(tri.a) && finiteVec(tri.b) && finiteVec(tri.c);
+}
+
+} // namespace
+
+void World::setShapes(std::span<const BoxShape> boxes,
+                      std::span<const TriangleShape> triangles) {
+    clear();
+    boxes_.reserve(boxes.size());
+    for (BoxShape shape : boxes) {
+        if (!finiteShape(shape.box) || shape.flags == ShapeNone) {
+            continue;
+        }
+        // Normalise swapped min/max (render conversion flips z).
+        Aabb& b = shape.box;
+        const Vec3 lo{std::min(b.min.x, b.max.x),
+                      std::min(b.min.y, b.max.y),
+                      std::min(b.min.z, b.max.z)};
+        const Vec3 hi{std::max(b.min.x, b.max.x),
+                      std::max(b.min.y, b.max.y),
+                      std::max(b.min.z, b.max.z)};
+        b = {lo, hi};
+        boxes_.push_back(shape);
+    }
+    triangles_.reserve(triangles.size());
+    for (const TriangleShape& shape : triangles) {
+        if (!finiteShape(shape.triangle) ||
+            shape.flags == ShapeNone) {
+            continue;
+        }
+        triangles_.push_back(shape);
+    }
+    boxSeen_.assign(boxes_.size(), 0);
+    triangleSeen_.assign(triangles_.size(), 0);
+    for (std::size_t i = 0; i < boxes_.size(); ++i) {
+        const Aabb& b = boxes_[i].box;
+        if (b.max.x - b.min.x >= kOverflowSpan ||
+            b.max.z - b.min.z >= kOverflowSpan) {
+            overflowBoxes_.push_back(static_cast<std::int32_t>(i));
+            continue;
+        }
+        const auto gx0 = static_cast<int>(std::floor(b.min.x / kGridCell));
+        const auto gx1 = static_cast<int>(std::floor(b.max.x / kGridCell));
+        const auto gz0 = static_cast<int>(std::floor(b.min.z / kGridCell));
+        const auto gz1 = static_cast<int>(std::floor(b.max.z / kGridCell));
+        for (int gx = gx0; gx <= gx1; ++gx) {
+            for (int gz = gz0; gz <= gz1; ++gz) {
+                boxGrid_[(static_cast<std::int64_t>(gx) + 8192) * 16384 +
+                         (gz + 8192)]
+                    .push_back(static_cast<std::int32_t>(i));
+            }
+        }
+    }
+    for (std::size_t i = 0; i < triangles_.size(); ++i) {
+        const Triangle& t = triangles_[i].triangle;
+        const float loX = std::min({t.a.x, t.b.x, t.c.x});
+        const float hiX = std::max({t.a.x, t.b.x, t.c.x});
+        const float loZ = std::min({t.a.z, t.b.z, t.c.z});
+        const float hiZ = std::max({t.a.z, t.b.z, t.c.z});
+        if (hiX - loX >= kOverflowSpan || hiZ - loZ >= kOverflowSpan) {
+            overflowTriangles_.push_back(static_cast<std::int32_t>(i));
+            continue;
+        }
+        const auto gx0 = static_cast<int>(std::floor(loX / kGridCell));
+        const auto gx1 = static_cast<int>(std::floor(hiX / kGridCell));
+        const auto gz0 = static_cast<int>(std::floor(loZ / kGridCell));
+        const auto gz1 = static_cast<int>(std::floor(hiZ / kGridCell));
+        for (int gx = gx0; gx <= gx1; ++gx) {
+            for (int gz = gz0; gz <= gz1; ++gz) {
+                triangleGrid_[(static_cast<std::int64_t>(gx) + 8192) *
+                                  16384 +
+                              (gz + 8192)]
+                    .push_back(static_cast<std::int32_t>(i));
+            }
+        }
+    }
+}
+
+void World::clear() {
+    boxes_.clear();
+    triangles_.clear();
+    boxGrid_.clear();
+    triangleGrid_.clear();
+    overflowBoxes_.clear();
+    overflowTriangles_.clear();
+    boxSeen_.clear();
+    triangleSeen_.clear();
+}
+
+void World::gather(float minX, float minZ, float maxX, float maxZ,
+                   std::vector<BoxShape>& outBoxes,
+                   std::vector<TriangleShape>& outTriangles) const {
+    ++queryStamp_;
+    if (queryStamp_ == 0) { // wrapped: reset stamps
+        std::fill(boxSeen_.begin(), boxSeen_.end(), 0);
+        std::fill(triangleSeen_.begin(), triangleSeen_.end(), 0);
+        queryStamp_ = 1;
+    }
+    const auto gx0 = static_cast<int>(std::floor(
+        clampFloat(minX, -16000.0F, 16000.0F) / kGridCell));
+    const auto gx1 = static_cast<int>(std::floor(
+        clampFloat(maxX, -16000.0F, 16000.0F) / kGridCell));
+    const auto gz0 = static_cast<int>(std::floor(
+        clampFloat(minZ, -16000.0F, 16000.0F) / kGridCell));
+    const auto gz1 = static_cast<int>(std::floor(
+        clampFloat(maxZ, -16000.0F, 16000.0F) / kGridCell));
+    for (int gx = gx0; gx <= gx1; ++gx) {
+        for (int gz = gz0; gz <= gz1; ++gz) {
+            const std::int64_t key =
+                (static_cast<std::int64_t>(gx) + 8192) * 16384 +
+                (gz + 8192);
+            if (const auto it = boxGrid_.find(key);
+                it != boxGrid_.end()) {
+                for (const std::int32_t index : it->second) {
+                    if (boxSeen_[static_cast<std::size_t>(index)] !=
+                        queryStamp_) {
+                        boxSeen_[static_cast<std::size_t>(index)] =
+                            queryStamp_;
+                        outBoxes.push_back(
+                            boxes_[static_cast<std::size_t>(index)]);
+                    }
+                }
+            }
+            if (const auto it = triangleGrid_.find(key);
+                it != triangleGrid_.end()) {
+                for (const std::int32_t index : it->second) {
+                    if (triangleSeen_[static_cast<std::size_t>(index)] !=
+                        queryStamp_) {
+                        triangleSeen_[static_cast<std::size_t>(index)] =
+                            queryStamp_;
+                        outTriangles.push_back(triangles_[
+                            static_cast<std::size_t>(index)]);
+                    }
+                }
+            }
+        }
+    }
+    for (const std::int32_t index : overflowBoxes_) {
+        outBoxes.push_back(boxes_[static_cast<std::size_t>(index)]);
+    }
+    for (const std::int32_t index : overflowTriangles_) {
+        outTriangles.push_back(
+            triangles_[static_cast<std::size_t>(index)]);
+    }
+}
+
+namespace {
+
+void splitRoles(const std::vector<BoxShape>& boxes,
+                const std::vector<TriangleShape>& triangles,
+                std::vector<Aabb>& wallBoxes,
+                std::vector<Triangle>& wallTriangles,
+                std::vector<Aabb>& groundBoxes,
+                std::vector<Triangle>& groundTriangles) {
+    for (const BoxShape& shape : boxes) {
+        if (shape.flags & ShapeSolid) wallBoxes.push_back(shape.box);
+        if (shape.flags & ShapeGround) groundBoxes.push_back(shape.box);
+    }
+    for (const TriangleShape& shape : triangles) {
+        if (shape.flags & ShapeSolid) {
+            wallTriangles.push_back(shape.triangle);
+        }
+        if (shape.flags & ShapeGround) {
+            groundTriangles.push_back(shape.triangle);
+        }
+    }
+}
+
+} // namespace
+
+MoveResult World::moveCapsule(const Capsule& capsule,
+                              Vec3 displacement, bool wasGrounded,
+                              const Params& params) const {
+    const float reach = std::max(capsule.radius, 0.01F) + 0.5F;
+    const float minX = std::min(capsule.feet.x,
+                                capsule.feet.x + displacement.x) - reach;
+    const float maxX = std::max(capsule.feet.x,
+                                capsule.feet.x + displacement.x) + reach;
+    const float minZ = std::min(capsule.feet.z,
+                                capsule.feet.z + displacement.z) - reach;
+    const float maxZ = std::max(capsule.feet.z,
+                                capsule.feet.z + displacement.z) + reach;
+    std::vector<BoxShape> nearBoxes;
+    std::vector<TriangleShape> nearTriangles;
+    gather(minX, minZ, maxX, maxZ, nearBoxes, nearTriangles);
+    std::vector<Aabb> wallBoxes;
+    std::vector<Triangle> wallTriangles;
+    std::vector<Aabb> groundBoxes;
+    std::vector<Triangle> groundTriangles;
+    splitRoles(nearBoxes, nearTriangles, wallBoxes, wallTriangles,
+               groundBoxes, groundTriangles);
+    return moveCapsuleImpl(capsule, displacement, wasGrounded,
+                           wallBoxes, wallTriangles, groundBoxes,
+                           groundTriangles, params);
+}
+
+bool World::groundHeightAt(float x, float z, float referenceY,
+                           float upTolerance, float downTolerance,
+                           const Params& params, float& outHeight,
+                           Vec3& outNormal) const {
+    std::vector<BoxShape> nearBoxes;
+    std::vector<TriangleShape> nearTriangles;
+    gather(x, z, x, z, nearBoxes, nearTriangles);
+    std::vector<Aabb> groundBoxes;
+    std::vector<Triangle> groundTriangles;
+    for (const BoxShape& shape : nearBoxes) {
+        if (shape.flags & ShapeGround) groundBoxes.push_back(shape.box);
+    }
+    for (const TriangleShape& shape : nearTriangles) {
+        if (shape.flags & ShapeGround) {
+            groundTriangles.push_back(shape.triangle);
+        }
+    }
+    return collision::groundHeightAt(x, z, referenceY, upTolerance,
+                                     downTolerance, groundBoxes,
+                                     groundTriangles, params, outHeight,
+                                     outNormal);
+}
+
+Contact World::deepestWallContact(const Capsule& capsule,
+                                  const Params& params) const {
+    const float reach = std::max(capsule.radius, 0.01F) + 0.5F;
+    std::vector<BoxShape> nearBoxes;
+    std::vector<TriangleShape> nearTriangles;
+    gather(capsule.feet.x - reach, capsule.feet.z - reach,
+           capsule.feet.x + reach, capsule.feet.z + reach, nearBoxes,
+           nearTriangles);
+    std::vector<Aabb> wallBoxes;
+    std::vector<Triangle> wallTriangles;
+    for (const BoxShape& shape : nearBoxes) {
+        if (shape.flags & ShapeSolid) wallBoxes.push_back(shape.box);
+    }
+    for (const TriangleShape& shape : nearTriangles) {
+        if (shape.flags & ShapeSolid) {
+            wallTriangles.push_back(shape.triangle);
+        }
+    }
+    return deepestContact(capsule, wallBoxes, wallTriangles,
+                          sanitise(params), ContactFilter::Wall,
+                          /*capDeepInside=*/false);
+}
+
+bool World::depenetrate(Capsule& capsule, const Params& params) const {
+    const Params clean = sanitise(params);
+    bool moved = false;
+    for (int i = 0; i < clean.maxIterations; ++i) {
+        const float reach = std::max(capsule.radius, 0.01F) + 0.5F;
+        std::vector<BoxShape> nearBoxes;
+        std::vector<TriangleShape> nearTriangles;
+        gather(capsule.feet.x - reach, capsule.feet.z - reach,
+               capsule.feet.x + reach, capsule.feet.z + reach,
+               nearBoxes, nearTriangles);
+        std::vector<Aabb> wallBoxes;
+        std::vector<Triangle> wallTriangles;
+        for (const BoxShape& shape : nearBoxes) {
+            if (shape.flags & ShapeSolid) {
+                wallBoxes.push_back(shape.box);
+            }
+        }
+        for (const TriangleShape& shape : nearTriangles) {
+            if (shape.flags & ShapeSolid) {
+                wallTriangles.push_back(shape.triangle);
+            }
+        }
+        const Contact wall = deepestContact(
+            capsule, wallBoxes, wallTriangles, clean,
+            ContactFilter::Wall);
+        if (!wall.hit) {
+            break;
+        }
+        Vec3 flat{wall.normal.x, 0.0F, wall.normal.z};
+        const float flatLength = lengthV(flat);
+        if (flatLength <= kEpsilon) {
+            break;
+        }
+        flat = scale(flat, 1.0F / flatLength);
+        capsule.feet = add(capsule.feet,
+                           scale(flat, wall.depth / flatLength));
+        moved = true;
+    }
+    return moved;
+}
+
+float World::raycast(Vec3 origin, Vec3 direction, float maxDistance,
+                     std::uint32_t flags) const {
+    if (!finiteVec(origin) || !finiteVec(direction) ||
+        !std::isfinite(maxDistance) || maxDistance <= 0.0F) {
+        return -1.0F;
+    }
+    const float dirLength = lengthV(direction);
+    if (dirLength <= kEpsilon) {
+        return -1.0F;
+    }
+    const Vec3 dir = scale(direction, 1.0F / dirLength);
+    const Vec3 end = add(origin, scale(dir, maxDistance));
+    std::vector<BoxShape> nearBoxes;
+    std::vector<TriangleShape> nearTriangles;
+    gather(std::min(origin.x, end.x), std::min(origin.z, end.z),
+           std::max(origin.x, end.x), std::max(origin.z, end.z),
+           nearBoxes, nearTriangles);
+    float best = -1.0F;
+    const auto consider = [&best, maxDistance](float t) {
+        if (t >= 0.0F && t <= maxDistance &&
+            (best < 0.0F || t < best)) {
+            best = t;
+        }
+    };
+    for (const BoxShape& shape : nearBoxes) {
+        if ((shape.flags & flags) == 0) {
+            continue;
+        }
+        // Slab test; origin inside the box reports no hit so a
+        // camera target standing inside a prop AABB does not
+        // collapse the orbit (matches the old Swift sampling).
+        const float o[3] = {origin.x, origin.y, origin.z};
+        const float d[3] = {dir.x, dir.y, dir.z};
+        const float lo[3] = {shape.box.min.x, shape.box.min.y,
+                             shape.box.min.z};
+        const float hi[3] = {shape.box.max.x, shape.box.max.y,
+                             shape.box.max.z};
+        float tMin = 0.0F;
+        float tMax = maxDistance;
+        bool ok = true;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (std::fabs(d[axis]) <= kEpsilon) {
+                if (o[axis] < lo[axis] || o[axis] > hi[axis]) {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            float t0 = (lo[axis] - o[axis]) / d[axis];
+            float t1 = (hi[axis] - o[axis]) / d[axis];
+            if (t0 > t1) std::swap(t0, t1);
+            tMin = std::max(tMin, t0);
+            tMax = std::min(tMax, t1);
+            if (tMin > tMax) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && tMin > kEpsilon) {
+            consider(tMin);
+        }
+    }
+    for (const TriangleShape& shape : nearTriangles) {
+        if ((shape.flags & flags) == 0) {
+            continue;
+        }
+        // Moller-Trumbore, both windings (geo winding varies).
+        const Triangle& tri = shape.triangle;
+        const Vec3 e1 = sub(tri.b, tri.a);
+        const Vec3 e2 = sub(tri.c, tri.a);
+        const Vec3 pvec = crossV(dir, e2);
+        const float det = dotV(e1, pvec);
+        if (std::fabs(det) <= kEpsilon) {
+            continue;
+        }
+        const float invDet = 1.0F / det;
+        const Vec3 tvec = sub(origin, tri.a);
+        const float u = dotV(tvec, pvec) * invDet;
+        if (u < 0.0F || u > 1.0F) {
+            continue;
+        }
+        const Vec3 qvec = crossV(tvec, e1);
+        const float v = dotV(dir, qvec) * invDet;
+        if (v < 0.0F || u + v > 1.0F) {
+            continue;
+        }
+        consider(dotV(e2, qvec) * invDet);
+    }
+    return best;
 }
 
 } // namespace sdie::collision

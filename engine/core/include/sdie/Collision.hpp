@@ -21,6 +21,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <unordered_map>
+#include <vector>
 
 #include "sdie/Math.hpp"
 
@@ -117,8 +119,125 @@ struct MoveResult {
     bool hitWall = false;      // horizontal motion was blocked/slid
     bool hitCeiling = false;   // upward motion was blocked
     bool steppedUp = false;    // a ledge was climbed via step-up
+    // Displacement was longer than the anti-tunnelling substep
+    // budget could cover at <= 0.15 m/substep; the move was scaled
+    // down instead of silently tunnelling. Callers should treat
+    // this as a teleport-sized request and re-issue it in pieces.
+    bool truncated = false;
     Vec3 groundNormal{0.0F, 1.0F, 0.0F};
     float groundHeight = 0.0F; // valid when grounded
+};
+
+// Shape roles. The original placement mixes real walls, ground
+// shells, canopies/signs (never solid, never ground) and the
+// original BLOCKING/COLLISION proxies (solid, staircases also
+// ground). One untyped shape list cannot express that: feeding
+// every triangle to both the wall and the ground query is what
+// let Wei ratchet up awnings into trees. Every shape in a World
+// therefore carries its roles explicitly; the legacy span APIs
+// above treat their shapes as Solid|Ground for compatibility.
+enum ShapeFlags : std::uint32_t {
+    ShapeNone = 0,
+    ShapeSolid = 1U << 0,  // blocks capsules / vehicle footprints
+    ShapeGround = 1U << 1, // can be stood / driven on
+};
+
+struct BoxShape {
+    Aabb box{};
+    std::uint32_t flags = ShapeSolid | ShapeGround;
+};
+
+struct TriangleShape {
+    Triangle triangle{};
+    std::uint32_t flags = ShapeSolid | ShapeGround;
+};
+
+// Persistent collision world: the single shape set every actor
+// (player, NPC, enemy, vehicle, camera) queries, with a uniform
+// 4 m XZ grid broadphase. Rebuilt when streaming changes the
+// resident set, queried per fixed physics step. Before this,
+// Swift kept three parallel grids + a 2D circle resolver with
+// different radii/step/slope constants per actor, while this
+// module's 3D capsule was host-tested but never wired in.
+class World {
+  public:
+    // Replace the whole shape set (streaming rebuild). Non-finite
+    // shapes are dropped; box min/max are normalised.
+    void setShapes(std::span<const BoxShape> boxes,
+                   std::span<const TriangleShape> triangles);
+    void clear();
+    [[nodiscard]] bool empty() const noexcept {
+        return boxes_.empty() && triangles_.empty();
+    }
+    [[nodiscard]] std::size_t boxCount() const noexcept {
+        return boxes_.size();
+    }
+    [[nodiscard]] std::size_t triangleCount() const noexcept {
+        return triangles_.size();
+    }
+    [[nodiscard]] std::span<const BoxShape> boxes() const noexcept {
+        return boxes_;
+    }
+    [[nodiscard]] std::span<const TriangleShape>
+    triangles() const noexcept {
+        return triangles_;
+    }
+
+    // Role-filtered capsule move: walls from ShapeSolid shapes,
+    // ground from ShapeGround shapes only.
+    [[nodiscard]] MoveResult moveCapsule(const Capsule& capsule,
+                                         Vec3 displacement,
+                                         bool wasGrounded,
+                                         const Params& params) const;
+    [[nodiscard]] bool groundHeightAt(float x, float z,
+                                      float referenceY,
+                                      float upTolerance,
+                                      float downTolerance,
+                                      const Params& params,
+                                      float& outHeight,
+                                      Vec3& outNormal) const;
+    // Deepest solid wall contact (uncapped: spawn-inside checks
+    // must see deep penetration the mover refuses to teleport out
+    // of).
+    [[nodiscard]] Contact deepestWallContact(
+        const Capsule& capsule, const Params& params) const;
+    // Push a capsule horizontally out of solid shapes (NPC /
+    // crowd depenetration after steering). Returns true when it
+    // moved. Deep-inside (> 2 m) shapes are ignored, matching the
+    // mover, so a streamed-in building never teleports an actor.
+    bool depenetrate(Capsule& capsule, const Params& params) const;
+    // Exact ray vs. shapes carrying any of `flags` (camera
+    // pull-in). Returns the nearest hit distance <= maxDistance,
+    // or -1. Direction need not be unit; distance is in metres.
+    [[nodiscard]] float raycast(Vec3 origin, Vec3 direction,
+                                float maxDistance,
+                                std::uint32_t flags) const;
+
+    // Broadphase candidates overlapping an XZ region (vehicle
+    // footprint sweep gathers once per move, not per substep).
+    void gatherShapes(float minX, float minZ, float maxX, float maxZ,
+                      std::vector<BoxShape>& outBoxes,
+                      std::vector<TriangleShape>& outTriangles) const {
+        gather(minX, minZ, maxX, maxZ, outBoxes, outTriangles);
+    }
+
+  private:
+    void gather(float minX, float minZ, float maxX, float maxZ,
+                std::vector<BoxShape>& outBoxes,
+                std::vector<TriangleShape>& outTriangles) const;
+
+    std::vector<BoxShape> boxes_;
+    std::vector<TriangleShape> triangles_;
+    std::unordered_map<std::int64_t, std::vector<std::int32_t>>
+        boxGrid_;
+    std::unordered_map<std::int64_t, std::vector<std::int32_t>>
+        triangleGrid_;
+    std::vector<std::int32_t> overflowBoxes_;
+    std::vector<std::int32_t> overflowTriangles_;
+    // Dedupe stamps (mutable: queries are logically const).
+    mutable std::vector<std::uint32_t> boxSeen_;
+    mutable std::vector<std::uint32_t> triangleSeen_;
+    mutable std::uint32_t queryStamp_ = 0;
 };
 
 // Move the capsule by `displacement` (one frame of intended motion,
