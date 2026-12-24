@@ -159,7 +159,7 @@ int main() {
     bool passed = true;
 
     passed &= check(!sdie::engineName().empty(), "engine name is present");
-    passed &= check(sdie::engineVersion() == "2.6.0", "engine version is 2.6.0");
+    passed &= check(sdie::engineVersion() == "2.7.0", "engine version is 2.7.0");
     passed &= check(std::string_view(sdie_engine_name()) == sdie::engineName(), "C bridge returns engine name");
 
     sdie::FrameStats stats;
@@ -287,8 +287,9 @@ int main() {
         tight.maxActiveInstances = 3000;
         const auto capped = sdie::planSceneStreaming(
             city, std::vector<bool>(city.size(), false), 1039, -240, tight);
-        passed &= check(capped.activeScenes == 1 &&
-                        capped.activeInstances == 2508,
+        // Nearest containing scene always activates (ground under
+        // Wei); the instance budget caps every additional scene.
+        passed &= check(capped.activeScenes == 1,
                         "instance budget caps active scenes");
         // Walking Central -> Kennedy Town swaps the active district.
         const auto atCentral = sdie::planSceneStreaming(
@@ -300,6 +301,17 @@ int main() {
         passed &= check(atKennedy.entries[2].lod == sdie::LevelOfDetail::Near &&
                         atKennedy.entries[1].unload,
                         "Kennedy Town loads, Central unloads");
+        // The cell Wei stands in always activates, even if its
+        // instance count alone exceeds the residency budget;
+        // otherwise the ground under him is a streaming hole.
+        const std::vector<sdie::SceneCell> huge = {
+            cell(999, 900, -400, 1200, -100, 200000)};
+        const auto hugePlan = sdie::planSceneStreaming(
+            huge, {false}, 1039, -240);
+        passed &= check(hugePlan.activeScenes == 1 &&
+                        hugePlan.entries[0].lod ==
+                            sdie::LevelOfDetail::Near,
+                        "containing cell activates over instance cap");
         const std::vector<sdie::SceneCell> sentinel = {
             cell(572, -100000, -100000, 100000, 100000, 3)};
         const auto sentinelPlan = sdie::planSceneStreaming(
@@ -492,6 +504,42 @@ int main() {
             "entry plan excludes night/festival variants");
     }
 
+    {
+        // Active-cell entries are never evicted/truncated by the
+        // residency cap: cap bounds prefetch only. A resident
+        // active entry must not appear in unloadEntries.
+        auto catalogScene2 = [](const char* name, int entry,
+                                float x0, float y0, float x1,
+                                float y1, std::uint32_t instances,
+                                std::vector<std::uint32_t> refs) {
+            sdie::CatalogScene scene;
+            scene.name = name; scene.entryIndex = entry;
+            scene.worldBBox = {x0, y0, 0, x1, y1, 150};
+            scene.instanceCount = instances;
+            scene.refModelIds = std::move(refs);
+            return scene;
+        };
+        const std::vector<sdie::CatalogScene> cat = {
+            catalogScene2("NP_NIGHTMARKET_04", 1496, 959, -342,
+                          1170, -127, 2508, {11, 12})};
+        const std::unordered_map<std::uint32_t, int> meshEntry2 = {
+            {11, 1388}, {12, 1164}};
+        sdie::EntryStreamingBudget tiny;
+        tiny.maxResidentEntries = 1;
+        const auto plan = sdie::planEntryStreaming(
+            cat, meshEntry2, {false}, {1496, 1388, 1164},
+            1039, -240, tiny);
+        auto has = [](const std::vector<int>& v, int x) {
+            return std::find(v.begin(), v.end(), x) != v.end();
+        };
+        passed &= check(has(plan.neededEntries, 1496) &&
+                        has(plan.neededEntries, 1388) &&
+                        has(plan.neededEntries, 1164) &&
+                        !has(plan.unloadEntries, 1496) &&
+                        !has(plan.unloadEntries, 1388) &&
+                        !has(plan.unloadEntries, 1164),
+                        "active entries survive residency cap");
+    }
     passed &= check(sdie::classifyGameDataPath("sdhdship.exe") == sdie::GameDataCategory::ExecutableOrLibrary,
                     "game data executable classification");
     passed &= check(sdie::classifyGameDataPath("Game.big") == sdie::GameDataCategory::BigArchive,
@@ -1759,7 +1807,13 @@ int main() {
     {
         using namespace sdie::combat;
         Enemy e;
-        auto r = stepEnemy(e, 0.1F, 8.0F, false, true, 0.0F, false);
+        // Zivilisten-Regel: proximity alone never aggros. Only an
+        // explicit mission/story aggro flag starts a fight.
+        auto r = stepEnemy(e, 0.1F, 1.2F, false, true, 0.0F, false);
+        passed &= check(r.state == EnemyState::Idle && r.advance == 0 &&
+                        r.damageToPlayer == 0,
+                        "combat civilian does not attack on proximity");
+        r = stepEnemy(e, 0.1F, 8.0F, true, true, 0.0F, false);
         passed &= check(r.state == EnemyState::Approach && r.advance > 0,
                         "combat enemy aggros and approaches");
         r = stepEnemy(e, 0.1F, 1.8F, true, true, 0.0F, false);

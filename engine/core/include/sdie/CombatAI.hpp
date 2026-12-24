@@ -56,6 +56,8 @@ float comboDamage(int comboIndex);   // jab..uppercut..side kick
 constexpr float kCounterDamage = 22.0f;
 constexpr float kEnemyStrikeDamage = 9.0f;
 constexpr float kFightDistance = 1.7f;
+// Retained for callers that decide mission aggro by range; the
+// state machine itself never aggros on proximity alone.
 constexpr float kAggroDistance = 11.0f;
 
 } // namespace sdie::combat

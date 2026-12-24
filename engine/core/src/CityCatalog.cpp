@@ -200,20 +200,24 @@ EntryStreamingPlan planEntryStreaming(
     // player. Prefetch cells are not rendered yet; their entries
     // decode ahead so arrival is seamless.
     std::unordered_map<int, float> neededDistance;
-    auto noteEntry = [&](int entry, float distance) {
+    std::unordered_set<int> activeEntries;
+    auto noteEntry = [&](int entry, float distance, bool active) {
         if (entry < 0) return;
         const auto it = neededDistance.find(entry);
         if (it == neededDistance.end() || distance < it->second)
             neededDistance[entry] = distance;
+        if (active) activeEntries.insert(entry);
     };
     for (std::size_t i = 0; i < catalog.size(); ++i) {
         const float distance = distances[i];
         if (distance > budget.evictRadius) continue;
-        noteEntry(catalog[i].entryIndex, distance);
+        const bool active =
+            plan.lod[i] != LevelOfDetail::Culled;
+        noteEntry(catalog[i].entryIndex, distance, active);
         for (std::uint32_t modelId : catalog[i].refModelIds) {
             const auto it = meshEntryById.find(modelId);
             if (it != meshEntryById.end())
-                noteEntry(it->second, distance);
+                noteEntry(it->second, distance, active);
         }
     }
     // Hysteresis: new entries load inside the prefetch radius,
@@ -225,12 +229,25 @@ EntryStreamingPlan planEntryStreaming(
         if (distance <= budget.prefetchRadius ||
             residentEntries.count(entry))
             needed.emplace_back(distance, entry);
-    std::sort(needed.begin(), needed.end());
-    // Residency cap: nearest entries win; the rest stays unloaded
-    // until the player moves closer (instances without a resident
-    // mesh are skipped by the renderer, never a crash).
-    if (static_cast<int>(needed.size()) > budget.maxResidentEntries)
-        needed.resize(static_cast<std::size_t>(budget.maxResidentEntries));
+    // Active-cell entries first (ground/scene Wei stands on),
+    // then nearest prefetch. Load order follows this too, so a
+    // plan never spends its decode slice on far prefetch while
+    // the street under Wei is still missing.
+    std::sort(needed.begin(), needed.end(),
+              [&activeEntries](const auto& a, const auto& b) {
+                  const bool aActive = activeEntries.count(a.second);
+                  const bool bActive = activeEntries.count(b.second);
+                  if (aActive != bActive) return aActive;
+                  return a < b;
+              });
+    // Residency cap bounds prefetch only: truncating an active
+    // entry evicted the scene/meshes under Wei and the drain
+    // loop then reloaded them (hole + thrash). Active entries
+    // always stay needed, even past the cap.
+    const std::size_t cap = std::max<std::size_t>(
+        static_cast<std::size_t>(std::max(budget.maxResidentEntries, 0)),
+        activeEntries.size());
+    if (needed.size() > cap) needed.resize(cap);
     std::unordered_set<int> neededSet;
     for (const auto& [distance, entry] : needed) {
         (void)distance;

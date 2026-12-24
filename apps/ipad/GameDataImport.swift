@@ -525,7 +525,7 @@ final class GameDataImportModel: ObservableObject {
     @Published var loadedFromCache = false
     private var scanWorkTask: Task<ScanOutcome, Never>?
     private var cachedCityStreamer:
-        ((Int, Set<UInt32>) -> StreamedCityEntry?)?
+        ((Int, Set<UInt32>?) -> StreamedCityEntry?)?
     private var cachedCityStreamerKey = ""
     private var lastProgressUpdate = Date.distantPast
     /// Decoded UI textures by name (2.3 UI perf): the loading
@@ -898,7 +898,7 @@ final class GameDataImportModel: ObservableObject {
     /// (1.9.0). Call from a background queue; returns scene data,
     /// the wanted meshes and their diffuse textures for one entry.
     func makeCityStreamer()
-        -> ((Int, Set<UInt32>) -> StreamedCityEntry?)?
+        -> ((Int, Set<UInt32>?) -> StreamedCityEntry?)?
     {
         let catalog = extractionStats.cityCatalog
         guard catalog.isComplete, let rootURL = resolveGameFolderURL()
@@ -912,7 +912,7 @@ final class GameDataImportModel: ObservableObject {
             entriesBySize[entry.decompressedLength, default: []]
                 .append(entry)
         }
-        let streamer: (Int, Set<UInt32>) -> StreamedCityEntry? = {
+        let streamer: (Int, Set<UInt32>?) -> StreamedCityEntry? = {
             entryIndex, wantedMeshIds in
             Self.decodeCityEntry(
                 rootURL: rootURL, catalog: catalog,
@@ -954,7 +954,7 @@ final class GameDataImportModel: ObservableObject {
                let decoded = Self.decodeCityEntry(
                    rootURL: rootURL, catalog: catalog,
                    entriesBySize: entriesBySize, entryIndex: entryIndex,
-                   wantedMeshIds: [])?.textures.first(
+                   wantedMeshIds: nil)?.textures.first(
                        where: { $0.name == name }) {
                 cache.set(name, decoded)
                 return decoded
@@ -967,7 +967,7 @@ final class GameDataImportModel: ObservableObject {
             let decoded = Self.decodeCityEntry(
                 rootURL: rootURL, catalog: catalog,
                 entriesBySize: entriesBySize, entryIndex: entryIndex,
-                wantedMeshIds: [])?.textures.first { $0.name == name }
+                wantedMeshIds: nil)?.textures.first { $0.name == name }
             if let decoded { cache.set(name, decoded) }
             return decoded
         }
@@ -3030,7 +3030,7 @@ final class GameDataImportModel: ObservableObject {
     nonisolated static func decodeCityEntry(
         rootURL: URL, catalog: CityCatalogData,
         entriesBySize: [UInt32: [BixEntryDiagnostic]],
-        entryIndex: Int, wantedMeshIds: Set<UInt32>)
+        entryIndex: Int, wantedMeshIds: Set<UInt32>?)
         -> StreamedCityEntry?
     {
         guard entryIndex >= 0, entryIndex < catalog.gameEntries.count
@@ -3155,11 +3155,15 @@ final class GameDataImportModel: ObservableObject {
             archivePath: catalog.gameBigRelativePath, entry: entry,
             bigLimits: true,
             maxTexturesOverride: isUIArchive ? 256 : 0) else { return nil }
-        let meshes = wantedMeshIds.isEmpty
-            ? extracted.meshes
-            : extracted.meshes.filter {
-                wantedMeshIds.contains($0.resourceId)
-              }
+        // nil = all meshes (UI decoder). An explicit empty set
+        // means scene placement only: the old empty=all rule
+        // made every prefetch entry decode all its meshes and
+        // textures, starving the pool for the street at Wei.
+        let meshes = wantedMeshIds.map { wanted in
+            extracted.meshes.filter {
+                wanted.contains($0.resourceId)
+            }
+        } ?? extracted.meshes
         let diffuseIds = Set(meshes.map { $0.diffuseTextureId })
         // Road/ground materials pick _N/_S slots as "diffuse"
         // (offline census); the real diffuse is the _D sibling
@@ -3187,7 +3191,7 @@ final class GameDataImportModel: ObservableObject {
                 diffuseStems.contains(
                     String(upper.dropLast(2)))
             // UI entries have no meshes; keep their textures too.
-            return (diffuseIds.isEmpty ||
+            return ((diffuseIds.isEmpty && wantedMeshIds == nil) ||
                     diffuseIds.contains(texture.resourceId) ||
                     isDiffuseSibling || isNormalSibling) &&
                 !upper.hasSuffix("_S") && !upper.contains("_S_")

@@ -55,13 +55,18 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
 
     switch (e.state) {
     case EnemyState::Idle:
-        if (aggro || distance < kAggroDistance) {
+        // Proximity alone never aggros: civilians must not attack
+        // Wei for walking past. Only an explicit mission/story
+        // aggro flag (or Wei hitting a designated enemy, handled
+        // above via HitStun) starts a fight.
+        if (aggro) {
             enter(EnemyState::Approach);
             result.advance = 1.0f;
             result.speed = kApproachSpeed;
         }
         break;
     case EnemyState::Approach:
+        if (!aggro) { enter(EnemyState::Idle); break; }
         result.advance = 1.0f;
         result.speed = kApproachSpeed;
         if (distance <= kFightDistance + 0.25f) {
@@ -69,6 +74,7 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
         }
         break;
     case EnemyState::Circle:
+        if (!aggro) { enter(EnemyState::Idle); break; }
         result.strafe = e.strafeDir;
         result.speed = kCircleSpeed;
         if (distance > kFightDistance + 0.9f) {
@@ -116,7 +122,10 @@ StepResult stepEnemy(Enemy& e, float dt, float distance, bool aggro,
         result.advance = -0.7f; // knocked back a step
         result.speed = 1.8f;
         if (e.stateTime >= kHitStunTime) {
-            enter(distance > kFightDistance + 0.9f
+            // Hit without mission aggro: stagger, then stand
+            // down (civilian), never start attacking Wei.
+            enter(!aggro ? EnemyState::Idle
+                  : distance > kFightDistance + 0.9f
                       ? EnemyState::Approach
                       : EnemyState::Circle);
         }

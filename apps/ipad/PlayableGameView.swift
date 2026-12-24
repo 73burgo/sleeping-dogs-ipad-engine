@@ -221,7 +221,7 @@ struct PlayableGameView: UIViewRepresentable {
     var roadChunk: Data? = nil
     var localizedChunks: [String: Data] = [:]
     var catalog = CityCatalogData()
-    var cityStreamer: ((Int, Set<UInt32>) -> StreamedCityEntry?)?
+    var cityStreamer: ((Int, Set<UInt32>?) -> StreamedCityEntry?)?
     let input: PlayableInputModel
 
     func makeCoordinator() -> Coordinator { Coordinator(input: input) }
@@ -270,6 +270,12 @@ struct PlayableGameView: UIViewRepresentable {
         private var metalTextures: [MTLTexture] = []
         private var textureNames: [String] = []
         private var textureScores: [Int] = []
+        /// Resource id per texture slot (0 = procedural/empty).
+        /// A mesh may only use a slot whose id equals its
+        /// diffuseTextureId; index-only trust put procedural
+        /// brick (red) / foreign textures on NPCs when the
+        /// initial pool and streamed slots shifted indices.
+        private var textureResourceIds: [UInt32] = []
         private var proceduralIndices: [String: Int] = [:]
         private var textureKey = ""
         private var realMeshes: [RealMesh] = []
@@ -287,7 +293,7 @@ struct PlayableGameView: UIViewRepresentable {
         // Game.big entries decoded on demand, evicted when far.
         private var catalog = CityCatalogData()
         private var catalogKey = ""
-        private var cityStreamer: ((Int, Set<UInt32>) -> StreamedCityEntry?)?
+        private var cityStreamer: ((Int, Set<UInt32>?) -> StreamedCityEntry?)?
         private var catalogLod: [UInt8] = []
         private var catalogSceneEntries: [Int32] = []
         private var catalogBBoxes: [Float] = []
@@ -298,6 +304,16 @@ struct PlayableGameView: UIViewRepresentable {
         private var catalogMeshEntries: [Int32] = []
         private var residentEntries = Set<Int>()
         private var pendingEntries = Set<Int>()
+        /// Mesh ids already requested per resident entry. An
+        /// entry first loaded for one cell must load again when
+        /// a neighbouring cell needs more of its meshes;
+        /// residency alone used to make those meshes missing
+        /// forever (streaming holes in the ground/geo).
+        private var attemptedWantedByEntry: [Int: Set<UInt32>] = [:]
+        private var failedEntryUntil: [Int: Float] = [:]
+        private var meshEntryByIdUInt: [UInt32: Int] = [:]
+        private var residentMeshKeys = Set<String>()
+        private var lastStaticRebuildAt: Float = -10
         private var streamDrainScheduled = false
         private let streamQueue = DispatchQueue(
             label: "sdie.city-streaming", qos: .utility)
@@ -377,7 +393,21 @@ struct PlayableGameView: UIViewRepresentable {
         }
         private var collisionBoxes: [CollisionBox] = []
         private var groundBoxes: [CollisionBox] = []
-        private var collisionTriangles: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
+        /// Collision triangle with its role: only ground-role
+        /// triangles may lift Wei (canopy/awning/sign triangles
+        /// ratcheted him up into trees), only solid-role
+        /// triangles push him sideways.
+        private struct CollisionTriangle {
+            var a: SIMD3<Float>; var b: SIMD3<Float>
+            var c: SIMD3<Float>
+            var ground: Bool; var solid: Bool
+        }
+        private var collisionTriangles: [CollisionTriangle] = []
+        /// 1 m-grid ground height cache (60 FPS): crowd peds,
+        /// legacy NPCs, cars and Wei query ground every frame;
+        /// each query scans a 4 m triangle-grid cell. Cleared
+        /// whenever collision geometry rebuilds.
+        private var groundHeightCache: [Int: Float] = [:]
         private var triangleGrid: [Int: [Int]] = [:]
         private var boxGrid: [Int: [Int]] = [:]
         private var groundGrid: [Int: [Int]] = [:]
@@ -483,6 +513,10 @@ struct PlayableGameView: UIViewRepresentable {
             var pendingHit: Float = 0
             var pendingCounter = false
             var counterWindow = false
+            /// Explicit mission/story aggro only. Civilians are
+            /// crowd peds, never Enemy instances, and proximity
+            /// must not turn anyone hostile.
+            var aggro = false
         }
         private var enemies: [Enemy] = []
         private var playerHealth: Float = 100
@@ -1569,6 +1603,7 @@ struct PlayableGameView: UIViewRepresentable {
             var uploaded: [MTLTexture] = []
             var uploadedNames: [String] = []
             var uploadedScores: [Int] = []
+            var uploadedIds: [UInt32] = []
             var mipGenTextures: [MTLTexture] = []
             for preview in previews.prefix(576) {
                 if let uploadedTexture = uploadPreviewTexture(preview) {
@@ -1578,6 +1613,7 @@ struct PlayableGameView: UIViewRepresentable {
                     }
                     uploadedNames.append(preview.name.uppercased())
                     uploadedScores.append(preview.validationScore)
+                    uploadedIds.append(preview.resourceId)
                 } else if let placeholder = makeSolidTexture(
                     red: 128, green: 128, blue: 128) {
                     // Placeholder keeps texture indices aligned
@@ -1586,6 +1622,7 @@ struct PlayableGameView: UIViewRepresentable {
                     uploaded.append(placeholder)
                     uploadedNames.append(preview.name.uppercased())
                     uploadedScores.append(0)
+                    uploadedIds.append(0)
                 }
             }
             if uploaded.isEmpty,
@@ -1593,6 +1630,7 @@ struct PlayableGameView: UIViewRepresentable {
                 uploaded = [white]
                 uploadedNames = [""]
                 uploadedScores = [0]
+                uploadedIds = [0]
             }
             // High-quality procedural night-city materials guarantee the
             // start view looks modern even before real textures validate;
@@ -1606,6 +1644,7 @@ struct PlayableGameView: UIViewRepresentable {
                     uploaded.append(texture)
                     uploadedNames.append("PROCEDURAL_" + kind.uppercased())
                     uploadedScores.append(100)
+                    uploadedIds.append(0)
                     // Matching height-derived normal map so
                     // procedural surfaces get real relief until
                     // validated _N textures cover them.
@@ -1615,12 +1654,14 @@ struct PlayableGameView: UIViewRepresentable {
                         uploadedNames.append(
                             "PROCEDURAL_" + kind.uppercased() + "_N")
                         uploadedScores.append(100)
+                        uploadedIds.append(0)
                     }
                 }
             }
             metalTextures = uploaded
             textureNames = uploadedNames
             textureScores = uploadedScores
+            textureResourceIds = uploadedIds
             textureSlotByResourceId = [:]
             for (index, preview) in previews.prefix(576).enumerated()
             where preview.resourceId != 0 && index < uploaded.count {
@@ -1630,6 +1671,15 @@ struct PlayableGameView: UIViewRepresentable {
             }
             streamedTextureSlots = [:]
             freeTextureSlots = []
+            // Streamed texture slots were just wiped; resident
+            // entries must decode again or their meshes keep a
+            // dead diffuse slot forever.
+            attemptedWantedByEntry = [:]
+            if catalogStreamingActive {
+                DispatchQueue.main.async { [weak self] in
+                    self?.replanStreaming(force: true)
+                }
+            }
             normalSlotCache = [:]
             textureLastUsedFrame = [Int](
                 repeating: textureFrameCounter,
@@ -1816,11 +1866,43 @@ struct PlayableGameView: UIViewRepresentable {
               name.contains("SPEC") || name.contains("NORMAL"))
         }
 
-        private func mappedTextureValid(_ index: Int) -> Bool {
-            index >= 0 && index < textureScores.count &&
-                index < textureNames.count &&
-                textureScores[index] >= 65 &&
-                isDiffuseName(textureNames[index])
+        private func mappedTextureValid(
+            _ index: Int, diffuseId: UInt32 = 0) -> Bool
+        {
+            guard index >= 0, index < textureScores.count,
+                  index < textureNames.count,
+                  textureScores[index] >= 65,
+                  isDiffuseName(textureNames[index])
+            else { return false }
+            // Index alone is not identity: pool churn / the
+            // 576-slot initial cap can leave a mesh index
+            // pointing at a procedural or foreign slot (red
+            // brick NPC). The slot must carry this mesh's
+            // diffuse resource id.
+            if diffuseId != 0 {
+                return index < textureResourceIds.count &&
+                    textureResourceIds[index] == diffuseId
+            }
+            return (textureResourceIds.indices.contains(index) &&
+                    textureResourceIds[index] != 0) ||
+                !textureNames[index].hasPrefix("PROCEDURAL_")
+        }
+
+        /// Diffuse slot for a mesh: streamed slot by resource
+        /// id first (textures arriving after the mesh), then
+        /// the extraction-time index if it still matches.
+        private func diffuseSlot(for mesh: RealMesh) -> Int {
+            if mesh.diffuseTextureId != 0,
+               let slot = textureSlotByResourceId[
+                   mesh.diffuseTextureId],
+               mappedTextureValid(slot,
+                                  diffuseId: mesh.diffuseTextureId) {
+                return slot
+            }
+            return mappedTextureValid(
+                mesh.textureIndex,
+                diffuseId: mesh.diffuseTextureId)
+                ? mesh.textureIndex : -1
         }
 
         /// Only validated real _D textures cover the city; otherwise a
@@ -2048,7 +2130,20 @@ struct PlayableGameView: UIViewRepresentable {
             let key = "\(meshes.count)-\(meshes.reduce(0) { $0 + $1.entryIndex + $1.vertexCount })"
             guard key != meshKey else { return }
             meshKey = key
-            realMeshes = meshes
+            // Preserve streamed city meshes: replacing the array
+            // with the extraction set while entries stay
+            // resident left permanent holes in the city.
+            func meshKeyOf(_ mesh: RealMesh) -> String {
+                "\(mesh.archivePath)#\(mesh.entryIndex)#" +
+                "\(mesh.name)#\(mesh.resourceId)"
+            }
+            let newKeys = Set(meshes.map(meshKeyOf))
+            let preserved = realMeshes.filter {
+                $0.archivePath.lowercased().contains("game") &&
+                !newKeys.contains(meshKeyOf($0))
+            }
+            realMeshes = meshes + preserved
+            residentMeshKeys = Set(realMeshes.map(meshKeyOf))
             staticDirty = true
         }
 
@@ -2062,7 +2157,16 @@ struct PlayableGameView: UIViewRepresentable {
             scene = scenes.first { $0.entryIndex == 1496 }
                 ?? scenes.max { $0.instances.count < $1.instances.count }
             geoScene = scenes.first { $0.entryIndex == 2033 }
-            allScenes = scenes.filter { $0.worldBBox.count == 6 }
+            let extractedScenes = scenes.filter {
+                $0.worldBBox.count == 6
+            }
+            let extractedKeys = Set(extractedScenes.map {
+                "\($0.entryIndex)#\($0.name)"
+            })
+            allScenes = extractedScenes + allScenes.filter {
+                !extractedKeys.contains(
+                    "\($0.entryIndex)#\($0.name)")
+            }
             sceneLod = [UInt8](repeating: 3, count: allScenes.count)
             residentEntries = Set(allScenes.map { $0.entryIndex })
             for mesh in realMeshes
@@ -2098,7 +2202,7 @@ struct PlayableGameView: UIViewRepresentable {
         /// planner arrays are built once; replans marshal pointers.
         func setCatalog(
             _ newCatalog: CityCatalogData,
-            streamer: ((Int, Set<UInt32>) -> StreamedCityEntry?)?)
+            streamer: ((Int, Set<UInt32>?) -> StreamedCityEntry?)?)
         {
             let key = "\(newCatalog.scenes.count)#\(newCatalog.meshEntryById.count)#\(newCatalog.gameBigRelativePath)#\(streamer != nil)"
             guard key != catalogKey else { return }
@@ -2132,6 +2236,9 @@ struct PlayableGameView: UIViewRepresentable {
             }.sorted { $0.0 < $1.0 }
             catalogMeshIds = meshPairs.map { $0.0 }
             catalogMeshEntries = meshPairs.map { $0.1 }
+            meshEntryByIdUInt = Dictionary(
+                meshPairs.map { ($0.0, Int($0.1)) },
+                uniquingKeysWith: { first, _ in first })
             lastPlanGamePos = SIMD2(1e9, 1e9)
             if sceneActive { replanStreaming(force: true) }
         }
@@ -2221,39 +2328,73 @@ struct PlayableGameView: UIViewRepresentable {
                 evictEntry(Int(unloadBuffer[index]))
             }
             guard let streamer = cityStreamer else { return }
-            for index in 0..<Int(loadCount) {
-                let entryIndex = Int(loadBuffer[index])
-                guard !residentEntries.contains(entryIndex),
-                      !pendingEntries.contains(entryIndex) else { continue }
+            // Wanted meshes per entry in ONE pass over active
+            // cells (was: full catalog scan per load entry on
+            // the main thread, 44x per plan).
+            var wantedByEntry: [Int: Set<UInt32>] = [:]
+            for (index, scene) in catalog.scenes.enumerated()
+            where catalogLod[index] < 3 {
+                if wantedByEntry[scene.entryIndex] == nil {
+                    wantedByEntry[scene.entryIndex] = []
+                }
+                for refId in scene.refModelIds {
+                    if let entry = meshEntryByIdUInt[refId] {
+                        wantedByEntry[entry, default: []]
+                            .insert(refId)
+                    }
+                }
+            }
+            var queued = 0
+            func queueEntry(_ entryIndex: Int) {
+                guard queued < 44,
+                      !pendingEntries.contains(entryIndex),
+                      elapsed >= (failedEntryUntil[entryIndex] ?? 0)
+                else { return }
+                let wanted = wantedByEntry[entryIndex] ?? []
+                // Resident entries reload only for meshes not
+                // yet attempted (neighbouring cell needs more
+                // of this entry, or textures were wiped).
+                if residentEntries.contains(entryIndex),
+                   wanted.isSubset(
+                       of: attemptedWantedByEntry[entryIndex]
+                           ?? []) {
+                    return
+                }
+                queued += 1
                 pendingEntries.insert(entryIndex)
-                let wanted = wantedMeshIds(
-                    forEntry: entryIndex, gamePos: gamePos)
                 streamQueue.async { [weak self] in
                     let streamed = streamer(entryIndex, wanted)
                     DispatchQueue.main.async {
                         guard let self else { return }
                         self.pendingEntries.remove(entryIndex)
                         if let streamed {
-                            self.mergeStreamedEntry(streamed)
-                            // Drain loop (2.7): one plan loads at
-                            // most 44 of 203-280 needed entries
-                            // and replans only after 25 m of
-                            // movement, so standing still never
-                            // finished streaming (holes/flat
-                            // floor). Keep planning until a plan
-                            // queues nothing new.
-                            if self.pendingEntries.isEmpty
-                                && !self.streamDrainScheduled {
-                                self.streamDrainScheduled = true
-                                DispatchQueue.main.asyncAfter(
-                                    deadline: .now() + 0.4) {
-                                    self.streamDrainScheduled = false
-                                    self.replanStreaming(force: true)
-                                }
+                            self.mergeStreamedEntry(
+                                streamed, wanted: wanted)
+                        } else {
+                            // Decode failure must not stall the
+                            // drain loop or retry every plan.
+                            self.failedEntryUntil[entryIndex] =
+                                self.elapsed + 30
+                        }
+                        if self.pendingEntries.isEmpty
+                            && !self.streamDrainScheduled {
+                            self.streamDrainScheduled = true
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.4) {
+                                self.streamDrainScheduled = false
+                                self.replanStreaming(force: true)
                             }
                         }
                     }
                 }
+            }
+            for index in 0..<Int(loadCount) {
+                queueEntry(Int(loadBuffer[index]))
+            }
+            // Active entries the planner already considers
+            // resident but that owe meshes/textures.
+            for entryIndex in wantedByEntry.keys.sorted() {
+                queueEntry(entryIndex)
             }
         }
 
@@ -2266,26 +2407,6 @@ struct PlayableGameView: UIViewRepresentable {
             let dy = max(scene.worldBBox[1] - gamePos.y, 0,
                          gamePos.y - scene.worldBBox[4])
             return sqrt(dx * dx + dy * dy)
-        }
-
-        /// Mesh ids the prefetch/active cells need from one entry.
-        private func wantedMeshIds(
-            forEntry entryIndex: Int, gamePos: SIMD2<Float>) -> Set<UInt32>
-        {
-            var wanted = Set<UInt32>()
-            for (index, scene) in catalog.scenes.enumerated() {
-                // Active cells only (2.7): 470 m prefetch offered
-                // 895-1680 diffuse textures to a ~506-slot pool
-                // first-come, starving near facades (Central
-                // 13% valid diffuse tris within 35 m offline).
-                guard catalogLod[index] < 3
-                else { continue }
-                for refId in scene.refModelIds
-                where catalog.meshEntryById[String(refId)] == entryIndex {
-                    wanted.insert(refId)
-                }
-            }
-            return wanted
         }
 
         private func syncSceneLodFromCatalog() {
@@ -2305,8 +2426,14 @@ struct PlayableGameView: UIViewRepresentable {
 
         /// Merges one decoded entry: textures into the slot pool,
         /// meshes/scenes into residency. Main thread only.
-        private func mergeStreamedEntry(_ streamed: StreamedCityEntry) {
+        private func mergeStreamedEntry(
+            _ streamed: StreamedCityEntry,
+            wanted: Set<UInt32> = [])
+        {
             residentEntries.insert(streamed.entryIndex)
+            attemptedWantedByEntry[streamed.entryIndex] =
+                (attemptedWantedByEntry[streamed.entryIndex]
+                    ?? []).union(wanted)
             // Diffuse first, _N siblings last: under pool
             // pressure a missing normal map is invisible, a
             // missing diffuse is a grey slab.
@@ -2326,26 +2453,19 @@ struct PlayableGameView: UIViewRepresentable {
                         texture.resourceId, streamed.entryIndex)
                 }
             }
-            var knownMeshes = Set(realMeshes.map {
-                "\($0.archivePath)#\($0.entryIndex)#\($0.name)#\($0.resourceId)"
-            })
             for var mesh in streamed.meshes {
                 let key = "\(mesh.archivePath)#\(mesh.entryIndex)#\(mesh.name)#\(mesh.resourceId)"
-                guard knownMeshes.insert(key).inserted else { continue }
+                guard residentMeshKeys.insert(key).inserted
+                else { continue }
                 mesh.paletteBoneNames = []
                 mesh.skinData = Data()
                 mesh.textureIndex =
                     textureSlotByResourceId[mesh.diffuseTextureId] ?? -1
                 realMeshes.append(mesh)
             }
-            // Meshes whose diffuse texture just arrived.
-            for index in realMeshes.indices
-            where realMeshes[index].textureIndex < 0 {
-                if let slot = textureSlotByResourceId[
-                    realMeshes[index].diffuseTextureId] {
-                    realMeshes[index].textureIndex = slot
-                }
-            }
+            // Meshes whose diffuse just arrived resolve it via
+            // diffuseSlot(for:) at material time; no O(n) scan
+            // over all resident meshes per merged entry.
             for scene in streamed.scenes
             where !allScenes.contains(where: {
                 $0.entryIndex == scene.entryIndex && $0.name == scene.name
@@ -2363,7 +2483,17 @@ struct PlayableGameView: UIViewRepresentable {
             guard residentEntries.contains(entryIndex),
                   !pendingEntries.contains(entryIndex) else { return }
             residentEntries.remove(entryIndex)
+            attemptedWantedByEntry.removeValue(forKey: entryIndex)
             allScenes.removeAll { $0.entryIndex == entryIndex }
+            let removedMeshes = realMeshes.filter {
+                $0.entryIndex == entryIndex &&
+                $0.archivePath.lowercased().contains("game")
+            }
+            for mesh in removedMeshes {
+                residentMeshKeys.remove(
+                    "\(mesh.archivePath)#\(mesh.entryIndex)#" +
+                    "\(mesh.name)#\(mesh.resourceId)")
+            }
             realMeshes.removeAll {
                 $0.entryIndex == entryIndex &&
                 $0.archivePath.lowercased().contains("game")
@@ -2378,6 +2508,9 @@ struct PlayableGameView: UIViewRepresentable {
                     metalTextures[slot] = placeholder
                     textureNames[slot] = ""
                     textureScores[slot] = 0
+                    if slot < textureResourceIds.count {
+                        textureResourceIds[slot] = 0
+                    }
                 }
                 textureSlotByResourceId.removeValue(forKey: info.resourceId)
                 streamedTextureSlots.removeValue(forKey: slot)
@@ -2430,10 +2563,11 @@ struct PlayableGameView: UIViewRepresentable {
             textureSlotByResourceId.removeValue(
                 forKey: info.resourceId)
             streamedTextureSlots.removeValue(forKey: slot)
-            for index in realMeshes.indices
-            where realMeshes[index].textureIndex == slot {
-                realMeshes[index].textureIndex = -1
-            }
+            // diffuseSlot(for:) validates by resource id, so
+            // meshes pointing at this recycled slot fall back
+            // safely without an O(n) scan here.
+            attemptedWantedByEntry.removeValue(
+                forKey: info.entryIndex)
             // Re-queue the entry (meshes/scenes stay; merge
             // deduplicates them) so its textures return.
             if residentEntries.contains(info.entryIndex),
@@ -2470,6 +2604,9 @@ struct PlayableGameView: UIViewRepresentable {
                 metalTextures[slot] = uploaded.texture
                 textureNames[slot] = preview.name.uppercased()
                 textureScores[slot] = preview.validationScore
+                if slot < textureResourceIds.count {
+                    textureResourceIds[slot] = preview.resourceId
+                }
                 if slot < textureLastUsedFrame.count {
                     textureLastUsedFrame[slot] =
                         textureFrameCounter
@@ -2487,6 +2624,7 @@ struct PlayableGameView: UIViewRepresentable {
                 metalTextures.append(uploaded.texture)
                 textureNames.append(preview.name.uppercased())
                 textureScores.append(preview.validationScore)
+                textureResourceIds.append(preview.resourceId)
                 textureLastUsedFrame.append(textureFrameCounter)
                 return metalTextures.count - 1
             }
@@ -2525,8 +2663,11 @@ struct PlayableGameView: UIViewRepresentable {
                     ["RDS_ASPHALT001_D", "SWK_MARKETROAD001_D",
                      "TRN_STREETGRND003_D", "ASPHALTROUGH002_D"],
                     procedural: "asphalt")
+                // Top at groundY-0.06: plugs streaming holes at
+                // street level (was -0.35, Wei floated over a
+                // pit) while staying below real geo.
                 let floorCenter = SIMD3(
-                    (player.x / 20).rounded() * 20, groundY - 0.60,
+                    (player.x / 20).rounded() * 20, groundY - 0.31,
                     (player.z / 20).rounded() * 20)
                 return [Box(center: floorCenter,
                             size: SIMD3(220, 0.5, 220), texture: roadTex,
@@ -2848,10 +2989,10 @@ struct PlayableGameView: UIViewRepresentable {
         private func rebuildCollisionGrids() {
             triangleGrid = [:]; boxGrid = [:]; groundGrid = [:]
             for (index, tri) in collisionTriangles.enumerated() {
-                let loX = min(tri.0.x, tri.1.x, tri.2.x)
-                let hiX = max(tri.0.x, tri.1.x, tri.2.x)
-                let loZ = min(tri.0.z, tri.1.z, tri.2.z)
-                let hiZ = max(tri.0.z, tri.1.z, tri.2.z)
+                let loX = min(tri.a.x, tri.b.x, tri.c.x)
+                let hiX = max(tri.a.x, tri.b.x, tri.c.x)
+                let loZ = min(tri.a.z, tri.b.z, tri.c.z)
+                let hiZ = max(tri.a.z, tri.b.z, tri.c.z)
                 guard hiX - loX < 40, hiZ - loZ < 40 else { continue }
                 for gx in Int(floor(loX / 4))...Int(floor(hiX / 4)) {
                     for gz in Int(floor(loZ / 4))...Int(floor(hiZ / 4)) {
@@ -2884,14 +3025,21 @@ struct PlayableGameView: UIViewRepresentable {
         private func groundHeightAt(x: Float, z: Float,
                                     referenceY: Float) -> Float? {
             guard sceneActive else { return 0 }
-            // 2.2.0: reference is clamped to the last known
-            // ground so a frame that already sank below the
-            // floor still finds it (old +0.55 window rejected
-            // the real floor once Wei was inside it).
-            let reference = max(referenceY, lastGroundY - 0.35)
+            let cacheKey = ((Int(floor(x)) + 8192) * 16384 +
+                            (Int(floor(z)) + 8192)) * 128 +
+                min(127, max(0, Int((referenceY + 32) * 2)))
+            if let cached = groundHeightCache[cacheKey] {
+                return cached
+            }
+            // Step-up is 0.45 m from the feet, never a ratchet:
+            // the old reference=max(feet,lastGround-0.35) with a
+            // +0.9 window over ANY flat triangle let Wei climb
+            // awning/canopy triangles frame by frame into trees.
+            // Only ground-role triangles/boxes lift him now.
+            let reference = referenceY
             var best: Float?
             func consider(_ y: Float) {
-                if y <= reference + 0.9 && y >= reference - 4.5 {
+                if y <= reference + 0.45 && y >= reference - 4.5 {
                     if best == nil || y > best! { best = y }
                 }
             }
@@ -2904,7 +3052,8 @@ struct PlayableGameView: UIViewRepresentable {
             }
             for index in triangleGrid[gridKey(x, z)] ?? [] {
                 let tri = collisionTriangles[index]
-                let a = tri.0, b = tri.1, c = tri.2
+                guard tri.ground else { continue }
+                let a = tri.a, b = tri.b, c = tri.c
                 // Only mostly-flat triangles are floors/ramps.
                 let normal = simd_cross(b - a, c - a)
                 let length = simd_length(normal)
@@ -2921,6 +3070,12 @@ struct PlayableGameView: UIViewRepresentable {
                 if w0 >= -0.001 && w1 >= -0.001 && w2 >= -0.001 {
                     consider(w0 * a.y + w1 * b.y + w2 * c.y)
                 }
+            }
+            if let best {
+                if groundHeightCache.count > 4096 {
+                    groundHeightCache = [:]
+                }
+                groundHeightCache[cacheKey] = best
             }
             return best
         }
@@ -2961,26 +3116,42 @@ struct PlayableGameView: UIViewRepresentable {
                             (pos.z - box.min.y, pos.x, box.min.y - radius),
                             (box.max.y - pos.z, pos.x, box.max.y + radius)]
                         let exit = exits.min { $0.0 < $1.0 }!
+                        // Streaming/spawn can place a huge
+                        // building AABB over Wei; teleporting
+                        // him to its nearest face (metres away,
+                        // possibly into a tree/wall) is worse
+                        // than letting him walk out.
+                        if exit.0 > 2.0 { continue }
                         pos.x = exit.1; pos.z = exit.2
                     }
                     moved = true
                 }
                 for index in triangleGrid[gridKey(pos.x, pos.z)] ?? [] {
                     let tri = collisionTriangles[index]
-                    let minY = min(tri.0.y, tri.1.y, tri.2.y)
-                    let maxY = max(tri.0.y, tri.1.y, tri.2.y)
+                    guard tri.solid else { continue }
+                    // Wide steep panels are canopy/awning/
+                    // facade sheets; their AABB (if solid)
+                    // already blocks. Narrow triangles are
+                    // trunks, counters, railings.
+                    let spanX = max(tri.a.x, tri.b.x, tri.c.x) -
+                        min(tri.a.x, tri.b.x, tri.c.x)
+                    let spanZ = max(tri.a.z, tri.b.z, tri.c.z) -
+                        min(tri.a.z, tri.b.z, tri.c.z)
+                    if spanX > 2.5 && spanZ > 2.5 { continue }
+                    let minY = min(tri.a.y, tri.b.y, tri.c.y)
+                    let maxY = max(tri.a.y, tri.b.y, tri.c.y)
                     if maxY <= pos.y + 0.5 || minY >= pos.y + 1.7 {
                         continue
                     }
-                    let normal = simd_cross(tri.1 - tri.0, tri.2 - tri.0)
+                    let normal = simd_cross(tri.b - tri.a, tri.c - tri.a)
                     let length = simd_length(normal)
                     guard length > 0.0001,
                           abs(normal.y) / length <= 0.55 else { continue }
                     // Closest point on the XZ-projected triangle.
                     let p = SIMD2(pos.x, pos.z)
-                    let a = SIMD2(tri.0.x, tri.0.z)
-                    let b = SIMD2(tri.1.x, tri.1.z)
-                    let c = SIMD2(tri.2.x, tri.2.z)
+                    let a = SIMD2(tri.a.x, tri.a.z)
+                    let b = SIMD2(tri.b.x, tri.b.z)
+                    let c = SIMD2(tri.c.x, tri.c.z)
                     func closestOnSegment(
                         _ p: SIMD2<Float>, _ a: SIMD2<Float>,
                         _ b: SIMD2<Float>) -> SIMD2<Float> {
@@ -3307,6 +3478,7 @@ struct PlayableGameView: UIViewRepresentable {
                 fightRewarded = false
                 collisionBoxes = []; groundBoxes = []
                 collisionTriangles = []
+                instanceDraws = []
                 rebuildCollisionGrids()
                 velocityY = 0
                 moveVelocity = SIMD2(0, 0)
@@ -3680,21 +3852,14 @@ struct PlayableGameView: UIViewRepresentable {
                 }
             }
 
-            // Enemy combat update (2.1.0).
-            if enemies.isEmpty && sceneActive {
-                let offsets: [SIMD3<Float>] = [
-                    SIMD3(2.5, 0, -7), SIMD3(-2.5, 0, -11),
-                    SIMD3(4.5, 0, -15)]
-                enemies = offsets.map { offset in
-                    var enemy = Enemy()
-                    enemy.pos = player + offset
-                    enemy.pos.y = groundHeightAt(
-                        x: enemy.pos.x, z: enemy.pos.z,
-                        referenceY: player.y) ?? player.y
-                    enemy.state[4] = offset.x >= 0 ? 1 : -1
-                    return enemy
-                }
-            }
+            // Enemy combat update: enemies exist only when an
+            // explicit mission/story trigger creates them with
+            // aggro=true. The old unconditional spawn of three
+            // AM bodies near Wei + distance aggro made random
+            // civilians attack him in free roam. No mission
+            // fight trigger is integrated yet (honest gap, no
+            // invented encounter), so free roam stays peaceful
+            // and crowd peds flee from Wei's swings instead.
             var anyTelegraph = false
             var attackerActive = enemies.contains {
                 $0.state[1] == 3 || $0.state[1] == 4
@@ -3711,7 +3876,7 @@ struct PlayableGameView: UIViewRepresentable {
                     out.withUnsafeMutableBufferPointer { outPtr in
                         sdieCombatStep(
                             inPtr.baseAddress, dt, dist,
-                            dist < 11 ? 1 : 0, slotFree ? 1 : 0,
+                            enemy.aggro ? 1 : 0, slotFree ? 1 : 0,
                             enemy.pendingHit,
                             enemy.pendingCounter ? 1 : 0,
                             outPtr.baseAddress)
@@ -4052,14 +4217,23 @@ struct PlayableGameView: UIViewRepresentable {
             // kerbs and stall floors).
             let floorY: Float
             if sceneActive {
-                var sampled: Float?
-                for offset in [SIMD2<Float>(0, 0), SIMD2(0.3, 0),
-                               SIMD2(-0.3, 0), SIMD2(0, 0.3),
-                               SIMD2(0, -0.3)] {
-                    if let y = groundHeightAt(
-                        x: player.x + offset.x, z: player.z + offset.y,
-                        referenceY: player.y) {
-                        sampled = max(sampled ?? y, y)
+                // Centre sample first: max-of-5 samples lifted
+                // Wei onto kerbs/canopy edges beside his feet
+                // before he stepped there. Offsets only fill a
+                // centre hole (edge of a geo triangle).
+                var sampled = groundHeightAt(
+                    x: player.x, z: player.z,
+                    referenceY: player.y)
+                if sampled == nil {
+                    for offset in [SIMD2<Float>(0.3, 0),
+                                   SIMD2(-0.3, 0), SIMD2(0, 0.3),
+                                   SIMD2(0, -0.3)] {
+                        if let y = groundHeightAt(
+                            x: player.x + offset.x,
+                            z: player.z + offset.y,
+                            referenceY: player.y) {
+                            sampled = max(sampled ?? y, y)
+                        }
                     }
                 }
                 floorY = sampled ?? max(groundY, lastGroundY - 0.5)
@@ -4067,7 +4241,7 @@ struct PlayableGameView: UIViewRepresentable {
                 floorY = 0
             }
             if grounded && velocityY <= 0 &&
-                floorY > player.y - 1.25 && floorY < player.y + 0.95 {
+                floorY > player.y - 1.25 && floorY < player.y + 0.5 {
                 player.y = floorY
                 velocityY = 0
             }
@@ -4153,11 +4327,9 @@ struct PlayableGameView: UIViewRepresentable {
                     _ = doorDistance
                     doorOpen.toggle()
                     input.infoText = doorOpen ? "Tür geöffnet." : "Tür geschlossen."
-                } else {
-                    input.infoText =
-                        "Position \(String(format: "%.1f, %.1f", player.x, player.z)) · " +
-                        "\(metalTextures.count) real textures in Metal · chunk/model info in Game Data report."
                 }
+                // No debug position/texture text in the HUD;
+                // diagnostics live only in the dev menu.
             }
             wasInteractPressed = interact
             doorAngle += ((doorOpen ? Float.pi / 2 : 0) - doorAngle) * min(1, dt * 6)
@@ -4256,7 +4428,7 @@ struct PlayableGameView: UIViewRepresentable {
             // and never cleared, so a permanent text box sat on
             // the HUD like a debug overlay. Debug data itself
             // (FPS/streaming) only ever goes to sceneMeshNames,
-            // which ContentView shows behind its Diagnose toggle.
+            // which ContentView shows only in the dev menu.
             if input.infoText != lastInfoText {
                 lastInfoText = input.infoText
                 infoTextSince = elapsed
@@ -4344,7 +4516,8 @@ struct PlayableGameView: UIViewRepresentable {
                 decodedFloatsCache = [:]
                 decodedFloatsKey = meshKey
             }
-            let key = "\(mesh.archivePath)#\(mesh.entryIndex)#\(mesh.name)"
+            let key = "\(mesh.archivePath)#\(mesh.entryIndex)#" +
+                "\(mesh.name)#\(mesh.resourceId)#\(mesh.vertexCount)"
             if let cached = decodedFloatsCache[key] { return cached }
             var floats = [Float](repeating: 0,
                                   count: mesh.vertexData.count / 4)
@@ -4698,11 +4871,10 @@ struct PlayableGameView: UIViewRepresentable {
                              groundOffset: frameCenter.y *
                                  frameScale)
                 for part in vehiclePartsCache {
-                    let slotName = part.textureIndex >= 0 &&
-                        part.textureIndex < textureNames.count
-                        ? textureNames[part.textureIndex] : ""
-                    let mapped = mappedTextureValid(
-                        part.textureIndex)
+                    let partSlot = diffuseSlot(for: part)
+                    let slotName = partSlot >= 0
+                        ? textureNames[partSlot] : ""
+                    let mapped = partSlot >= 0
                     // Material by diffuse name: paint is a
                     // white swatch x car colour, glass dark
                     // blue-grey with specular shine, misc/engine
@@ -4712,7 +4884,7 @@ struct PlayableGameView: UIViewRepresentable {
                     if slotName.contains("PAINT") ||
                         part.diffuseTextureId == 0xCCBEDA91 {
                         material = (
-                            mapped ? part.textureIndex
+                            mapped ? partSlot
                                 : namedTexture(
                                     ["V_PAINT01_D"],
                                     procedural: "paint"),
@@ -4720,7 +4892,7 @@ struct PlayableGameView: UIViewRepresentable {
                                   color.z * 1.35, 1))
                     } else if slotName.contains("GLASS") {
                         material = (
-                            mapped ? part.textureIndex
+                            mapped ? partSlot
                                 : namedTexture(
                                     ["V_LIMO01_GLASS01_D",
                                      "V_GLASS01_D", "GLASS01_D"],
@@ -4728,14 +4900,14 @@ struct PlayableGameView: UIViewRepresentable {
                             SIMD4(0.42, 0.52, 0.66, 1))
                     } else if slotName.contains("ENGINE") {
                         material = (
-                            mapped ? part.textureIndex
+                            mapped ? partSlot
                                 : namedTexture(
                                     ["V_ENGINE01_D",
                                      "V_TRUCK01ENGINE01_D"],
                                     procedural: "paintDark"),
                             SIMD4(1.0, 1.0, 1.0, 1))
                     } else if mapped {
-                        material = (part.textureIndex,
+                        material = (partSlot,
                                     SIMD4(1.15, 1.15, 1.15, 1))
                     } else {
                         material = (
@@ -4779,8 +4951,8 @@ struct PlayableGameView: UIViewRepresentable {
                         ? namedTexture(
                             ["V_WHEELSTYLE12_02_D"],
                             procedural: "paintDark")
-                        : mappedTextureValid(wheel.textureIndex)
-                            ? wheel.textureIndex
+                        : diffuseSlot(for: wheel) >= 0
+                            ? diffuseSlot(for: wheel)
                             : namedTexture(
                                 ["V_WHEELSTYLE21_D",
                                  "WHEELSTYLE"],
@@ -5263,8 +5435,11 @@ struct PlayableGameView: UIViewRepresentable {
                     !bodyMeshes.isEmpty else { continue }
                 appendSoftShadow(origin: enemy.pos, radius: 0.5,
                                  into: &batches)
+                // Counter cue is a limb flash in the original,
+                // not a whole red NPC: keep a mild warm lift
+                // plus the HUD counter prompt.
                 let tint: SIMD4<Float> = enemy.counterWindow
-                    ? SIMD4(1.9, 0.55, 0.5, 1)
+                    ? SIMD4(1.35, 0.85, 0.8, 1)
                     : SIMD4(1.05, 1.0, 0.95, 1)
                 for mesh in bodyMeshes + headMeshes {
                     appendSkinnedMesh(
@@ -5310,7 +5485,19 @@ struct PlayableGameView: UIViewRepresentable {
                           rotationY: facing, into: &batches)
             }
             if sceneActive {
-                if staticDirty { rebuildStaticBatches() }
+                // 60 FPS: rebuildStaticBatches is a full city
+                // regroup + collision build on the main thread.
+                // Every streamed entry set staticDirty, so a
+                // 44-entry plan rebuilt 44x in consecutive
+                // frames. Coalesce to at most ~3x/s while
+                // streaming, ~7x/s when settled; first build
+                // (no draws yet) is always immediate.
+                if staticDirty &&
+                    (instanceDraws.isEmpty ||
+                     elapsed - lastStaticRebuildAt >=
+                         (pendingEntries.isEmpty ? 0.15 : 0.35)) {
+                    rebuildStaticBatches()
+                }
             } else {
                 appendRealMeshes(into: &batches)
             }
@@ -5483,10 +5670,12 @@ struct PlayableGameView: UIViewRepresentable {
         /// spawns is 0.8-1.3M tris, well inside M4 headroom.
         private func rebuildStaticBatches() {
             staticDirty = false
+            lastStaticRebuildAt = elapsed
             instanceDraws = []
             collisionBoxes = []
             groundBoxes = []
             collisionTriangles = []
+            groundHeightCache = [:]
             guard sceneActive, !realMeshes.isEmpty, let device
             else { return }
             var meshesById: [UInt32: [RealMesh]] = [:]
@@ -5500,6 +5689,9 @@ struct PlayableGameView: UIViewRepresentable {
                 var distance: Float
                 var isGeo: Bool
                 var center: SIMD3<Float>
+                var groundSurface: Bool
+                var solidSurface: Bool
+                var foliage: Bool
             }
             var placed: [Placed] = []
             var activeScenes = 0
@@ -5633,10 +5825,38 @@ struct PlayableGameView: UIViewRepresentable {
                         }.joined(separator: ",")
                     guard seenInstances.insert(dedupKey).inserted
                     else { continue }
+                    // Role classification (Wei-im-Baum fix):
+                    // foliage/trees/signs/lamps are never ground
+                    // and never a wall AABB (canopy footprint);
+                    // only geo, named ground and low flat
+                    // surfaces at street level lift Wei.
+                    let foliage = ["FOL_", "LEAV", "PALM", "TREE",
+                        "TRUNK", "BRANCH", "BUSH", "IVY", "GRASS",
+                        "FLOWER", "PLANT", "HEDGE"]
+                        .contains { name.contains($0) }
+                    let nonSolid = foliage ||
+                        ["SGN_", "SIGN", "LAMP", "LIGHT",
+                         "LANTERN", "DECAL", "BLOB", "WIRE",
+                         "CABLE", "BANNER", "FLAG", "AWNING",
+                         "CANOPY", "TARP"]
+                        .contains { name.contains($0) }
+                    let groundName = ["ROAD", "GROUND", "GRND",
+                        "FLOOR", "STAIR", "RAMP", "SIDEWALK",
+                        "PAVER", "PAVEMENT", "PLAZA", "STREET",
+                        "ASPHALT", "MARKETFLOOR", "GEO", "CELL_",
+                        "TERRAIN", "LAWN"]
+                        .contains { name.contains($0) }
+                    let groundSurface = !foliage &&
+                        (isGeo || groundName ||
+                         (extent.z < 0.55 &&
+                          lo.z <= groundZ + 1.0 && !nonSolid))
                     placed.append(Placed(
                         instance: instance, meshes: meshes,
                         distance: max(reach, 0), isGeo: isGeo,
-                        center: center))
+                        center: center,
+                        groundSurface: groundSurface,
+                        solidSurface: !nonSolid,
+                        foliage: foliage))
                     // Real collision (2.0.0): every solid instance
                     // near the player, buildings included.
                     // Foliage/signs/lamps do not block; merged geo
@@ -5649,15 +5869,7 @@ struct PlayableGameView: UIViewRepresentable {
                             min: SIMD2(min(a.x, b.x), min(a.z, b.z)),
                             max: SIMD2(max(a.x, b.x), max(a.z, b.z)),
                             bottom: min(a.y, b.y), top: max(a.y, b.y))
-                        let nonSolid = ["FOL_", "LEAV", "PALM", "SGN_",
-                            "SIGN", "LAMP", "LIGHT", "LANTERN", "DECAL",
-                            "BLOB", "WIRE", "CABLE", "BANNER", "FLAG"]
-                            .contains { name.contains($0) }
-                        if isGeo || extent.z < 1.1 ||
-                            name.contains("ROAD") || name.contains("GROUND") ||
-                            name.contains("FLOOR") || name.contains("STAIR") ||
-                            name.contains("RAMP") || name.contains("SIDEWALK") ||
-                            name.contains("PAVER") || name.contains("GEO") {
+                        if groundSurface {
                             groundBoxes.append(box)
                         }
                         if !isGeo && !nonSolid && extent.z > 0.4 {
@@ -5800,8 +6012,21 @@ struct PlayableGameView: UIViewRepresentable {
                             abs(center.z - player.z) > 55 ||
                             center.y < player.y - 6 ||
                             center.y > player.y + 8 { continue }
+                        // Trunk/root triangles near street
+                        // level still block (narrow-filtered in
+                        // resolveCollisions); canopy above
+                        // head height never does.
+                        let triTop = max(corners[0].y,
+                                         corners[1].y,
+                                         corners[2].y)
                         collisionTriangles.append(
-                            (corners[0], corners[1], corners[2]))
+                            CollisionTriangle(
+                                a: corners[0], b: corners[1],
+                                c: corners[2],
+                                ground: item.groundSurface,
+                                solid: item.solidSurface ||
+                                    (item.foliage &&
+                                     triTop <= groundY + 2.0)))
                         triCount += 1
                     }
                 }
@@ -5889,13 +6114,14 @@ struct PlayableGameView: UIViewRepresentable {
                     ["PLASTER001_D", "CONCRETE001_D", "WALL_D"],
                     procedural: "concrete")
             }
-            var textureIndex = -1
-            var texName = ""
-            if mappedTextureValid(mesh.textureIndex) {
-                textureIndex = mesh.textureIndex
-                texName = textureNames[mesh.textureIndex].uppercased()
-            } else if mesh.textureIndex >= 0,
-                      mesh.textureIndex < textureNames.count {
+            var textureIndex = diffuseSlot(for: mesh)
+            var texName = textureIndex >= 0
+                ? textureNames[textureIndex].uppercased() : ""
+            if textureIndex < 0, mesh.textureIndex >= 0,
+               mesh.textureIndex < textureNames.count,
+               mesh.textureIndex < textureResourceIds.count,
+               textureResourceIds[mesh.textureIndex] ==
+                   mesh.diffuseTextureId {
                 // _N/_S slot chosen as diffuse: try the _D stem.
                 let slotName = textureNames[mesh.textureIndex]
                     .uppercased()
@@ -6008,7 +6234,8 @@ struct PlayableGameView: UIViewRepresentable {
             guard vertexCount > 0,
                   mesh.skinData.count >= vertexCount * 8,
                   !mesh.paletteBoneNames.isEmpty else { return }
-            let cacheKey = "\(mesh.archivePath)#\(mesh.entryIndex)#\(mesh.name)"
+            let cacheKey = "\(mesh.archivePath)#\(mesh.entryIndex)#" +
+                "\(mesh.name)#\(mesh.resourceId)"
             let paletteBones: [Int]
             if let cached = paletteBoneCache[cacheKey] {
                 paletteBones = cached
@@ -6038,10 +6265,14 @@ struct PlayableGameView: UIViewRepresentable {
                     ? ["WEI_HEAD_D"]
                 : upperMeshName.contains("SKIN_HEAD")
                     ? ["TM_H_020_D", "TM_H_014_D", "TF_H_024_D"]
-                : ["HANDS_MW_B", "WEI_ARMS_D", "T_TSHIRT_UFG_D",
-                   "WEI_HEAD_D"]
-            let textureIndex = mappedTextureValid(mesh.textureIndex)
-                ? mesh.textureIndex
+                : []
+            // Real diffuse by resource id only. The old fallback
+            // stretched HANDS_MW_B / WEI_ARMS over whole NPC
+            // bodies when their slot was stale (red NPC); a
+            // neutral plaster fallback is honest until the real
+            // diffuse streams in.
+            let diffuse = diffuseSlot(for: mesh)
+            let textureIndex = diffuse >= 0 ? diffuse
                 : namedTexture(outfitTexture, procedural: "plaster")
             let floats = decodedFloats(mesh)
             guard floats.count >= vertexCount * 8 else { return }
@@ -6194,7 +6425,8 @@ struct PlayableGameView: UIViewRepresentable {
             let groundOffset = frameOverride?.groundOffset
                 ?? (center.y - min(remappedMin.y, remappedMax.y)) * scale
             if let frameOverride { scale = frameOverride.scale }
-            let mappedValid = mappedTextureValid(mesh.textureIndex)
+            let diffuse = diffuseSlot(for: mesh)
+            let mappedValid = diffuse >= 0
             // Unmapped fallback must never be a blood/grime/decal
             // texture (1.4.1 Wei wore OBJ_SCUFFBLOOD). Characters
             // fall back to skin/shirt tones, city to wall diffuse.
@@ -6204,10 +6436,9 @@ struct PlayableGameView: UIViewRepresentable {
             let textureIndex = textureOverride >= 0
                 ? textureOverride
                 : mappedValid
-                ? mesh.textureIndex
+                ? diffuse
                 : isCharacterMesh
-                    ? namedTexture(["WEI_ARMS_D","T_TSHIRT_UFG_D","WEI_HEAD_D"],
-                                   procedural: "plaster")
+                    ? namedTexture([], procedural: "plaster")
                     : namedTexture(["BRICKWALLOLD001_D","ALLEYGREYWALL001_D","PLASTER001_D","CONCRETEWALL001_D","WALL_D"],
                                    procedural: mesh.archivePath.lowercased().contains("vehicles")
                                        ? "paintDark" : "concrete")

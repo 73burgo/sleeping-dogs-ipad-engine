@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SleepingDogsIPadEngine
-    VERSION 2.6.0
+    VERSION 2.7.0
     DESCRIPTION "Native iPadOS C++ and Metal engine research project"
     LANGUAGES C CXX
 )
@@ -21,6 +21,7 @@ include(cmake/compiler-warnings.cmake)
 
 add_library(sdie_core STATIC
     engine/core/src/AudioPlayback.cpp
+    engine/core/src/CampaignIntro.cpp
     engine/core/src/ChunkTree.cpp
     engine/core/src/Collision.cpp
     engine/core/src/CityCatalog.cpp
@@ -81,6 +82,11 @@ if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     sdie_enable_warnings(sdie_vehicle_tests)
     add_test(NAME sdie_vehicle_tests COMMAND sdie_vehicle_tests)
 
+    add_executable(sdie_intro_tests tests/unit/CampaignIntroTests.cpp)
+    target_link_libraries(sdie_intro_tests PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_intro_tests)
+    add_test(NAME sdie_intro_tests COMMAND sdie_intro_tests)
+
     add_executable(sdie_wwise_tests tests/unit/WwiseAudioTests.cpp)
     target_link_libraries(sdie_wwise_tests PRIVATE sdie_core)
     sdie_enable_warnings(sdie_wwise_tests)
@@ -97,7 +103,7 @@ if(SDIE_BUILD_IPAD_APP)
 
     set(SDIE_BUNDLE_IDENTIFIER "com.burhan.sleepingdogsengine" CACHE STRING "iPad app bundle identifier")
     set(SDIE_DEVELOPMENT_TEAM "" CACHE STRING "Apple Developer Team ID")
-    set(SDIE_BUILD_NUMBER "33" CACHE STRING "CFBundleVersion")
+    set(SDIE_BUILD_NUMBER "34" CACHE STRING "CFBundleVersion")
 
     add_executable(SleepingDogsIPadEngine MACOSX_BUNDLE
         apps/ipad/SleepingDogsIPadApp.swift

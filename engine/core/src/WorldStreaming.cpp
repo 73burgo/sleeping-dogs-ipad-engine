@@ -121,9 +121,15 @@ StreamingPlan planSceneStreaming(const std::vector<SceneCell>& cells,
         const bool sentinel = cells[i].bbox[3] - cells[i].bbox[0] > 10000.0F ||
                               cells[i].bbox[4] - cells[i].bbox[1] > 10000.0F;
         const bool wanted = !sentinel && entry.bboxDistance <= radius;
-        const bool fits = plan.activeScenes < budget.maxActiveScenes &&
-            plan.activeInstances + cells[i].instanceCount <=
-                budget.maxActiveInstances;
+        // The nearest wanted scene (in particular the cell Wei
+        // stands in, bbox distance 0) always activates even if
+        // it alone exceeds the instance budget; culling it left
+        // a hole in the ground under the player. The budget
+        // bounds every additional scene.
+        const bool fits = plan.activeScenes == 0 ||
+            (plan.activeScenes < budget.maxActiveScenes &&
+             plan.activeInstances + cells[i].instanceCount <=
+                 budget.maxActiveInstances);
         if (wanted && fits) {
             entry.lod = entry.bboxDistance <= budget.nearRadius
                 ? LevelOfDetail::Near

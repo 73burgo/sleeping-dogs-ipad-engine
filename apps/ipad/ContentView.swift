@@ -19,6 +19,16 @@ private func sdieLocLookup(_ key: UInt32,
                            _ buffer: UnsafeMutablePointer<CChar>?,
                            _ capacity: Int32) -> Int32
 
+// Campaign intro catalog bridge (CampaignIntro.cpp): counts of
+// the extracted M_STARTER->M_NMC sequence. Catalog only; the
+// intro is not playable gameplay yet (docs/CAMPAIGN-INTRO.md).
+@_silgen_name("sdie_intro_mission_count")
+private func sdieIntroMissionCount() -> Int32
+@_silgen_name("sdie_intro_nis_count")
+private func sdieIntroNisCount() -> Int32
+@_silgen_name("sdie_intro_validate")
+private func sdieIntroValidate() -> Int32
+
 private func locDE(_ key: UInt32, _ fallback: String) -> String {
     var buffer = [CChar](repeating: 0, count: 1024)
     let length = sdieLocLookup(key, &buffer, Int32(buffer.count))
@@ -46,7 +56,11 @@ struct ContentView: View {
     @State private var uiLoadRequested: Set<String> = []
     @State private var showMainMenu = true
     @State private var menuPanel = ""
-    @State private var showDebug = false
+    /// Debug overlay lives only in the dev menu (5 taps on
+    /// the version line in the main menu), never in the
+    /// normal options or the in-game HUD.
+    @State private var showDevMenu = false
+    @State private var devTapCount = 0
     @State private var showMap = false
     @State private var showHUDEditor = false
     @State private var regionFlashUntil = Date.distantPast
@@ -110,6 +124,9 @@ struct ContentView: View {
             }
             if isTextureGalleryVisible {
                 textureGallery
+            }
+            if showDevMenu {
+                devMenu
             }
             if isGameDataPanelVisible {
                 HStack {
@@ -621,6 +638,13 @@ struct ContentView: View {
                             Text("Version \(engineVersion) · Build \(buildNumber)")
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.65))
+                                .onTapGesture {
+                                    devTapCount += 1
+                                    if devTapCount >= 5 {
+                                        devTapCount = 0
+                                        showDevMenu = true
+                                    }
+                                }
                         }
                     }
                     .frame(width: metrics.slotWidth,
@@ -684,7 +708,6 @@ struct ContentView: View {
                 smallMenuButton("Spieldaten", fill: true) {
                     isGameDataPanelVisible = true
                 }
-                smallMenuButton("Diagnose", fill: true) { showDebug.toggle() }
             }
         }
         .padding(18)
@@ -695,7 +718,7 @@ struct ContentView: View {
 
     private func statsPanel(metrics: MenuMetrics) -> some View {
         // Player-facing stats only; mesh/texture/FPS counters
-        // live in the Diagnose overlay, not in the menu.
+        // live in the dev menu, not in the menu.
         VStack(alignment: .leading, spacing: 8) {
             Text(locDE(0x02C2D888, "STATISTIK"))
                 .font(.headline).foregroundStyle(Color.orange)
@@ -989,15 +1012,6 @@ struct ContentView: View {
             .padding(.horizontal, 20)
             .padding(.top, 14)
 
-            if showDebug {
-                HStack {
-                    debugHUD
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-            }
-
             Spacer()
 
             HStack(alignment: .bottom, spacing: 16) {
@@ -1255,7 +1269,29 @@ struct ContentView: View {
         .onAppear { loadMinimapTiles() }
     }
 
-    // MARK: - Debug HUD (collapsed by default)
+    // MARK: - Dev menu (only place for debug/diagnostics)
+
+    private var devMenu: some View {
+        ZStack {
+            Color.black.opacity(0.72).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("DEV-MENÜ")
+                        .font(.headline)
+                        .foregroundStyle(Color.orange)
+                    Spacer()
+                    smallMenuButton("Schließen") {
+                        showDevMenu = false
+                    }
+                }
+                debugHUD
+            }
+            .padding(20)
+            .frame(maxWidth: 640, alignment: .leading)
+        }
+    }
+
+    // MARK: - Debug HUD (dev menu only)
 
     private var debugHUD: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1266,6 +1302,11 @@ struct ContentView: View {
                  : "Sleeping Dogs — North Point Night Market")
                 .font(.headline)
             Text(milestoneName)
+                .font(.caption)
+            Text("Intro-Katalog: \(sdieIntroMissionCount()) Missionen, "
+                 + "\(sdieIntroNisCount()) NIS, valide: "
+                 + "\(sdieIntroValidate() == 1 ? "ja" : "nein")"
+                 + " (noch nicht spielbar)")
                 .font(.caption)
             Text("Version \(engineVersion) · Build \(buildNumber)")
             Text(String(format: "FPS %.0f · Scale %.0f%%",
