@@ -500,6 +500,318 @@ int main() {
                         "GfxMovie rejects missing End tag");
     }
 
+    // ---- GfxMovie translator: shapes, external images,
+    // imports, move-merge, masks, display-list evaluation ----
+    {
+        // MSB-first bit writer for RECT/MATRIX/shape records.
+        struct BitWriter {
+            std::vector<std::uint8_t> bytes;
+            std::uint32_t acc = 0;
+            int accBits = 0;
+            void push(std::uint32_t value, int count) {
+                acc = (acc << count) |
+                      (value & ((1U << count) - 1U));
+                accBits += count;
+                while (accBits >= 8) {
+                    accBits -= 8;
+                    bytes.push_back(
+                        static_cast<std::uint8_t>(acc >> accBits));
+                }
+            }
+            void pushSigned(int value, int count) {
+                push(static_cast<std::uint32_t>(value), count);
+            }
+            std::vector<std::uint8_t> finish() {
+                if (accBits > 0) {
+                    bytes.push_back(static_cast<std::uint8_t>(
+                        acc << (8 - accBits)));
+                    accBits = 0;
+                }
+                return bytes;
+            }
+        };
+        auto rectBytes = [](int xmin, int ymin, int xmax, int ymax,
+                            int width) {
+            BitWriter writer;
+            writer.push(static_cast<std::uint32_t>(width), 5);
+            writer.pushSigned(xmin, width);
+            writer.pushSigned(xmax, width);
+            writer.pushSigned(ymin, width);
+            writer.pushSigned(ymax, width);
+            return writer.finish();
+        };
+        auto matrixBytes = [](int tx, int ty) {
+            BitWriter writer;
+            writer.push(0, 1); // no scale
+            writer.push(0, 1); // no rotate
+            writer.push(13, 5);
+            writer.pushSigned(tx, 13);
+            writer.pushSigned(ty, 13);
+            return writer.finish();
+        };
+        auto cstring = [](std::vector<std::uint8_t>& out,
+                          const char* text) {
+            out.insert(out.end(), text, text + std::strlen(text) + 1);
+        };
+
+        std::vector<std::uint8_t> swf;
+        const auto stage = rectBytes(0, 0, 25600, 14400, 16);
+        swf.insert(swf.end(), stage.begin(), stage.end());
+        put16(swf, 30 * 256);
+        put16(swf, 2); // root frame count
+        putTag(swf, 9, {0x33, 0x33, 0x33}); // background
+        // GFx external image id 5 (Icon_Heat 64x64).
+        {
+            std::vector<std::uint8_t> body;
+            put32(body, 5);
+            put16(body, 0x000D);
+            put16(body, 64);
+            put16(body, 64);
+            body.push_back(9);
+            const char* name = "Icon_Heat";
+            body.insert(body.end(), name, name + 9);
+            body.push_back(13);
+            const char* file = "Icon_Heat.tga";
+            body.insert(body.end(), file, file + 13);
+            body.push_back(0);
+            putTag(swf, 1009, body);
+        }
+        // ImportAssets2: RaceHud sprite id 50 (GFx variant:
+        // reserved u16, count u16, id, name).
+        {
+            std::vector<std::uint8_t> body;
+            cstring(body, "RaceHud.swf");
+            put16(body, 1);
+            put16(body, 1);
+            put16(body, 50);
+            cstring(body, "RaceHud");
+            putTag(swf, 71, body);
+        }
+        // DefineShape2 id 6: 64x64pt quad, bitmap fill -> id 5.
+        {
+            std::vector<std::uint8_t> body;
+            put16(body, 6);
+            const auto bounds = rectBytes(0, 0, 1280, 1280, 12);
+            body.insert(body.end(), bounds.begin(), bounds.end());
+            body.push_back(1);    // one fill style
+            body.push_back(0x40); // bitmap fill
+            put16(body, 5);
+            const auto fillMatrix = matrixBytes(0, 0);
+            body.insert(body.end(), fillMatrix.begin(),
+                        fillMatrix.end());
+            body.push_back(0);    // no line styles
+            body.push_back(0x10); // numFillBits=1, numLineBits=0
+            BitWriter records;
+            records.push(0, 1);     // style change
+            records.push(0x05, 5);  // move + fillStyle1
+            records.push(1, 5);     // moveBits
+            records.pushSigned(0, 1);
+            records.pushSigned(0, 1);
+            records.push(1, 1); // fillStyle1 = 1
+            auto line = [&](bool vertical, int delta) {
+                records.push(1, 1);  // edge
+                records.push(1, 1);  // straight
+                records.push(9, 4);  // numBits = 11
+                records.push(0, 1);  // not general
+                records.push(vertical ? 1U : 0U, 1);
+                records.pushSigned(delta, 11);
+            };
+            line(false, 1280);
+            line(true, 1280);
+            line(false, -1280);
+            line(true, -1280);
+            records.push(0, 1); // end record
+            records.push(0, 5);
+            const auto recordBytes = records.finish();
+            body.insert(body.end(), recordBytes.begin(),
+                        recordBytes.end());
+            putTag(swf, 22, body);
+        }
+        // DefineScalingGrid for shape 6.
+        {
+            std::vector<std::uint8_t> body;
+            put16(body, 6);
+            const auto splitter =
+                rectBytes(100, 100, 1180, 1180, 12);
+            body.insert(body.end(), splitter.begin(),
+                        splitter.end());
+            putTag(swf, 78, body);
+        }
+        // Sprite 100 (2 frames): label, icon placement, then a
+        // move-only alpha fade on frame 1.
+        {
+            std::vector<std::uint8_t> sprite;
+            put16(sprite, 100);
+            put16(sprite, 2);
+            std::vector<std::uint8_t> label;
+            cstring(label, "INTRO");
+            putTag(sprite, 43, label);
+            std::vector<std::uint8_t> place;
+            place.push_back(0x26); // character|matrix|name
+            put16(place, 1);
+            put16(place, 6);
+            const auto matrix = matrixBytes(200, 300);
+            place.insert(place.end(), matrix.begin(), matrix.end());
+            cstring(place, "icon");
+            putTag(sprite, 26, place);
+            putTag(sprite, 1, {}); // ShowFrame -> frame 1
+            std::vector<std::uint8_t> move;
+            move.push_back(0x09); // move | colour transform
+            put16(move, 1);
+            BitWriter cxform;
+            cxform.push(0, 1); // no add
+            cxform.push(1, 1); // has mult
+            cxform.push(9, 4); // 9-bit terms
+            cxform.pushSigned(256, 9);
+            cxform.pushSigned(256, 9);
+            cxform.pushSigned(256, 9);
+            cxform.pushSigned(128, 9); // alpha 0.5
+            const auto cxBytes = cxform.finish();
+            move.insert(move.end(), cxBytes.begin(), cxBytes.end());
+            putTag(sprite, 26, move);
+            putTag(sprite, 1, {});
+            putTag(sprite, 0, {});
+            putTag(swf, 39, sprite);
+        }
+        // Root: sprite, imported sprite (PO3 + filter + blend),
+        // mask + clipped shape.
+        {
+            std::vector<std::uint8_t> place;
+            place.push_back(0x26);
+            put16(place, 3);
+            put16(place, 100);
+            const auto matrix = matrixBytes(1000, 2000);
+            place.insert(place.end(), matrix.begin(), matrix.end());
+            cstring(place, "mc_hud");
+            putTag(swf, 26, place);
+        }
+        {
+            std::vector<std::uint8_t> place;
+            place.push_back(0x26); // character|matrix|name
+            place.push_back(0x03); // filter list | blend mode
+            put16(place, 4);
+            put16(place, 50);
+            const auto matrix = matrixBytes(4000, 500);
+            place.insert(place.end(), matrix.begin(), matrix.end());
+            cstring(place, "mc_race");
+            place.push_back(1); // one filter
+            place.push_back(1); // blur
+            place.insert(place.end(), 9, 0);
+            place.push_back(3); // blend mode
+            putTag(swf, 70, place);
+        }
+        {
+            std::vector<std::uint8_t> mask;
+            mask.push_back(0x66); // char|matrix|name|clipDepth
+            put16(mask, 5);
+            put16(mask, 6);
+            const auto matrix = matrixBytes(0, 0);
+            mask.insert(mask.end(), matrix.begin(), matrix.end());
+            cstring(mask, "mask");
+            put16(mask, 6); // clips depths <= 6
+            putTag(swf, 26, mask);
+            std::vector<std::uint8_t> clipped;
+            clipped.push_back(0x26);
+            put16(clipped, 6);
+            put16(clipped, 6);
+            const auto matrix2 = matrixBytes(100, 100);
+            clipped.insert(clipped.end(), matrix2.begin(),
+                           matrix2.end());
+            cstring(clipped, "clipped");
+            putTag(swf, 26, clipped);
+        }
+        putTag(swf, 1, {});
+        putTag(swf, 1, {});
+        putTag(swf, 0, {});
+
+        std::vector<std::uint8_t> compressed(
+            compressBound(static_cast<uLong>(swf.size())));
+        uLongf compressedSize = compressed.size();
+        compress(compressed.data(), &compressedSize, swf.data(),
+                 static_cast<uLong>(swf.size()));
+        compressed.resize(compressedSize);
+        std::vector<std::uint8_t> chunk(96, 0);
+        std::memcpy(chunk.data() + 88, "CFX", 3);
+        chunk.insert(chunk.end(), compressed.begin(),
+                     compressed.end());
+        const auto movie =
+            sdie::gfx::parseGfxChunk(chunk.data(), chunk.size());
+        passed &= check(
+            movie.success && movie.hasBackgroundColor &&
+                movie.backgroundColor[0] == 0x33 &&
+                movie.externalImages.size() == 1 &&
+                movie.externalImages[0].name == "Icon_Heat" &&
+                movie.externalImages[0].width == 64 &&
+                movie.imports.size() == 1 &&
+                movie.imports[0].url == "RaceHud.swf" &&
+                movie.imports[0].characterId == 50 &&
+                movie.frameLabels.size() == 1 &&
+                movie.frameLabels[0].name == "INTRO" &&
+                movie.frameLabels[0].spriteId == 100 &&
+                movie.scalingGrids.size() == 1 &&
+                movie.shapeParseFailures == 0,
+            "GfxMovie translator parses image/import/label/grid");
+        const sdie::gfx::Shape* shape = movie.shape(6);
+        passed &= check(
+            shape != nullptr && shape->fillStyles.size() == 1 &&
+                shape->fillStyles[0].type == 0x40 &&
+                shape->fillStyles[0].bitmapId == 5 &&
+                shape->edges.size() == 5 &&
+                nearly(shape->bounds[2], 1280),
+            "GfxMovie shape bitmap fill + edges");
+        // Display list at frame 0.
+        const auto list = sdie::gfx::evaluateDisplayList(movie, 0);
+        const auto* hud = sdie::gfx::findNode(list, "mc_hud");
+        const auto* icon = sdie::gfx::findNode(list, "icon");
+        const auto* race = sdie::gfx::findNode(list, "mc_race");
+        const auto* mask = sdie::gfx::findNode(list, "mask");
+        const auto* clipped = sdie::gfx::findNode(list, "clipped");
+        passed &= check(
+            list.success && list.orphanMoves == 0 && hud != nullptr &&
+                icon != nullptr && icon->path == "mc_hud/icon" &&
+                nearly(icon->worldMatrix.tx, 1200) &&
+                nearly(icon->worldMatrix.ty, 2300) &&
+                icon->hasSubtreeBounds &&
+                nearly(icon->subtreeBounds[2], 2480) &&
+                nearly(icon->subtreeBounds[3], 3580) &&
+                hud->hasSubtreeBounds &&
+                nearly(hud->subtreeBounds[0], 1200),
+            "GfxMovie display list composes sprite transforms");
+        passed &= check(
+            race != nullptr &&
+                race->kind == sdie::gfx::CharacterKind::Import &&
+                race->blendMode == 3 && mask != nullptr &&
+                mask->isMask && clipped != nullptr &&
+                clipped->clippedByPath == "mask",
+            "GfxMovie import node, blend mode, mask clipping");
+        // Move-merge: Advance reaches the sprite's frame-1
+        // alpha fade; FirstFrame keeps the authored state.
+        const auto advanced = sdie::gfx::evaluateDisplayList(
+            movie, 1, sdie::gfx::SpriteFrameMode::Advance);
+        const auto* faded = sdie::gfx::findNode(advanced, "icon");
+        const auto firstFrame =
+            sdie::gfx::evaluateDisplayList(movie, 1);
+        const auto* unfaded =
+            sdie::gfx::findNode(firstFrame, "icon");
+        passed &= check(
+            faded != nullptr && nearly(faded->alpha, 0.5F) &&
+                nearly(faded->worldMatrix.tx, 1200) &&
+                unfaded != nullptr && nearly(unfaded->alpha, 1.0F),
+            "GfxMovie move placement merges alpha, keeps matrix");
+        // Anchor bridge in stage points.
+        float anchor[8] = {};
+        passed &= check(
+            sdie_gfx_anchor(chunk.data(), chunk.size(), "mc_hud",
+                            anchor) == 1 &&
+                nearly(anchor[0], 50.0F) &&
+                nearly(anchor[1], 100.0F) &&
+                nearly(anchor[2], 60.0F) &&
+                nearly(anchor[7], 1.0F) &&
+                sdie_gfx_anchor(chunk.data(), chunk.size(),
+                                "no_such_instance", anchor) == 0,
+            "GfxMovie anchor bridge stage points");
+    }
+
     // ---- Story/intro Teil C regressions ----
     {
         using namespace sdie::story;

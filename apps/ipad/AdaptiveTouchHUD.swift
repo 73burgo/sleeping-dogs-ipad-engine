@@ -13,12 +13,15 @@ import SwiftUI
 // cancelling a touch only releases that control.
 //
 // Mode is derived from real game state, never set by the HUD
-// alone: driving -> vehicle, aim stance -> aiming, else
-// on-foot. Buttons call the same PlayableInputModel actions
-// the old fixed cluster used; the Combo button holds the real
-// combo chain and Ziel is the lock-on combat stance. There is
-// no gun system in the game yet, so no button pretends to
-// shoot and reload/weapon buttons are not faked here.
+// alone: driving -> vehicle, else on-foot. Only buttons for
+// actions that really exist in the runtime are shown
+// (fake-UI pass): Stadt (district teleport cheat), Ziel
+// (invented lock-on stance, no gun system), Story (out-of-
+// sequence NIS trigger) and Combo (duplicate of Schlag) were
+// removed; saved layouts merge over the defaults, so the
+// removed ids drop out automatically. Touch controls have no
+// original PC counterpart, so they stay minimal text labels
+// without generic SF-Symbol icon chrome.
 //
 // Full-repair pass (Teil B): opening/closing the editor and
 // switching mode release every held touch (a button held while
@@ -29,19 +32,16 @@ import SwiftUI
 // across modes, critical controls cannot be hidden into a
 // soft-lock, controls are clamped inside the safe area with a
 // minimum touch diameter, layout saves are debounced instead
-// of written every drag frame, and the Story button is a
-// cancellable pulse (fast double-tap to skip works).
+// of written every drag frame.
 
 enum HUDMode: String, CaseIterable, Codable {
     case onFoot = "on_foot"
     case vehicle
-    case aiming
 
     var label: String {
         switch self {
         case .onFoot: return "Zu Fuß"
         case .vehicle: return "Fahrzeug"
-        case .aiming: return "Zielen"
         }
     }
 }
@@ -61,11 +61,11 @@ final class HUDLayoutStore: ObservableObject {
     private static let defaultsKey = "sdie.hud.layouts.v1"
     private var saveWorkItem: DispatchWorkItem?
 
-    /// Controls that must never be hidden: hiding the stick,
-    /// aim-exit or car-exit soft-locks the player with no way
-    /// back except the editor.
+    /// Controls that must never be hidden: hiding the stick
+    /// or car-exit soft-locks the player with no way back
+    /// except the editor.
     static let criticalIds: Set<String> = [
-        "move", "steer", "aim", "exit",
+        "move", "steer", "exit",
     ]
 
     init() {
@@ -77,7 +77,8 @@ final class HUDLayoutStore: ObservableObject {
             // Merge over defaults so new controls appear after
             // an update instead of vanishing from saved layouts.
             var merged = Self.defaultLayouts
-            for (mode, controls) in decoded {
+            for (mode, controls) in decoded
+            where HUDMode(rawValue: mode) != nil {
                 // uniquingKeysWith: duplicate ids in a saved
                 // layout must not crash (uniqueKeysWithValues
                 // traps), and values are sanitized below.
@@ -157,29 +158,20 @@ final class HUDLayoutStore: ObservableObject {
             deadline: .now() + 0.25, execute: work)
     }
 
-    // Defaults adapted from sd-hud-bundle/controls.json, plus
-    // the existing real actions (Block/Ausweichen/Laufen/Story/
-    // Stadt) so nothing from the old cluster is lost.
+    // Defaults adapted from sd-hud-bundle/controls.json,
+    // reduced to actions that really exist (fake-UI pass).
     static let defaultLayouts: [String: [HUDControlLayout]] = [
         HUDMode.onFoot.rawValue: [
             .init(id: "move", x: 0.14, y: 0.80, size: 0.20,
                   opacity: 0.55, visible: true),
-            .init(id: "story", x: 0.93, y: 0.27, size: 0.075,
-                  opacity: 0.72, visible: true),
             .init(id: "interact", x: 0.92, y: 0.42, size: 0.085,
                   opacity: 0.78, visible: true),
-            .init(id: "aim", x: 0.80, y: 0.42, size: 0.09,
-                  opacity: 0.72, visible: true),
             .init(id: "punch", x: 0.88, y: 0.58, size: 0.105,
                   opacity: 0.78, visible: true),
             .init(id: "block", x: 0.77, y: 0.58, size: 0.09,
                   opacity: 0.72, visible: true),
             .init(id: "run", x: 0.66, y: 0.58, size: 0.085,
                   opacity: 0.72, visible: true),
-            .init(id: "district", x: 0.56, y: 0.58, size: 0.08,
-                  opacity: 0.65, visible: true),
-            .init(id: "fire", x: 0.88, y: 0.79, size: 0.135,
-                  opacity: 0.86, visible: true),
             .init(id: "jump", x: 0.76, y: 0.79, size: 0.095,
                   opacity: 0.72, visible: true),
             .init(id: "dodge", x: 0.65, y: 0.79, size: 0.09,
@@ -199,20 +191,6 @@ final class HUDLayoutStore: ObservableObject {
             .init(id: "brake", x: 0.72, y: 0.82, size: 0.115,
                   opacity: 0.76, visible: true),
         ],
-        HUDMode.aiming.rawValue: [
-            .init(id: "move", x: 0.14, y: 0.80, size: 0.20,
-                  opacity: 0.55, visible: true),
-            .init(id: "block", x: 0.88, y: 0.56, size: 0.09,
-                  opacity: 0.72, visible: true),
-            .init(id: "dodge", x: 0.76, y: 0.60, size: 0.09,
-                  opacity: 0.72, visible: true),
-            .init(id: "fire", x: 0.88, y: 0.79, size: 0.14,
-                  opacity: 0.88, visible: true),
-            .init(id: "aim", x: 0.73, y: 0.82, size: 0.105,
-                  opacity: 0.78, visible: true),
-            .init(id: "punch", x: 0.61, y: 0.82, size: 0.095,
-                  opacity: 0.76, visible: true),
-        ],
     ]
 }
 
@@ -222,16 +200,13 @@ struct AdaptiveTouchHUD: View {
     @StateObject private var store = HUDLayoutStore()
     @State private var pressed: Set<String> = []
     @State private var cancelled: Set<String> = []
-    @State private var storyWorkItem: DispatchWorkItem?
     @State private var stickOffset = CGSize.zero
     @State private var editMode: HUDMode = .onFoot
     @State private var selectedId: String?
     @State private var dragStart: [String: CGPoint] = [:]
 
     private var mode: HUDMode {
-        if input.isDriving { return .vehicle }
-        if input.isAiming { return .aiming }
-        return .onFoot
+        input.isDriving ? .vehicle : .onFoot
     }
 
     var body: some View {
@@ -270,27 +245,22 @@ struct AdaptiveTouchHUD: View {
 
     // MARK: - Controls
 
-    private func label(for id: String) -> (String, String) {
+    private func label(for id: String) -> String {
         switch id {
-        case "move", "steer": return ("", "circle.dotted")
-        case "punch": return ("Schlag", "hand.raised.fill")
-        case "fire": return ("Combo", "bolt.fill")
-        case "block": return ("Block", "shield.fill")
-        case "dodge": return ("Ausweichen", "figure.roll")
-        case "jump": return ("Springen", "arrow.up.circle.fill")
-        case "run": return ("Laufen", "figure.run")
+        case "move", "steer": return ""
+        case "punch": return "Schlag"
+        case "block": return "Block"
+        case "dodge": return "Ausweichen"
+        case "jump": return "Springen"
+        case "run": return "Laufen"
         case "interact":
-            return (input.isDriving ? "Aussteigen" : "Einsteigen",
-                    "car.fill")
-        case "exit": return ("Aussteigen", "car.fill")
-        case "story": return ("Story", "film.fill")
-        case "district": return ("Stadt", "building.2.fill")
-        case "aim": return ("Ziel", "scope")
-        case "accelerate": return ("Gas", "chevron.up.circle.fill")
-        case "brake": return ("Bremse", "chevron.down.circle.fill")
-        case "handbrake": return ("Handbremse", "hand.raised.fill")
-        case "turbo": return ("Turbo", "bolt.fill")
-        default: return (id, "circle.fill")
+            return input.isDriving ? "Aussteigen" : "Einsteigen"
+        case "exit": return "Aussteigen"
+        case "accelerate": return "Gas"
+        case "brake": return "Bremse"
+        case "handbrake": return "Handbremse"
+        case "turbo": return "Turbo"
+        default: return id
         }
     }
 
@@ -298,8 +268,6 @@ struct AdaptiveTouchHUD: View {
         if pressed.contains(id) { return true }
         switch id {
         case "run", "turbo": return input.isRunning
-        case "aim": return input.isAiming
-        case "fire": return input.firePressed
         default: return false
         }
     }
@@ -324,16 +292,16 @@ struct AdaptiveTouchHUD: View {
             y: min(safe.maxY - diameter / 2,
                    max(safe.minY + diameter / 2,
                        safe.minY + CGFloat(control.y) * safe.height)))
-        let (title, icon) = label(for: control.id)
+        let title = label(for: control.id)
         let active = isActive(control.id)
         ZStack {
             Circle()
-                .fill(active ? Color.orange.opacity(0.9)
-                             : Color.black.opacity(0.55))
+                .fill(active ? Color.orange.opacity(0.55)
+                             : Color.black.opacity(0.35))
             Circle()
                 .stroke(editorVisible && selectedId == control.id
                         ? Color.yellow
-                        : Color.white.opacity(0.55),
+                        : Color.white.opacity(0.35),
                         lineWidth: editorVisible
                             && selectedId == control.id ? 3 : 1.5)
             if control.id == "move" || control.id == "steer" {
@@ -342,21 +310,15 @@ struct AdaptiveTouchHUD: View {
                     .frame(width: diameter * 0.42,
                            height: diameter * 0.42)
                     .offset(stickOffset)
-            } else {
-                VStack(spacing: 2) {
-                    Image(systemName: icon)
-                        .font(.system(size: diameter * 0.30,
-                                      weight: .bold))
-                    if !title.isEmpty {
-                        Text(title)
-                            .font(.system(size: max(9, diameter * 0.15),
-                                          weight: .bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.6)
-                    }
-                }
-                .foregroundStyle(.white)
-                .padding(4)
+            } else if !title.isEmpty {
+                Text(title)
+                    .font(.system(size: max(10, diameter * 0.17),
+                                  weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .foregroundStyle(.white)
+                    .shadow(color: .black, radius: 3)
+                    .padding(4)
             }
         }
         .frame(width: diameter, height: diameter)
@@ -464,7 +426,6 @@ struct AdaptiveTouchHUD: View {
     private func setAction(_ id: String, down: Bool) {
         switch id {
         case "punch": input.punchPressed = down
-        case "fire": input.firePressed = down
         case "block": input.blockPressed = down
         case "dodge": input.dodgePressed = down
         case "jump": input.jumpPressed = down
@@ -472,26 +433,8 @@ struct AdaptiveTouchHUD: View {
         case "accelerate": input.acceleratePressed = down
         case "brake": input.brakePressed = down
         case "handbrake": input.handbrakePressed = down
-        case "story":
-            // Cancellable pulse from the press: the old
-            // release-timer cleared a fast second tap (skip)
-            // before Playable ever saw its rising edge.
-            if down {
-                storyWorkItem?.cancel()
-                input.storyPressed = true
-                let work = DispatchWorkItem { [input] in
-                    input.storyPressed = false
-                }
-                storyWorkItem = work
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.15, execute: work)
-            }
         case "run", "turbo":
             if down { input.isRunning.toggle() }
-        case "district":
-            if down { input.districtRequest += 1 }
-        case "aim":
-            if down { input.isAiming.toggle() }
         default: break
         }
     }
@@ -508,7 +451,6 @@ struct AdaptiveTouchHUD: View {
         // Clear every momentary input, not only tracked presses:
         // a gesture cancelled by a mode/editor switch may never
         // deliver onEnded for its button.
-        input.firePressed = false
         input.punchPressed = false
         input.blockPressed = false
         input.dodgePressed = false
@@ -517,16 +459,9 @@ struct AdaptiveTouchHUD: View {
         input.acceleratePressed = false
         input.brakePressed = false
         input.handbrakePressed = false
-        // A pending story pulse must not fire into the next
-        // mode/editor state after releaseAll.
-        storyWorkItem?.cancel()
-        storyWorkItem = nil
-        input.storyPressed = false
         // Sprint/turbo is a shared toggle: it must not carry
         // across modes (turbo left on = Wei sprints after
         // exiting; sprint left on = instant turbo on entering).
-        // isAiming is NOT cleared here: toggling it is what
-        // triggers the mode change that calls releaseAll.
         input.isRunning = false
     }
 
@@ -573,8 +508,8 @@ struct AdaptiveTouchHUD: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let control = selected {
                 HStack(spacing: 14) {
-                    Text(label(for: control.id).0.isEmpty
-                         ? control.id : label(for: control.id).0)
+                    Text(label(for: control.id).isEmpty
+                         ? control.id : label(for: control.id))
                         .font(.subheadline.bold())
                         .foregroundStyle(.white)
                         .frame(width: 90, alignment: .leading)
@@ -606,7 +541,7 @@ struct AdaptiveTouchHUD: View {
                         }))
                         .foregroundStyle(.white)
                         .frame(width: 130)
-                        // Stick/aim/exit can never be hidden
+                        // Stick/exit can never be hidden
                         // (soft-lock); sanitized() enforces it.
                         .disabled(HUDLayoutStore.criticalIds
                             .contains(control.id))

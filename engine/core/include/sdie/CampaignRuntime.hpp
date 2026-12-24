@@ -9,9 +9,30 @@
 //    (CampaignIntro, metagame definition XML + dependency graph).
 //  - Objective chain: WTHK (3) + GU (29) from introObjectives()
 //    with indicator/blip/corona, VE (23) + NMC (10) from
-//    skookum::missionBindings() (name + $-caption, XML order).
+//    skookum::missionBindings() (name + $-caption, XML order)
+//    plus their indicator/blip/corona from the same objectives
+//    XML (Global.big entry 406, re-read 24.12.2026: VE 19/23
+//    and NMC 7/10 carry an indicator; the rest stay
+//    ScriptGated). GU M_GU_015 carries two enemy indicators.
 //  - Spawn anchor: GAME_INTRO_OPENING NIS marker centre
 //    (AnimationNIS entry 404) + WTHK force time/weather.
+//  - Intro anchors: gameplay objects (Game.big entry 4180,
+//    chunk 0xE7F23AEE, see GameplayObjects.hpp) identified by
+//    the plain string inside their record -- progression
+//    triggers WTHK / GU_1 / M_VE_START and character spawns
+//    Jackie / Conroy / Peddler (MrsBao as tea vendor is
+//    INFERRED and flagged). Position + quaternion are the
+//    record transform. Objects without an identifying string
+//    (Naz, Ming, the VE vendors, restore markers) stay
+//    unidentified: the symbol hash function is still unknown.
+//  - NIS camera clips: every intro scene has a *_CAMERA clip
+//    in its AnimationNIS entry (clip inventory re-read
+//    24.12.2026). Playback is NOT functional: the VE camera
+//    clip samples to a near-origin position with constant
+//    quaternion through HavokAnim (no world transform without
+//    the NIS marker/actor space), and the GAME_INTRO clips
+//    currently fail spline parsing ("scalar spline
+//    truncated"). No camera is faked from this.
 //
 // What is honestly BLOCKED (StatusOpen, never faked):
 //  - Objective activation order/timing, fail conditions and
@@ -56,6 +77,10 @@ struct RuntimeObjective {
     const char* blip;      // minimap blip type, "" when none
     Trigger trigger;
     const char* blockedReason; // "" for ReachIndicator
+    const char* corona = "";   // world corona type, "" when none
+    // Second indicator when the XML lists two (M_GU_015 enemy
+    // spawns); "" otherwise. Reaching either may complete it.
+    const char* indicator2 = "";
 };
 
 // Full intro objective chain in mission order, XML order inside
@@ -114,6 +139,43 @@ struct SpawnPlan {
 };
 SpawnPlan introSpawnPlan();
 
+// Gameplay object identified by its in-record string (see
+// header comment). pos/quat are the record transform in game
+// space (z-up). `inferred` marks the one role assignment that
+// is not string-proven (MrsBao -> tea vendor); everything else
+// is the string itself. These are progression triggers and
+// character spawns in the open world, NOT the intro player
+// spawn (that pose is still OPEN, see SpawnPlan).
+struct IntroAnchor {
+    const char* id;          // "GU_1", "Jackie", ...
+    const char* setName;     // gameplay set in Game.big 4180
+    int objectIndex;         // record index inside the set
+    std::uint32_t nameHash;  // symbol hash (function OPEN)
+    float pos[3];
+    float quat[4]; // xyzw
+    const char* identifiedBy; // in-record string
+    const char* role;
+    bool inferred;
+};
+const IntroAnchor* introAnchors(std::size_t& count);
+const IntroAnchor* findIntroAnchor(const char* id);
+// Marker anchor for an objective whose indicator object is
+// identified above, or nullptr when the indicator object is
+// not identified (most VE vendors, Ming, Naz) -- callers must
+// show no marker then instead of inventing a position.
+const IntroAnchor* markerAnchorForObjective(
+    const char* objectiveName);
+
+// NIS camera clip inventory per intro scene (AnimationNIS).
+// Existence is extracted fact; playback is OPEN (see header).
+struct NisCameraClip {
+    const char* scene;
+    const char* cameraClip; // chunk name in the scene entry
+    int clipCount;          // all clips in the entry
+    int cameraClipCount;    // CAMERA* clips (GAME_INTRO3: 3)
+};
+const NisCameraClip* introNisCameraClips(std::size_t& count);
+
 bool validateCampaignRuntime();
 
 } // namespace sdie::campaign
@@ -125,4 +187,9 @@ int sdie_campaign_validate();
 const char* sdie_campaign_spawn_slice();
 const char* sdie_campaign_spawn_scene();
 void sdie_campaign_spawn_anchor(float* out3);
+// Diagnostic counts: objectives with a real XML indicator,
+// identified intro anchors, NIS scenes with a camera clip.
+int sdie_campaign_reach_indicator_count();
+int sdie_campaign_anchor_count();
+int sdie_campaign_nis_camera_count();
 }

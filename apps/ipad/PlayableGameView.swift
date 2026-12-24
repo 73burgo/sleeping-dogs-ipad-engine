@@ -165,6 +165,11 @@ private func sdiePhysicsGroundHeight(
     _ x: Float, _ z: Float, _ referenceY: Float,
     _ upTolerance: Float, _ downTolerance: Float,
     _ outHeight: UnsafeMutablePointer<Float>?) -> Int32
+@_silgen_name("sdie_physics_ground_height_nearest")
+private func sdiePhysicsGroundHeightNearest(
+    _ x: Float, _ z: Float, _ referenceY: Float,
+    _ upTolerance: Float, _ downTolerance: Float,
+    _ outHeight: UnsafeMutablePointer<Float>?) -> Int32
 @_silgen_name("sdie_physics_vehicle_move")
 private func sdiePhysicsVehicleMove(
     _ pose: UnsafeMutablePointer<Float>?,
@@ -299,7 +304,10 @@ final class PlayableInputModel: ObservableObject {
     /// full-screen overlay), rendering continues.
     @Published var isOverlayPaused = false
     @Published var playerPosition = SIMD3<Float>(0, 0, 12)
-    @Published var infoText = "Hong Kong bei Nacht. Erkunde die Stadt, Wei."
+    /// Invented toast texts are no longer displayed anywhere
+    /// (fake-UI pass); kept only so existing assignments stay
+    /// harmless until the toast system is removed for good.
+    @Published var infoText = ""
     @Published var nearbyText = ""
     @Published var missionText = ""
     @Published var money = 0
@@ -1042,13 +1050,14 @@ struct PlayableGameView: UIViewRepresentable {
                 // flagged alpha-test materials (color.a < 0.5:
                 // foliage/fence/hair) punch through.
                 if (in.color.a < 0.1 && tex.a < 0.3) discard_fragment();
-                // Original 2012 grade (2.5 Teil C): the old flat
-                // 0.52 ambient x blue hemisphere washed the whole
-                // city blue-grey and killed texture contrast.
-                // Day = warm sun + warm ground bounce; night =
-                // low teal sky ambient so sodium/neon pools and
-                // emissive signs carry the scene, deep shadows.
-                float ambient = mix(0.42, 0.34, uniforms.night);
+                // Irradiance budget (wash fix): ambient + key on
+                // an up-facing surface must stay ~1.0 by day and
+                // ~0.6 at night before local warm pools. The old
+                // 0.42/0.34 ambient plus >1 key tint, >1 material
+                // tints and 1.18 night exposure multiplied the
+                // original diffuse ~2-3x, so asphalt (texel
+                // ~0.35) rendered 0.85 beige-white and bloomed.
+                float ambient = mix(0.30, 0.20, uniforms.night);
                 // Warm market lights along the street (night):
                 // three soft point lights, no shadow cost.
                 float3 warm = float3(0.0);
@@ -1067,7 +1076,12 @@ struct PlayableGameView: UIViewRepresentable {
                     for (int i = 0; i < 3; i++) {
                         float3 toLight = lp[i] - in.world;
                         float d = length(toLight);
-                        float att = min(30.0 / (1.0 + 0.20 * d * d), 1.10);
+                        // Physical falloff, no plateau: the old
+                        // min(30/(1+0.2d^2), 1.10) stayed at the
+                        // 1.10 cap out to ~11 m, so all three
+                        // camera-following lights flooded the
+                        // street flat beige at full strength.
+                        float att = 0.85 / (1.0 + 0.12 * d * d);
                         warm += float3(1.0, 0.55, 0.25) * att *
                             max(dot(n, toLight / max(d, 0.001)), 0.0);
                     }
@@ -1084,28 +1098,15 @@ struct PlayableGameView: UIViewRepresentable {
                                        float3(0.32, 0.46, 0.52),
                                        clamp(geometricNormal.y * 0.5 + 0.5, 0.0, 1.0));
                 float3 hemi = mix(hemiDay, hemiNight, uniforms.night);
-                float3 keyTint = mix(float3(1.12, 1.04, 0.90),
-                                     float3(0.45, 0.58, 0.72),
+                float3 keyTint = mix(float3(1.00, 0.95, 0.85),
+                                     float3(0.38, 0.48, 0.58),
                                      uniforms.night);
                 float3 rgb = tex.rgb * in.color.rgb *
                     (ambient * hemi +
                      keyTint * diffuse * shadowFactor + warm) * ao;
-                // World-space detail breakup on up-facing surfaces
-                // (2.5 fix): large ground/geo areas whose texture
-                // is missing, atlas-flat or mip-blurred must never
-                // read as one smooth blue/beige slab. Two hash
-                // scales (0.35 m grain, 2.8 m patchiness) modulate
-                // brightness only, so real texture detail stays.
-                if (geometricNormal.y > 0.7) {
-                    float2 gp = in.world.xz;
-                    float grain = fract(sin(dot(
-                        floor(gp * 2.8),
-                        float2(127.1, 311.7))) * 43758.5453);
-                    float patch = fract(sin(dot(
-                        floor(gp * 0.36),
-                        float2(269.5, 183.3))) * 28001.8384);
-                    rgb *= 0.86 + 0.20 * grain + 0.14 * patch;
-                }
+                // No invented detail breakup: ground brightness
+                // comes from the original diffuse, its normal
+                // map and the lights above only.
                 // Specular (2.2.0): diffuse alpha is the original
                 // specular mask; Blinn-Phong from the key light
                 // plus neon rim at night gives wet Hong Kong
@@ -1163,8 +1164,14 @@ struct PlayableGameView: UIViewRepresentable {
                 // whole lit scene bloomed instead. A small part is
                 // still added pre-tonemap so the sign face itself
                 // stays bright; day keeps roughly the old level.
+                // Threshold 1.5, rescaled so a 1.9 sign keeps
+                // its old 0.9 strength: ordinary material tints
+                // (ground was 1.30, mapped city 1.15) used to
+                // cross the old >1.0 threshold and add ~45% of
+                // the unlit diffuse after tonemapping at night
+                // -- the flat washed-out street, shadow-proof.
                 float3 emissiveColor = tex.rgb *
-                    max(in.color.rgb - 1.0, float3(0.0));
+                    max(in.color.rgb - 1.5, float3(0.0)) * 2.25;
                 rgb += emissiveColor * 0.35;
                 float distance = length(in.world - uniforms.cameraPosition);
                 float fog = 1.0 - exp(-distance * uniforms.fogDensity);
@@ -1180,10 +1187,10 @@ struct PlayableGameView: UIViewRepresentable {
                 // grey), saturation up, ACES shoulder, then a
                 // mild S-curve + teal-shadow/warm-highlight split
                 // tone like the 2012 original.
-                float exposure = mix(1.05, 1.18, uniforms.night);
+                float exposure = mix(0.92, 0.95, uniforms.night);
                 float luma = dot(rgb, float3(0.299, 0.587, 0.114));
                 rgb = mix(float3(luma), rgb,
-                          mix(1.22, 1.30, uniforms.night)) * exposure;
+                          mix(1.08, 1.12, uniforms.night)) * exposure;
                 rgb = clamp(rgb * (2.51 * rgb + 0.03) /
                             (rgb * (2.43 * rgb + 0.59) + 0.14),
                             0.0, 1.0);
@@ -3600,12 +3607,19 @@ struct PlayableGameView: UIViewRepresentable {
                 for index in peds.indices
                 where simd_length(SIMD2(peds[index].pos.x - player.x,
                                         peds[index].pos.z - player.z)) < 52 {
-                    if let y = physicsGroundHeight(
-                        x: peds[index].pos.x,
-                        z: peds[index].pos.z,
-                        referenceY: peds[index].pos.y,
-                        up: 1.0, down: 4.5) {
-                        peds[index].pos.y = y
+                    // Lane z is a coarse authored plane: the
+                    // real geo ground sits up to +2.21 m above
+                    // it (Night Market west deck, Phase 3
+                    // ground-truth). Nearest level within
+                    // [-4.5, +3.5] snaps peds onto that deck
+                    // without landing on stall props, which a
+                    // wide highest-pick window would do.
+                    var pedGroundY: Float = 0
+                    if sdiePhysicsGroundHeightNearest(
+                        peds[index].pos.x, peds[index].pos.z,
+                        peds[index].pos.y, 3.5, 4.5,
+                        &pedGroundY) == 1 {
+                        peds[index].pos.y = pedGroundY
                     }
                     peds[index].pos = physicsDepenetrate(
                         peds[index].pos, radius: 0.38)
@@ -3903,7 +3917,7 @@ struct PlayableGameView: UIViewRepresentable {
                 if driving {
                     input.infoText = "Nicht beim Fahren schlagen."
                 } else if sprinting {
-                    input.infoText = "Erst stehen bleiben — Kampfhaltung!"
+                    // Brake into the stance, no invented toast.
                     combatUntil = elapsed + 0.6
                 } else if elapsed >= blockUntil && elapsed >= dodgeUntil {
                     // Lock-on: face the nearest resident crowd
@@ -4933,7 +4947,7 @@ struct PlayableGameView: UIViewRepresentable {
                                 appendSkinnedMesh(
                                     mesh, matrices: matrices,
                                     origin: origin, facing: facing,
-                                    tint: SIMD4(1.15, 1.15, 1.15, 1),
+                                    tint: SIMD4(1.0, 1.0, 1.0, 1),
                                     into: &batches)
                             }
                             return
@@ -4949,8 +4963,8 @@ struct PlayableGameView: UIViewRepresentable {
                                         mesh, matrices: matrices,
                                         origin: origin, facing: facing,
                                         tint: mesh.textureIndex >= 0
-                                            ? SIMD4(1.15, 1.15, 1.15, 1)
-                                            : shirt * 1.2,
+                                            ? SIMD4(1.0, 1.0, 1.0, 1)
+                                            : shirt,
                                         into: &batches)
                                 }
                                 return
@@ -4964,7 +4978,7 @@ struct PlayableGameView: UIViewRepresentable {
                                 mesh, origin: origin, targetHeight: 1.82,
                                 maxFootprint: 1.6, rotationY: facing,
                                 tint: mesh.textureIndex >= 0
-                                    ? SIMD4(1.15, 1.15, 1.15, 1) : shirt * 1.2,
+                                    ? SIMD4(1.0, 1.0, 1.0, 1) : shirt,
                                 animPhase: phase, animAmount: amount,
                                 punch: punch, contactShadow: false,
                                 into: &batches)
@@ -4979,8 +4993,8 @@ struct PlayableGameView: UIViewRepresentable {
                             targetHeight: 0.53, maxFootprint: 0.6,
                             rotationY: facing,
                             tint: mesh.textureIndex >= 0
-                                ? SIMD4(1.15, 1.15, 1.15, 1)
-                                : SIMD4(1.35, 1.05, 0.85, 1),
+                                ? SIMD4(1.0, 1.0, 1.0, 1)
+                                : SIMD4(1.0, 0.78, 0.63, 1),
                             contactShadow: false,
                             into: &batches)
                     }
@@ -4989,10 +5003,10 @@ struct PlayableGameView: UIViewRepresentable {
                 for mesh in group {
                     let name = mesh.name.uppercased()
                     let tint: SIMD4<Float> = mesh.textureIndex >= 0
-                        ? SIMD4(1.15, 1.15, 1.15, 1)
+                        ? SIMD4(1.0, 1.0, 1.0, 1)
                         : name.contains("HEAD") || name.contains("FACE")
-                            ? SIMD4(1.35, 1.05, 0.85, 1)
-                            : shirt * 1.2
+                            ? SIMD4(1.0, 0.78, 0.63, 1)
+                            : shirt
                     appendRealMesh(mesh, origin: origin, targetHeight: 1.82,
                                    maxFootprint: 1.6, rotationY: facing,
                                    tint: tint, animPhase: phase,
@@ -5031,7 +5045,7 @@ struct PlayableGameView: UIViewRepresentable {
                     -offset.x * sin(facing) + offset.z * cos(facing))
                 appendBox(Box(center: origin + rotated, size: size,
                               texture: proceduralIndex(texture),
-                              color: color * 1.2, solid: false),
+                              color: color, solid: false),
                           rotationY: facing, into: &batches)
             }
         }
@@ -5143,8 +5157,10 @@ struct PlayableGameView: UIViewRepresentable {
                                 : namedTexture(
                                     ["V_PAINT01_D"],
                                     procedural: "paint"),
-                            SIMD4(color.x * 1.35, color.y * 1.35,
-                                  color.z * 1.35, 1))
+                            // Paint colour as-is: x1.35 on a
+                            // near-white swatch under warm
+                            // lights was the cream limo.
+                            SIMD4(color.x, color.y, color.z, 1))
                     } else if slotName.contains("GLASS") {
                         material = (
                             mapped ? partSlot
@@ -5163,7 +5179,7 @@ struct PlayableGameView: UIViewRepresentable {
                             SIMD4(1.0, 1.0, 1.0, 1))
                     } else if mapped {
                         material = (partSlot,
-                                    SIMD4(1.15, 1.15, 1.15, 1))
+                                    SIMD4(1.0, 1.0, 1.0, 1))
                     } else {
                         material = (
                             namedTexture(
@@ -5171,8 +5187,7 @@ struct PlayableGameView: UIViewRepresentable {
                                  "V_CUNGSAU01_MISC01_D",
                                  "MISC01_D"],
                                 procedural: "paint"),
-                            SIMD4(color.x * 1.1, color.y * 1.1,
-                                  color.z * 1.1, 1))
+                            SIMD4(color.x, color.y, color.z, 1))
                     }
                     appendRealMesh(
                         part, origin: center, targetHeight: 1.55,
@@ -5489,7 +5504,7 @@ struct PlayableGameView: UIViewRepresentable {
                     appendSkinnedMesh(
                         mesh, matrices: matrices, origin: origin,
                         facing: facing,
-                        tint: SIMD4(1.1, 1.1, 1.1, 1),
+                        tint: SIMD4(1.0, 1.0, 1.0, 1),
                         into: &batches)
                 }
             }
@@ -5618,7 +5633,7 @@ struct PlayableGameView: UIViewRepresentable {
                     appendSkinnedMesh(
                         mesh, matrices: matrices, origin: origin,
                         facing: facing + Float.pi,
-                        tint: SIMD4(1.1, 1.1, 1.1, 1), into: &batches)
+                        tint: SIMD4(1.0, 1.0, 1.0, 1), into: &batches)
                 }
             }
             // Enemies (2.1.0): real AM bodies, real thug clips;
@@ -5640,7 +5655,7 @@ struct PlayableGameView: UIViewRepresentable {
                 // plus the HUD counter prompt.
                 let tint: SIMD4<Float> = enemy.counterWindow
                     ? SIMD4(1.35, 0.85, 0.8, 1)
-                    : SIMD4(1.05, 1.0, 0.95, 1)
+                    : SIMD4(1.0, 0.95, 0.90, 1)
                 for mesh in bodyMeshes + headMeshes {
                     appendSkinnedMesh(
                         mesh, matrices: matrices, origin: enemy.pos,
@@ -6418,12 +6433,12 @@ struct PlayableGameView: UIViewRepresentable {
                 texName.contains("_ASI") ||
                 texName.hasPrefix("SGN_") ||
                 upperName.contains("SIGN")
-            // 2.5: ground and unmapped fallbacks were tinted
-            // below 1.0 on top of night ambient, which crushed
-            // streets/walls to dark blue or flat beige.
-            let tint: Float = isSign ? 1.9
-                : isGround ? (mapped ? 1.30 : 1.25)
-                : mapped ? 1.15 : 0.98
+            // Original diffuse unmultiplied (wash fix): ground
+            // 1.30 / mapped 1.15 boosts stacked with ambient,
+            // warm lights and exposure and crossed the shader
+            // emissive threshold. Only illuminated signs carry
+            // the >1.5 emissive encoding.
+            let tint: Float = isSign ? 1.9 : 1.0
             // Instance colour alpha encodes the material
             // class for the fragment shader: 0 = alpha-test
             // (foliage/fence), 0.25 = water surface, 1 =
@@ -6667,7 +6682,7 @@ struct PlayableGameView: UIViewRepresentable {
         private func appendRealMesh(
             _ mesh: RealMesh, origin: SIMD3<Float>, targetHeight: Float,
             maxFootprint: Float = 6, rotationY: Float = 0,
-            tint: SIMD4<Float> = SIMD4(1.25, 1.25, 1.25, 1),
+            tint: SIMD4<Float> = SIMD4(1.0, 1.0, 1.0, 1),
             animPhase: Float = 0, animAmount: Float = 0, punch: Float = -10,
             contactShadow: Bool = true,
             smallestAxisIsUp: Bool = false,

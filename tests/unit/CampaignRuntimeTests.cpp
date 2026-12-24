@@ -51,13 +51,80 @@ int main() {
     passed &= check(std::strcmp(chain[0].mission, "M_WTHK") == 0 &&
                         std::strcmp(chain[64].mission, "M_NMC") == 0,
                     "chain WTHK..NMC");
-    // VE/NMC have no indicator data: all ScriptGated, honestly.
+    // Indicators from the objectives XML (entry 406): VE 19/23
+    // and NMC 7/10 carry one; objectives without an <indicator>
+    // stay ScriptGated (WTHK 1 + GU 17 + VE 4 + NMC 3 = 25).
     std::size_t scriptGated = 0;
     for (std::size_t i = 0; i < count; ++i) {
         if (chain[i].trigger == Trigger::ScriptGated) ++scriptGated;
     }
-    passed &= check(scriptGated >= 33,
-                    "VE+NMC objectives script-gated");
+    passed &= check(scriptGated == 25,
+                    "script-gated = XML objectives w/o indicator");
+    passed &= check(sdie_campaign_reach_indicator_count() == 40,
+                    "40 objectives with real XML indicator");
+    const RuntimeObjective* veFirst = nullptr;
+    const RuntimeObjective* gu015 = nullptr;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::strcmp(chain[i].name,
+                        "M_VE_GO_TO_FIRST_VENDOR") == 0) {
+            veFirst = &chain[i];
+        }
+        if (std::strcmp(chain[i].name, "M_GU_015") == 0) {
+            gu015 = &chain[i];
+        }
+    }
+    passed &= check(veFirst != nullptr &&
+                        std::strcmp(veFirst->indicator,
+                                    "VEMission-KwanVendor:spawn") ==
+                            0 &&
+                        std::strcmp(veFirst->blip, "social") == 0,
+                    "VE first vendor indicator/blip from XML");
+    passed &= check(gu015 != nullptr &&
+                        std::strcmp(gu015->indicator2,
+                                    "GUMission-Spawner_ConroyThug_"
+                                    "02:spawn") == 0,
+                    "M_GU_015 second enemy indicator");
+
+    // Intro anchors identified by in-record string (Game.big
+    // entry 4180); unidentified indicator objects get no marker.
+    passed &= check(sdie_campaign_anchor_count() == 7,
+                    "7 identified intro anchors");
+    const IntroAnchor* jackie = findIntroAnchor("Jackie");
+    passed &= check(jackie != nullptr && !jackie->inferred &&
+                        std::abs(jackie->pos[0] - 1059.115F) <
+                            0.01F &&
+                        std::abs(jackie->pos[1] - (-41.165F)) <
+                            0.01F,
+                    "Jackie spawn anchor transform");
+    const IntroAnchor* mrsBao = findIntroAnchor("MrsBao");
+    passed &= check(mrsBao != nullptr && mrsBao->inferred,
+                    "MrsBao tea-vendor role flagged inferred");
+    passed &= check(markerAnchorForObjective("M_GU_002") ==
+                        jackie,
+                    "follow-Jackie marker anchor");
+    passed &= check(
+        markerAnchorForObjective("M_NMC_FIND_MING") == nullptr &&
+            markerAnchorForObjective("M_VE_GO_TO_FIRST_VENDOR") ==
+                nullptr &&
+            markerAnchorForObjective("M_WTHK_Follow_Naz") ==
+                nullptr,
+        "no invented marker for unidentified objects");
+
+    // NIS camera clip inventory: all 20 intro scenes have one;
+    // playback stays OPEN (no fake camera).
+    passed &= check(sdie_campaign_nis_camera_count() == 20,
+                    "20 NIS scenes with camera clip");
+    std::size_t cameraCount = 0;
+    const NisCameraClip* cameras =
+        introNisCameraClips(cameraCount);
+    passed &= check(cameraCount == 20 &&
+                        std::strcmp(cameras[0].scene,
+                                    "GAME_INTRO_OPENING") == 0 &&
+                        std::strcmp(cameras[0].cameraClip,
+                                    "NIS_GAME_INTRO_OPENING_"
+                                    "CAMERA") == 0 &&
+                        cameras[0].clipCount == 22,
+                    "GAME_INTRO_OPENING camera clip inventory");
 
     // Spawn plan: original intro anchor, not Night Market.
     const SpawnPlan plan = introSpawnPlan();

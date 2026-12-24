@@ -459,6 +459,16 @@ struct AssetExtractionStats: Sendable, Codable {
     var vehicleDataPayload: Data? = nil
     /// German localization chunks (UI.big german_*, 2.1.0).
     var localizedChunks: [String: Data] = [:]
+    /// Original Scaleform GFx movie chunks by name (UI.big
+    /// chunk 0x442A39D9), whole-chunk like localizedChunks.
+    /// Translated by core GfxMovie (display-list evaluator);
+    /// Hud/MainMenu/PauseMenu/MinimapIcons/WorldMap/Loading/
+    /// GfxFontLib plus the movies Hud/MainMenu import
+    /// (RaceHud, CombatMeter, Buff, RadioStations,
+    /// GameplayHelp, FullscreenFX, AccordionMenu). No movie
+    /// ships in the repo; all bytes come from the user's
+    /// UI.big at scan time.
+    var gfxChunks: [String: Data] = [:]
     /// Global MeshInfo id -> Game.big entry index, built from every
     /// decoded entry; scene refs resolve through it (lazy decode).
     var meshEntryByResourceId: [String: Int] = [:]
@@ -1248,7 +1258,7 @@ final class GameDataImportModel: ObservableObject {
         guard let cacheURL,
               let data = try? Data(contentsOf: cacheURL),
               let cache = try? JSONDecoder().decode(ExtractionCache.self, from: data),
-              cache.version == 34, !cache.previews.isEmpty || !cache.stats.realMeshes.isEmpty
+              cache.version == 35, !cache.previews.isEmpty || !cache.stats.realMeshes.isEmpty
         else { return false }
         result = cache.result
         realTextures = cache.previews
@@ -1276,7 +1286,7 @@ final class GameDataImportModel: ObservableObject {
             }
             return copy
         }
-        let cache = ExtractionCache(version: 34, result: result,
+        let cache = ExtractionCache(version: 35, result: result,
                                     previews: Array(cachedPreviews),
                                     stats: stats)
         Task.detached(priority: .utility) {
@@ -2349,7 +2359,14 @@ final class GameDataImportModel: ObservableObject {
         // LOADING_BACKGROUND_01, 704 = CCHAR_PAUSED, 1028 =
         // ICON_LOADING, 52 = ICON_PAUSE_*, 351 =
         // PAUSE_LOGO_POLICE_BLUR, 443 = BACKING_9SLICE_LARGE.
-        case "ui.bix": priorityEntries = [526, 1866, 265, 109, 704, 1028, 52, 351, 443, 1325, 1402, 2063, 1994, 372, 463, 54, 980]
+        // GFx movies (offline-verified entries): 657 Hud,
+        // 1932 MainMenu, 2053 PauseMenu, 1368 MinimapIcons,
+        // 491 WorldMap, 909 Loading, 1986 GfxFontLib, plus
+        // imported movies 979 RaceHud, 1509 CombatMeter,
+        // 484 Buff, 1563 RadioStations, 739 GameplayHelp,
+        // 436 FullscreenFX, 1398 AccordionMenu.
+        case "ui.bix": priorityEntries = [526, 1866, 265, 109, 704, 1028, 52, 351, 443, 1325, 1402, 2063, 1994, 372, 463, 54, 980,
+            657, 1932, 2053, 1368, 491, 909, 1986, 979, 1509, 484, 1563, 739, 436, 1398]
         case "animationnis.bix": priorityEntries = [13]
         case "global.bix": priorityEntries = [421, 343, 352, 809]
         // 12 = LIMO01 body, 14 = WHEELSTYLE12 wheel mesh,
@@ -2505,6 +2522,22 @@ final class GameDataImportModel: ObservableObject {
                     payload: decoded.payload, names: wanted)
                 where stats.localizedChunks[name] == nil {
                     stats.localizedChunks[name] = data
+                }
+            }
+            if archiveName == "ui.bix" {
+                // Original GFx movies, whole-chunk by name.
+                // Entry indexes above are only a priority hint;
+                // the chunk name inside the payload decides.
+                let wanted: Set<String> = [
+                    "Hud", "MainMenu", "PauseMenu", "MinimapIcons",
+                    "WorldMap", "Loading", "GfxFontLib",
+                    "RaceHud", "CombatMeter", "Buff",
+                    "RadioStations", "GameplayHelp",
+                    "FullscreenFX", "AccordionMenu"]
+                for (name, data) in Self.extractNamedChunks(
+                    payload: decoded.payload, names: wanted)
+                where stats.gfxChunks[name] == nil {
+                    stats.gfxChunks[name] = data
                 }
             }
             if archiveName == "animationnis.bix" && entry.index == 13 {

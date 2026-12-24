@@ -227,6 +227,57 @@ int main() {
         check(viaBridge & FlagGroundTriangles,
               "C bridge: NM04 ground triangles");
     }
+    // Lane-to-geo level pick (Phase 3 Teil A, measured levels
+    // from the original Night Market lanes): lane z is exactly
+    // 16.00 across the market; east geo ground is 16.11/16.23,
+    // the raised west deck is 18.10/18.21, stall props sit at
+    // ~19.3-21.7, awnings/roofs at laneZ+4.62 and above. The
+    // nearest level in [ref-6, ref+3.5] is the ground plane;
+    // the highest level in that window is a prop at 128/2325
+    // truth samples (nearest: 2/2325, docs/GROUND-TRUTH.md).
+    {
+        float out = -1.0F;
+        const float west[] = {18.10F, 18.21F, 21.37F};
+        check(pickGroundLevel(west, 3, 16.0F, kLaneLevelDown,
+                              kLaneLevelUp, out) &&
+                  std::fabs(out - 18.10F) < 0.001F,
+              "west deck: nearest level to lane z is the deck");
+        const float east[] = {16.11F, 16.23F, 19.30F, 20.88F};
+        check(pickGroundLevel(east, 4, 16.0F, kLaneLevelDown,
+                              kLaneLevelUp, out) &&
+                  std::fabs(out - 16.11F) < 0.001F,
+              "east market: nearest level is geo ground, not prop");
+        // Crowd snap while walking: reference = previous feet.
+        check(pickGroundLevel(west, 3, 16.23F, 4.5F, kLaneLevelUp,
+                              out) &&
+                  std::fabs(out - 18.10F) < 0.001F,
+              "crowd snap climbs the west deck edge");
+        // Measured transition levels at the deck edge (lane 989
+        // d=64-68): intermediate tread 16.45, then east ground.
+        const float edge[] = {16.22F, 16.45F};
+        check(pickGroundLevel(edge, 2, 18.12F, 4.5F, kLaneLevelUp,
+                              out) &&
+                  std::fabs(out - 16.45F) < 0.001F,
+              "crowd snap drops back via transition tread");
+        // North loop: only awning/roof levels above the band --
+        // no level qualifies, no invented floor.
+        const float roofOnly[] = {20.82F, 22.02F, 54.10F};
+        check(!pickGroundLevel(roofOnly, 3, 14.10F, kLaneLevelDown,
+                               kLaneLevelUp, out),
+              "roof-only levels above band: no ground invented");
+        check(!pickGroundLevel(nullptr, 0, 16.0F, kLaneLevelDown,
+                               kLaneLevelUp, out),
+              "no levels: no ground");
+        const float withNan[] = {std::nanf(""), 18.10F};
+        check(pickGroundLevel(withNan, 2, 16.0F, kLaneLevelDown,
+                              kLaneLevelUp, out) &&
+                  std::fabs(out - 18.10F) < 0.001F,
+              "NaN level ignored");
+        check(sdie_ground_pick_level(west, 3, 16.0F, kLaneLevelDown,
+                                     kLaneLevelUp, &out) == 1 &&
+                  std::fabs(out - 18.10F) < 0.001F,
+              "C bridge: west deck level pick");
+    }
     realFixtureGate();
     std::printf("%s (%d failures)\n",
                 failures == 0 ? "ALL OK" : "FAILED", failures);

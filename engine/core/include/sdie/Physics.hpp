@@ -210,6 +210,17 @@ int sdie_physics_ground_height(float x, float z, float referenceY,
                                float upTolerance, float downTolerance,
                                float* outHeight);
 
+// Nearest-level ground height for lane-following actors (crowd):
+// lane z is a coarse authored plane, real geo ground can sit
+// metres above it (Night Market west deck +2.10 m); nearest
+// level to the reference avoids stall-prop picks that a wide
+// highest-pick window makes (Phase 3 Teil A). 1 found, 0 none.
+int sdie_physics_ground_height_nearest(float x, float z,
+                                       float referenceY,
+                                       float upTolerance,
+                                       float downTolerance,
+                                       float* outHeight);
+
 // pose in/out: position xyz, yaw; delta xyz (y ignored);
 // footprint: halfLength, halfWidth, height, stepHeight
 // out: hit, normal x, normal z, penetration, grounded, groundY,

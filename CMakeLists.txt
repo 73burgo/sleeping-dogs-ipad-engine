@@ -34,6 +34,7 @@ add_library(sdie_core STATIC
     engine/core/src/EngineInfo.cpp
     engine/core/src/FrameStats.cpp
     engine/core/src/GameDataInventory.cpp
+    engine/core/src/GameplayObjects.cpp
     engine/core/src/GfxMovie.cpp
     engine/core/src/GroundClassify.cpp
     engine/core/src/HavokAnim.cpp
@@ -47,6 +48,7 @@ add_library(sdie_core STATIC
     engine/core/src/SceneChunk.cpp
     engine/core/src/Traffic.cpp
     engine/core/src/SkookumGameslice.cpp
+    engine/core/src/SkookumRuntime.cpp
     engine/core/src/StoryMissions.cpp
     engine/core/src/VehicleData.cpp
     engine/core/src/VehiclePhysics.cpp
@@ -118,6 +120,22 @@ if(SDIE_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_link_libraries(sdie_campaign_tests PRIVATE sdie_core)
     sdie_enable_warnings(sdie_campaign_tests)
     add_test(NAME sdie_campaign_tests COMMAND sdie_campaign_tests)
+
+    add_executable(sdie_gameplay_objects_tests
+        tests/unit/GameplayObjectsTests.cpp)
+    target_link_libraries(sdie_gameplay_objects_tests
+        PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_gameplay_objects_tests)
+    add_test(NAME sdie_gameplay_objects_tests
+        COMMAND sdie_gameplay_objects_tests)
+
+    add_executable(sdie_skookum_runtime_tests
+        tests/unit/SkookumRuntimeTests.cpp)
+    target_link_libraries(sdie_skookum_runtime_tests
+        PRIVATE sdie_core)
+    sdie_enable_warnings(sdie_skookum_runtime_tests)
+    add_test(NAME sdie_skookum_runtime_tests
+        COMMAND sdie_skookum_runtime_tests)
 
     add_executable(sdie_physics_tests tests/unit/PhysicsFoundationTests.cpp)
     target_link_libraries(sdie_physics_tests PRIVATE sdie_core)

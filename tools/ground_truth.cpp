@@ -1847,6 +1847,7 @@ int main(int argc, char** argv) {
                 bool graphCarry;
                 float seedHi = 1.2f; // wide-seed top vs laneZ
                 bool graphFallback = false; // drop poisoned carry
+                int seedMode = 0; // 0 highest, 1 nearest laneZ, 2 lowest
             };
             auto runWalk = [&](const std::vector<WRun>& runs,
                                const WalkCfg& cfg) {
@@ -1902,9 +1903,20 @@ int main(int argc, char** argv) {
                                     ? wp.laneZ - 6.0f : wp.laneZ - cfg.down;
                                 const float hi = cfg.seedWide
                                     ? wp.laneZ + cfg.seedHi : wp.laneZ + cfg.up;
-                                for (float z : wp.levels)
-                                    if (z >= lo && z <= hi)
+                                for (float z : wp.levels) {
+                                    if (z < lo || z > hi) continue;
+                                    if (cfg.seedMode == 1) {
+                                        if (best < -1e8f ||
+                                            std::fabs(z - wp.laneZ) <
+                                                std::fabs(best - wp.laneZ))
+                                            best = z;
+                                    } else if (cfg.seedMode == 2) {
+                                        if (best < -1e8f || z < best)
+                                            best = z;
+                                    } else {
                                         best = std::max(best, z);
+                                    }
+                                }
                                 if (!cfg.seedWide && !cfg.highest) {
                                     best = -1e9f;
                                     for (float z : wp.levels)
@@ -2005,6 +2017,58 @@ int main(int argc, char** argv) {
             runWalk(runs01, {"W14 W11 + graph carry w/ fallback",
                              0.1f, true, 0.55f, 1.0f, true, false, true,
                              3.5f, true});
+            runWalk(runs01, {"W15 runtime window, geo seed NEAREST hi=+3.5 0.1m",
+                             0.1f, true, 0.45f, 4.5f, true, false, false,
+                             3.5f, false, 1});
+            std::vector<char> bestCrowd = runWalk(
+                runs01, {"W16 crowd snap nearest-to-feet [feet-4.5,feet+3.5] geo seed nearest 0.1m",
+                             0.1f, false, 3.5f, 4.5f, true, false, false,
+                             3.5f, false, 1});
+            {
+                std::map<int, long> unc;
+                for (std::size_t i = 0; i < samples.size(); ++i)
+                    if (samples[i].pedestrian && !bestCrowd[i])
+                        unc[diag[i].cat]++;
+                std::printf("[walk W16 uncovered by cat]");
+                for (auto& kv : unc)
+                    std::printf(" cat%d=%ld", kv.first, kv.second);
+                std::printf("\n");
+            }
+            runWalk(runs01, {"W17 nearest-to-feet [feet-1,feet+3.5] geo seed nearest 0.1m",
+                             0.1f, false, 3.5f, 1.0f, true, false, false,
+                             3.5f, false, 1});
+            runWalk(runs05, {"W18 crowd snap W16 at 0.5m",
+                             0.5f, false, 3.5f, 4.5f, true, false, false,
+                             3.5f, false, 1});
+            // Feet trace W16 (crowd snap) on transition lanes.
+            for (int tl : {985, 989, 990}) {
+                for (const WRun& run : runs01) {
+                    if (run.lane != tl) continue;
+                    float feet = 0; bool have = false;
+                    std::printf("[trace W16 lane %d]", tl);
+                    for (std::size_t k = 0; k < run.pts.size(); ++k) {
+                        const WPoint& wp = run.pts[k];
+                        float bestLvl = -1e9f;
+                        const float ref = have ? feet : wp.laneZ;
+                        const float lo = have ? feet - 4.5f : wp.laneZ - 6.0f;
+                        const float hi = have ? feet + 3.5f : wp.laneZ + 3.5f;
+                        for (float z : wp.levels)
+                            if (z >= lo && z <= hi &&
+                                (bestLvl < -1e8f ||
+                                 std::fabs(z - ref) <
+                                     std::fabs(bestLvl - ref)))
+                                bestLvl = z;
+                        if (bestLvl > -1e8f) {
+                            feet = bestLvl; have = true;
+                        }
+                        if (k % 40 == 0)
+                            std::printf(" d=%.0f:%s%.2f", wp.dist,
+                                        bestLvl > -1e8f ? "" : "LOST@",
+                                        have ? feet : wp.laneZ);
+                    }
+                    std::printf("\n");
+                }
+            }
             {
                 std::map<int, long> unc, uncLane;
                 for (std::size_t i = 0; i < samples.size(); ++i)
@@ -2182,6 +2246,54 @@ int main(int argc, char** argv) {
                     std::printf(" %s=%ld", kv.first.c_str(), kv.second);
                 std::printf("\n");
             }
+        }
+        // Nearest-level seed validation (crowd snap rule candidate).
+        {
+            for (int mode = 1; mode <= 2; ++mode) {
+                long exists = 0, propPick = 0, agree = 0;
+                double diffSum = 0;
+                std::map<int, long> byCat;
+                for (std::size_t i = 0; i < samples.size(); ++i) {
+                    if (!samples[i].pedestrian) continue;
+                    hitsAt(samples[i].x, samples[i].y, hits);
+                    float best = -1e9f;
+                    for (const Hit& h : hits) {
+                        if (!isFlat(h) ||
+                            h.z < samples[i].laneZ - 6.0f ||
+                            h.z > samples[i].laneZ + 3.5f)
+                            continue;
+                        if (mode == 1) {
+                            if (best < -1e8f ||
+                                std::fabs(h.z - samples[i].laneZ) <
+                                    std::fabs(best - samples[i].laneZ))
+                                best = h.z;
+                        } else if (best < -1e8f || h.z < best) {
+                            best = h.z;
+                        }
+                    }
+                    if (best < -1e8f) continue;
+                    ++exists;
+                    byCat[diag[i].cat]++;
+                    if (samples[i].truth) {
+                        diffSum += std::fabs(best - samples[i].truthZ);
+                        if (best > samples[i].truthZ + 0.55f) ++propPick;
+                        else ++agree;
+                    }
+                }
+                std::printf("[seed %s hi=+3.5] ped exists=%ld/3147 "
+                            "truthAgree=%ld propPick=%ld mean|diff|=%.3f "
+                            "byCat:", mode == 1 ? "NEAREST-laneZ" : "LOWEST",
+                            exists, agree, propPick,
+                            agree + propPick > 0
+                                ? diffSum / static_cast<double>(agree + propPick)
+                                : 0.0);
+                for (auto& kv : byCat)
+                    std::printf(" cat%d=%ld", kv.first, kv.second);
+                std::printf("\n");
+            }
+            // Stateless crowd snap: nearest level to laneZ per sample
+            // is exactly the NEAREST seed existence above (2920);
+            // uncovered = cat2 + cat5 (no level in band).
         }
         // Images: category map, longitudinal + cross sections.
         {

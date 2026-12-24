@@ -704,6 +704,20 @@ extern "C" int sdie_physics_ground_height(float x, float z,
     return found ? 1 : 0;
 }
 
+extern "C" int sdie_physics_ground_height_nearest(
+    float x, float z, float referenceY, float upTolerance,
+    float downTolerance, float* outHeight) {
+    if (outHeight == nullptr || !finiteFloat(x) || !finiteFloat(z) ||
+        !finiteFloat(referenceY)) {
+        return -1;
+    }
+    sdie::Vec3 normal{};
+    const bool found = bridgeWorld().groundHeightNearestAt(
+        x, z, referenceY, upTolerance, downTolerance,
+        sdie::collision::Params{}, *outHeight, normal);
+    return found ? 1 : 0;
+}
+
 extern "C" int sdie_physics_vehicle_move(float* pose,
                                          const float* delta,
                                          float yawDelta,

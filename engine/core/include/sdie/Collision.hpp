@@ -107,6 +107,20 @@ struct Contact {
                                   const Params& params, float& outHeight,
                                   Vec3& outNormal) noexcept;
 
+// Same query, but picks the walkable surface NEAREST referenceY
+// instead of the highest in the window. For lane-following
+// actors (crowd): lane z is a coarse authored plane and the
+// real geo ground can sit metres above it (Night Market west
+// deck +2.10 m, Phase 3 Teil A); a highest-pick window wide
+// enough to reach that deck also lands on stall props, while
+// the nearest level is the ground plane (measured: 2/2325
+// prop picks vs 128/2325 for highest, docs/GROUND-TRUTH.md).
+[[nodiscard]] bool groundHeightNearestAt(
+    float x, float z, float referenceY, float upTolerance,
+    float downTolerance, std::span<const Aabb> boxes,
+    std::span<const Triangle> triangles, const Params& params,
+    float& outHeight, Vec3& outNormal) noexcept;
+
 // Wall slide: remove the component of `movement` that points into the
 // wall, keeping the tangential part. `normal` need not be unit; a
 // zero normal returns the movement unchanged. Movement away from the
@@ -196,6 +210,11 @@ class World {
                                       const Params& params,
                                       float& outHeight,
                                       Vec3& outNormal) const;
+    // Nearest-level variant for lane-following actors (crowd).
+    [[nodiscard]] bool groundHeightNearestAt(
+        float x, float z, float referenceY, float upTolerance,
+        float downTolerance, const Params& params, float& outHeight,
+        Vec3& outNormal) const;
     // Deepest solid wall contact (uncapped: spawn-inside checks
     // must see deep penetration the mover refuses to teleport out
     // of).

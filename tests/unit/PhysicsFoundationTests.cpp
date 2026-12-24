@@ -254,6 +254,35 @@ int main() {
               "ramp ground height interpolates with slope normal");
     }
 
+    // --- Nearest-level ground (crowd lane snap, Phase 3):
+    //     measured Night Market levels relative to lane z=0:
+    //     west deck +2.10, stall prop +3.30. Highest-pick in a
+    //     wide window lands on the prop; nearest-pick on deck.
+    {
+        World world;
+        world.setShapes(
+            std::vector<BoxShape>{
+                box(-20, 1.10F, -20, 20, 2.10F, 20, ShapeGround),
+                box(-2, 3.20F, -2, 2, 3.30F, 2, ShapeGround)},
+            {});
+        float height = -99;
+        Vec3 normal{};
+        check(world.groundHeightAt(0, 0, 0, 3.5F, 4.5F,
+                                   collision::Params{}, height,
+                                   normal) &&
+                  near(height, 3.30F),
+              "highest-pick wide window lands on stall prop");
+        check(world.groundHeightNearestAt(0, 0, 0, 3.5F, 4.5F,
+                                          collision::Params{}, height,
+                                          normal) &&
+                  near(height, 2.10F),
+              "nearest-pick snaps crowd to west deck level");
+        check(!world.groundHeightNearestAt(0, 0, 0, 1.0F, 4.5F,
+                                           collision::Params{}, height,
+                                           normal),
+              "old up=1.0 crowd window misses deck (sunk NPCs)");
+    }
+
     // --- Vehicle OBB: wall, corner rotation, kerb, ground. ---
     {
         World world;

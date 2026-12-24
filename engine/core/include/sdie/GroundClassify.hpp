@@ -32,6 +32,7 @@
 //
 // Coordinates are game space (x/y ground plane, z up), metres.
 
+#include <cstddef>
 #include <cstdint>
 
 namespace sdie::ground {
@@ -64,6 +65,31 @@ struct Input {
 
 [[nodiscard]] std::uint32_t classify(const Input& input) noexcept;
 
+// Lane-to-geo level pick (Phase 3 Teil A, measured on the
+// original Night Market lanes, docs/GROUND-TRUTH.md): lane z is
+// a coarse authored plane (exactly 16.00 across the whole
+// market), while the real geo ground sits +0.11..+0.25 m above
+// it in the east and +2.10 m above it on the raised west deck.
+// No pedestrian sample has its nearest flat surface in the
+// empty band (+2.90, +4.62) m above lane z; above that band
+// only awnings/roofs follow. Seeding/snapping an actor that
+// follows a lane must therefore accept levels up to
+// kLaneLevelUp above the lane reference, and must pick the
+// level NEAREST the reference -- picking the highest level in
+// that window lands on stall props at 128/2325 truth samples,
+// nearest at only 2/2325 (mean |diff| 0.114 m).
+inline constexpr float kLaneLevelDown = 6.0F;
+inline constexpr float kLaneLevelUp = 3.5F;
+
+// Nearest candidate level to referenceZ within
+// [referenceZ - down, referenceZ + up]; ties go to the higher
+// level. Returns false when no finite candidate qualifies
+// (caller keeps its fallback; no invented floor).
+[[nodiscard]] bool pickGroundLevel(const float* levels,
+                                   std::size_t count, float referenceZ,
+                                   float down, float up,
+                                   float& outLevel) noexcept;
+
 } // namespace sdie::ground
 
 extern "C" {
@@ -74,4 +100,8 @@ std::uint32_t sdie_ground_classify(const char* name, std::uint32_t w2,
                                    float extentZ, float loZ, float hiZ,
                                    float groundZ, float reach,
                                    float distance, float diag);
+// Nearest-level pick (see pickGroundLevel). 1 found, 0 none.
+int sdie_ground_pick_level(const float* levels, int count,
+                           float referenceZ, float down, float up,
+                           float* outLevel);
 }

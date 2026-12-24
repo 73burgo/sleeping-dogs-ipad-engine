@@ -93,6 +93,28 @@ private func sdieIntroStatusGap(
 private func sdieMinimapPixel(_ gameX: Float, _ gameY: Float,
                               _ out: UnsafeMutablePointer<Float>?)
 
+// GFx translator bridge (GfxMovie.cpp): evaluates the named
+// instance in the original movie's display list and returns
+// [tx, ty, boundsXmin, boundsYmin, boundsXmax, boundsYmax,
+// alpha, hasBounds] in stage points (1280x720). HUD layout
+// anchors come from Burhan's Hud movie, not SwiftUI guesses.
+@_silgen_name("sdie_gfx_anchor")
+private func sdieGfxAnchor(_ chunk: UnsafePointer<UInt8>?,
+                           _ size: Int,
+                           _ instanceName: UnsafePointer<CChar>?,
+                           _ out: UnsafeMutablePointer<Float>?) -> Int32
+// CampaignRuntime bridge (diagnostic): objectives with a real
+// XML indicator, string-identified intro anchors, NIS scenes
+// with a camera clip. Counts only -- gameplay wiring (spawn/
+// trigger/NIS playback) is still OPEN, see
+// docs/FINAL-RESET-CAMPAIGN.md.
+@_silgen_name("sdie_campaign_reach_indicator_count")
+private func sdieCampaignReachIndicatorCount() -> Int32
+@_silgen_name("sdie_campaign_anchor_count")
+private func sdieCampaignAnchorCount() -> Int32
+@_silgen_name("sdie_campaign_nis_camera_count")
+private func sdieCampaignNisCameraCount() -> Int32
+
 private func locDE(_ key: UInt32, _ fallback: String) -> String {
     var buffer = [CChar](repeating: 0, count: 1024)
     let length = sdieLocLookup(key, &buffer, Int32(buffer.count))
@@ -117,6 +139,12 @@ struct ContentView: View {
     @State private var lastCameraDrag: CGSize?
     /// Decoded UI textures by name, built once (never per frame).
     @State private var uiImages: [String: UIImage] = [:]
+    /// Original GFx anchors by "Movie/instance" (stage points,
+    /// see sdie_gfx_anchor), filled once the Hud/MainMenu/
+    /// PauseMenu chunks are extracted. Empty until then; the
+    /// HUD falls back to its previous sizes, never to invented
+    /// "original" numbers.
+    @State private var gfxAnchors: [String: [Float]] = [:]
     @State private var uiLoadRequested: Set<String> = []
     @State private var showMainMenu = true
     @State private var menuPanel = ""
@@ -236,6 +264,7 @@ struct ContentView: View {
         .task {
             syncOverlayPause()
             gameDataImporter.startAutomaticallyIfNeeded()
+            loadGfxAnchors()
             loadCoreUITextures()
             loadStorySave()
             gameAudio.attach(
@@ -277,6 +306,9 @@ struct ContentView: View {
                    role: .destructive) { startNewGame() }
             Button(locDE(0x75D554FE, "ZURÜCK"), role: .cancel) {}
         }
+        .onChange(of: gameDataImporter.extractionStats.gfxChunks.count) { _, _ in
+            loadGfxAnchors()
+        }
         .onChange(of: gameDataImporter.extractionStats.uiTextureEntryByName.count) { _, _ in
             loadCoreUITextures()
             loadMinimapTiles()
@@ -312,6 +344,64 @@ struct ContentView: View {
         .persistentSystemOverlays(.hidden)
     }
 
+    // MARK: - Original GFx anchors (Hud/MainMenu/PauseMenu)
+
+    private func loadGfxAnchors() {
+        let wanted: [(String, String)] = [
+            ("Hud", "mcOuterRing"), ("Hud", "circle_mask"),
+            ("Hud", "mc_Money"), ("Hud", "mc_HealthBar"),
+            ("Hud", "mcHeatMeter"), ("Hud", "mc_regionIndicator"),
+            ("Hud", "mc_Reticle"),
+            ("MainMenu", "mc_header"), ("MainMenu", "mc_cchar"),
+            ("PauseMenu", "mc_header"), ("PauseMenu", "mc_cchar"),
+            ("Loading", "tf_hintBody"),
+        ]
+        var anchors: [String: [Float]] = [:]
+        for (movie, instance) in wanted {
+            guard let chunk =
+                    gameDataImporter.extractionStats.gfxChunks[movie]
+            else { continue }
+            var out = [Float](repeating: 0, count: 8)
+            let status = chunk.withUnsafeBytes { buffer in
+                instance.withCString { name in
+                    sdieGfxAnchor(
+                        buffer.baseAddress?
+                            .assumingMemoryBound(to: UInt8.self),
+                        chunk.count, name, &out)
+                }
+            }
+            if status == 1 {
+                anchors["\(movie)/\(instance)"] = out
+            }
+        }
+        if !anchors.isEmpty {
+            gfxAnchors = anchors
+        }
+    }
+
+    /// Minimap mask diameter in screen points from the
+    /// original Hud movie: circle_mask bounds are 139 pt on
+    /// the 720 pt stage (offline-verified), the outer ring
+    /// 256 pt. Falls back to the previous 196 sizing until
+    /// the Hud chunk is extracted.
+    private var minimapMaskDiameter: CGFloat {
+        let screenHeight = min(UIScreen.main.bounds.width,
+                               UIScreen.main.bounds.height)
+        guard let mask = gfxAnchors["Hud/circle_mask"],
+              mask[7] > 0, mask[4] > mask[2] else { return 196 }
+        return CGFloat(mask[4] - mask[2]) / 720 * screenHeight
+    }
+
+    private var minimapRingDiameter: CGFloat {
+        let screenHeight = min(UIScreen.main.bounds.width,
+                               UIScreen.main.bounds.height)
+        guard let ring = gfxAnchors["Hud/mcOuterRing"],
+              ring[7] > 0, ring[4] > ring[2] else {
+            return minimapMaskDiameter
+        }
+        return CGFloat(ring[4] - ring[2]) / 720 * screenHeight
+    }
+
     // MARK: - UI texture loading (cached, background decode)
 
     private func loadCoreUITextures() {
@@ -321,19 +411,12 @@ struct ContentView: View {
             "BACKING_9SLICE_SLOTWIDE", "BACKING_9SLICE_SLOTEXTRAWIDE",
             "HUD_MINIMAP_OUTER_RING", "ICON_NORTH",
             "HUD_METERFILL", "HUD_METERSTROKE", "HUD_METERTATTOO",
-            "ICON_GLOBAL_MONEY", "ICON_PAUSE_FACE",
-            "ICON_PAUSE_POLICE", "ICON_PAUSE_TRIAD",
-            "ICON_HUD_OBJECTIVEARROW",
-            "ICON_GLOBAL_MINIMAP_MISSIONMARKER",
-            "ICON_GLOBAL_MINIMAP_CASEMARKER",
+            // Only textures the UI actually draws (fake-UI
+            // pass): no money/objective/heat icons while those
+            // systems are not runtime-capable.
             "ICON_GLOBAL_MINIMAP_SECONDARYMARKER",
-            "ICON_GLOBAL_MINIMAP_ENEMY",
-            "ICON_GLOBAL_MINIMAP_SAFEHOUSE",
-            "ICON_GLOBAL_MINIMAP_RACE",
-            "ICON_GLOBAL_MINIMAP_FAVOR",
-            "MG_PLAYER_ARROW", "BACKING_9SLICE_BAR",
-            "HUD_METERGLOW", "ICON_HEAT",
-            "PAUSE_LOGO_POLICE_BLUR", "STICK_BACKING",
+            "MG_PLAYER_ARROW",
+            "PAUSE_LOGO_POLICE_BLUR",
             regionTextureName,
         ])
         loadMinimapTiles()
@@ -453,43 +536,22 @@ struct ContentView: View {
         locDE(sdieStoryTitleKey(Int32(index)), missionId(index))
     }
 
-    /// Current real objective text from the story state. Intro
-    /// objectives are the original strings (Naz/Jackie folgen);
-    /// after the intro the active mission step objective key.
-    /// No invented objective text anywhere.
+    /// Objective text only for a genuinely active mission step
+    /// after the intro. The intro slices have no runtime-capable
+    /// gameplay yet (spawn/objectives/triggers OPEN), so showing
+    /// the mission title ("Willkommen in Hongkong") or a follow
+    /// objective in the HUD claimed a mission state that does
+    /// not exist -- removed (fake-UI pass). Script-step markers
+    /// are engine placeholders (NIS centres, invented radii,
+    /// StoryMissions.cpp), so no marker/distance/arrow is shown
+    /// for them either; only a player-set map waypoint blips.
     private var storyObjectiveText: String {
-        if !hasSave { return "" }
-        if !introDone {
-            switch introSlice {
-            case 0:
-                return locDE(0xE8E110D5, "Willkommen in Hongkong")
-            case 1, 2:
-                return locDE(0x653DE7F5, "Naz folgen.")
-            default:
-                return locDE(0x240DA06A, "Jackie folgen.")
-            }
-        }
+        guard hasSave, introDone else { return "" }
         let active = saveField(1)
-        let mission = active >= 0 ? active : 0
-        let step = active >= 0 ? saveField(2) : 0
-        let key = sdieStoryStepObjectiveKey(Int32(mission),
-                                            Int32(step))
-        return key != 0 ? locDE(key, missionTitle(mission))
-                        : missionTitle(mission)
-    }
-
-    /// Marker for the current story objective, when the core
-    /// script step defines one (intro slices have no verified
-    /// marker position yet, so none is shown).
-    private var storyMarker: SIMD2<Float>? {
-        guard hasSave, introDone else { return nil }
-        let active = saveField(1)
-        let mission = active >= 0 ? active : 0
-        let step = active >= 0 ? saveField(2) : 0
-        var out = [Float](repeating: 0, count: 7)
-        guard sdieStoryScriptStep(Int32(mission), Int32(step),
-                                  &out) == 1 else { return nil }
-        return SIMD2(out[0], out[1])
+        guard active >= 0 else { return "" }
+        let key = sdieStoryStepObjectiveKey(
+            Int32(active), Int32(saveField(2)))
+        return key != 0 ? locDE(key, missionTitle(active)) : ""
     }
 
     private func startNewGame() {
@@ -506,7 +568,6 @@ struct ContentView: View {
         gameAudio.stopMenuMusic()
         gameAudio.startCityAmbient()
         input.storyPressed = false
-        input.money = saveField(4)
         showMainMenu = false
         showPressStart = false
     }
@@ -1021,12 +1082,11 @@ struct ContentView: View {
                 .font(.subheadline.bold())
                 .foregroundStyle(.white.opacity(0.85))
             if hasSave {
-                Text(storyObjectiveText)
-                    .foregroundStyle(.white)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("HK$ \(saveField(4)) · Triaden \(saveField(5)) · Polizei \(saveField(6)) · Ansehen \(saveField(7))")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
+                if !storyObjectiveText.isEmpty {
+                    Text(storyObjectiveText)
+                        .foregroundStyle(.white)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let saveDate {
                     Text(saveDate.formatted(date: .abbreviated,
                                             time: .shortened))
@@ -1106,13 +1166,14 @@ struct ContentView: View {
             Text(locDE(0x02C2D888, "STATISTIK"))
                 .font(.headline).foregroundStyle(Color.orange)
             if hasSave {
-                statsRow("Geld", "HK$ \(saveField(4))")
-                statsRow("Triaden-EP", "\(saveField(5))")
-                statsRow("Polizei-EP", "\(saveField(6))")
-                statsRow("Ansehen-EP", "\(saveField(7))")
+                // No cash/XP rows: rewards/progression are not
+                // decoded yet (always zero), so HK$ 0 / EP 0
+                // would fake a working economy.
                 statsRow(locDE(0x52370A41, "MISSIONEN"),
                          "\(saveField(0).nonzeroBitCount) / 12")
-                statsRow("Ziel", storyObjectiveText)
+                if !storyObjectiveText.isEmpty {
+                    statsRow("Ziel", storyObjectiveText)
+                }
             } else {
                 Text(locDE(0xDFB1916A, "LEER"))
                     .foregroundStyle(.white.opacity(0.85))
@@ -1183,24 +1244,10 @@ struct ContentView: View {
                                           weight: .black))
                             .foregroundStyle(.white)
                             .shadow(color: .black, radius: 5)
-                        // PauseMenu info row: mc_money / mc_face /
-                        // mc_police in the original CFX. Short
-                        // values, pinned to the slot width so the
-                        // row can never widen the left column.
-                        HStack(spacing: 16) {
-                            pauseInfo("ICON_GLOBAL_MONEY",
-                                      "HK$ \(input.money)")
-                            // Face/police are XP meters in the
-                            // original, not HP (Teil C fix).
-                            pauseInfo("ICON_PAUSE_FACE",
-                                      "\(saveField(7))")
-                            pauseInfo("ICON_PAUSE_POLICE",
-                                      "\(saveField(6))")
-                            Spacer(minLength: 0)
-                        }
-                        .frame(width: metrics.slotWidth,
-                               alignment: .leading)
-                        .padding(.vertical, 2)
+                        // No mc_money/mc_face/mc_police row:
+                        // cash/XP progression is not decoded
+                        // (inert zeros), displaying it faked a
+                        // working economy (fake-UI pass).
                         menuSlot(locDE(0x4DC3D370, "WEITERSPIELEN"),
                                  metrics: metrics,
                                  highlighted: true) {
@@ -1263,9 +1310,6 @@ struct ContentView: View {
                                     .foregroundStyle(.white)
                                     .fixedSize(horizontal: false,
                                                vertical: true)
-                                Text("Triaden \(saveField(5)) · Polizei \(saveField(6)) · Ansehen \(saveField(7))")
-                                    .foregroundStyle(
-                                        .white.opacity(0.85))
                             }
                             .padding(18)
                             .frame(width: metrics.panelWidth,
@@ -1303,7 +1347,7 @@ struct ContentView: View {
                 Text(locDE(0x52370A41, "MISSIONEN"))
                     .font(.headline)
                     .foregroundStyle(Color.orange)
-                if hasSave && !introDone {
+                if !storyObjectiveText.isEmpty {
                     Text(storyObjectiveText)
                         .font(.callout.bold())
                         .foregroundStyle(.white)
@@ -1346,20 +1390,6 @@ struct ContentView: View {
         return available ? "●" : "🔒"
     }
 
-    private func pauseInfo(_ icon: String, _ value: String) -> some View {
-        HStack(spacing: 8) {
-            if let image = uiImage(icon) {
-                image.resizable().scaledToFit().frame(width: 34, height: 34)
-            }
-            Text(value)
-                .font(.headline)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .foregroundStyle(.white)
-                .shadow(color: .black, radius: 3)
-        }
-    }
-
     // MARK: - In-game HUD (Hud CFX layout)
 
     private var regionTextureName: String {
@@ -1370,28 +1400,6 @@ struct ContentView: View {
         if name.contains("kennedy") { return "HUD_REGION_KT" }
         if name.contains("aberdeen") { return "HUD_REGION_AB" }
         return "HUD_REGION_NP"
-    }
-
-    /// Bearing of the story marker relative to the camera, for
-    /// the objective arrow. Zero when no marker is known.
-    private var objectiveArrowAngle: Double {
-        guard let marker = storyMarker ?? waypointGamePosition
-        else { return 0 }
-        let dx = Double(marker.x - input.playerGamePosition.x)
-        let dy = Double(marker.y - input.playerGamePosition.y)
-        guard dx != 0 || dy != 0 else { return 0 }
-        let bearing = atan2(dx, dy)
-        return bearing - Double(input.cameraYaw)
-    }
-
-    private var objectiveDistanceText: String {
-        if let marker = storyMarker ?? waypointGamePosition {
-            let dx = marker.x - input.playerGamePosition.x
-            let dy = marker.y - input.playerGamePosition.y
-            let metres = Int(sqrt(dx * dx + dy * dy))
-            return "\(metres) m · \(input.districtName)"
-        }
-        return input.districtName
     }
 
     /// Subtitle with speaker from the real NIS cue label when
@@ -1407,41 +1415,25 @@ struct ContentView: View {
     }
 
     private var gameHUD: some View {
+        // Fake-UI pass: no objective title/distance, no HK$
+        // counter, no info toast. Objective/marker positions
+        // and cash/XP progression are not runtime-capable yet
+        // (placeholder script markers, inert rewards), and the
+        // toast texts were invented shouts. What remains is
+        // original-asset UI: region plate flash, minimap from
+        // real tiles, NIS subtitles, plus the pause touch
+        // target (real action, no generic circle chrome).
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 14) {
-                // Objective (top-left, original HUD)
-                HStack(alignment: .top, spacing: 10) {
-                    if let arrow = uiImage("ICON_HUD_OBJECTIVEARROW") {
-                        arrow.resizable().scaledToFit()
-                            .frame(width: 38, height: 38)
-                            .rotationEffect(.radians(
-                                objectiveArrowAngle))
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        // Real story objective from the save;
-                        // the gameplay slice text is only the
-                        // fallback before a save exists.
-                        Text(hasSave ? storyObjectiveText
-                                     : input.missionText)
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .shadow(color: .black, radius: 4)
-                            .lineLimit(2)
-                        Text(objectiveDistanceText)
-                            .font(.callout.bold())
-                            .foregroundStyle(Color(red: 0.55, green: 1, blue: 0.55))
-                            .shadow(color: .black, radius: 4)
-                        if input.counterPrompt {
-                            // Original tutorial string, not an
-                            // invented shout.
-                            Text(locDE(0x8561ACEF, "Kontern Sie, wenn über einem Gegner das Alarmsymbol erscheint."))
-                                .font(.caption.bold())
-                                .foregroundStyle(.red)
-                                .shadow(color: .black, radius: 4)
-                                .frame(maxWidth: 300,
-                                       alignment: .leading)
-                        }
-                    }
+                if input.counterPrompt {
+                    // Original tutorial string, not an
+                    // invented shout.
+                    Text(locDE(0x8561ACEF, "Kontern Sie, wenn über einem Gegner das Alarmsymbol erscheint."))
+                        .font(.caption.bold())
+                        .foregroundStyle(.red)
+                        .shadow(color: .black, radius: 4)
+                        .frame(maxWidth: 300,
+                               alignment: .leading)
                 }
                 Spacer()
                 // Region plate flash on district change
@@ -1452,29 +1444,15 @@ struct ContentView: View {
                         .shadow(color: .black.opacity(0.6), radius: 10)
                 }
                 Spacer()
-                // Money + pause (top-right)
-                HStack(spacing: 12) {
-                    HStack(spacing: 8) {
-                        if let money = uiImage("ICON_GLOBAL_MONEY") {
-                            money.resizable().scaledToFit()
-                                .frame(width: 36, height: 36)
-                        }
-                        Text("HK$ \(input.money)")
-                            .font(.title3.bold())
-                            .foregroundStyle(.white)
-                            .shadow(color: .black, radius: 4)
-                    }
-                    Button {
-                        input.isPaused = true
-                    } label: {
-                        Image(systemName: "pause.fill")
-                            .font(.title3.bold())
-                            .foregroundStyle(.white)
-                            .frame(width: 48, height: 48)
-                            .background(.black.opacity(0.5), in: Circle())
-                            .overlay(Circle().stroke(
-                                Color.orange.opacity(0.8), lineWidth: 1.5))
-                    }
+                Button {
+                    input.isPaused = true
+                } label: {
+                    Image(systemName: "pause.fill")
+                        .font(.title3.bold())
+                        .foregroundStyle(.white)
+                        .shadow(color: .black, radius: 4)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
                 }
             }
             .padding(.horizontal, 20)
@@ -1497,16 +1475,6 @@ struct ContentView: View {
                                         in: RoundedRectangle(cornerRadius: 12))
                             .foregroundStyle(.white)
                     }
-                    if !input.infoText.isEmpty {
-                        Text(input.infoText)
-                            .font(.caption)
-                            .multilineTextAlignment(.trailing)
-                            .frame(maxWidth: 380, alignment: .trailing)
-                            .padding(10)
-                            .background(.black.opacity(0.55),
-                                        in: RoundedRectangle(cornerRadius: 12))
-                            .foregroundStyle(.white)
-                    }
                 }
                 .padding(.bottom, 190)
             }
@@ -1514,7 +1482,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Minimap (bottom-left, circular, health/face arcs)
+    // MARK: - Minimap (bottom-left, circular, health arc)
 
     /// MMAP_CHIP world-map transform, fitted offline by template
     /// matching the per-cell MINIMAP_CELL textures (whose
@@ -1566,25 +1534,34 @@ struct ContentView: View {
 
     /// 386 m window (256 map px) centred on Wei, stitched from the 3x3 real
     /// tiles around him, brightened (raw tiles are near-black),
-    /// clipped to the original circular ring. Health arc on the
-    /// left (red), face arc on the right (yellow tattoo meter),
-    /// as in the original HUD.
+    /// clipped to the original circular ring, health arc on
+    /// the left (red) from the original meter textures.
     private var minimap: some View {
-        let size: CGFloat = 196
+        // Mask diameter + ring diameter from the original Hud
+        // movie anchors (circle_mask 139 pt, mcOuterRing
+        // 256 pt on the 720 pt stage); the ring is drawn at
+        // its original proportion around the mask instead of
+        // squeezed to the mask size.
+        let size: CGFloat = minimapMaskDiameter
+        let ringSize: CGFloat = minimapRingDiameter
         let scale = size / 256
         let pixel = playerMapPixel
         let center = centerChip
-        // Objective blip from the real story marker (or the
-        // player waypoint), clamped to the ring edge. No blip
-        // when no marker is known (intro slices).
-        let blip = blipOffset(for: storyMarker, scale: scale)
+        // Only a player-set waypoint blips; script-step story
+        // markers are placeholders and must not pose as real
+        // objective positions (fake-UI pass).
         let waypointBlip = blipOffset(for: waypointGamePosition,
                                       scale: scale)
+        // No real tile decoded -> no minimap at all instead of
+        // an empty generic circle.
+        let hasTile = [-256, 0, 256].contains { dx in
+            [-256, 0, 256].contains { dy in
+                uiImages[chipName(center.x + dx,
+                                  center.y + dy)] != nil
+            }
+        }
         return ZStack {
-            Circle()
-                .fill(Color(red: 0.04, green: 0.09, blue: 0.16)
-                    .opacity(0.9))
-                .frame(width: size, height: size)
+          if hasTile {
             ZStack {
                 ForEach([-256, 0, 256], id: \.self) { dx in
                     ForEach([-256, 0, 256], id: \.self) { dy in
@@ -1613,21 +1590,12 @@ struct ContentView: View {
             .frame(width: size, height: size)
             .clipShape(Circle())
             if let ring = uiImage("HUD_MINIMAP_OUTER_RING") {
-                ring.resizable().frame(width: size, height: size)
-            } else {
-                Circle().stroke(.white.opacity(0.7), lineWidth: 3)
-                    .frame(width: size, height: size)
+                ring.resizable()
+                    .frame(width: ringSize, height: ringSize)
             }
             if let north = uiImage("ICON_NORTH") {
                 north.resizable().frame(width: 20, height: 20)
                     .offset(y: -size / 2 - 2)
-            }
-            if let blip,
-               let marker = uiImage(
-                   "ICON_GLOBAL_MINIMAP_MISSIONMARKER") {
-                marker.resizable().scaledToFit()
-                    .frame(width: 30, height: 30)
-                    .offset(x: blip.x, y: blip.y)
             }
             if let waypointBlip,
                let marker = uiImage(
@@ -1645,24 +1613,18 @@ struct ContentView: View {
                     .shadow(color: .black, radius: 3)
                     .rotationEffect(
                         .radians(Double(-input.cameraYaw)))
-            } else {
-                Image(systemName: "location.north.fill")
-                    .font(.title3)
-                    .foregroundStyle(
-                        Color(red: 0.5, green: 1, blue: 0.5))
-                    .shadow(color: .black, radius: 3)
-                    .rotationEffect(
-                        .radians(Double(-input.cameraYaw)))
             }
-            // Health (left, mirrored red meter) / Face (right).
+            // Health only (real combat state, original meter
+            // textures). The face arc read faceProgress, which
+            // nothing ever updates -- a permanently empty fake
+            // meter, removed.
             meterArc(fraction: CGFloat(min(1, max(0, input.playerHealth / 100))),
                      mirrored: true, tint: Color(red: 1, green: 0.25, blue: 0.2))
                 .offset(x: -size / 2 - 8)
-            meterArc(fraction: CGFloat(min(1, max(0, input.faceProgress))),
-                     mirrored: false, tint: nil)
-                .offset(x: size / 2 + 8)
+          }
         }
-        .frame(width: size + 56, height: size + 16)
+        .frame(width: max(size, ringSize) + 56,
+               height: max(size, ringSize) + 16)
         .onChange(of: center.x) { _, _ in loadMinimapTiles() }
         .onChange(of: center.y) { _, _ in loadMinimapTiles() }
         .onTapGesture { showMap = true }
@@ -1760,19 +1722,6 @@ struct ContentView: View {
                             }
                         }
                     }
-                    if let marker = storyMarker,
-                       let icon = uiImage(
-                           "ICON_GLOBAL_MINIMAP_MISSIONMARKER") {
-                        let mp = mapPixel(gameX: marker.x,
-                                          gameY: marker.y)
-                        icon.resizable().scaledToFit()
-                            .frame(width: 36, height: 36)
-                            .offset(
-                                x: (CGFloat(mp.x) -
-                                    CGFloat(pixel.x)) * scale,
-                                y: (CGFloat(mp.y) -
-                                    CGFloat(pixel.y)) * scale)
-                    }
                     if let waypoint = waypointGamePosition,
                        let icon = uiImage(
                            "ICON_GLOBAL_MINIMAP_SECONDARYMARKER") {
@@ -1792,13 +1741,6 @@ struct ContentView: View {
                             .shadow(color: .black, radius: 3)
                             .rotationEffect(.radians(
                                 Double(-input.cameraYaw)))
-                    } else {
-                        Image(systemName: "location.north.fill")
-                            .font(.title2)
-                            .foregroundStyle(
-                                Color(red: 0.5, green: 1,
-                                      blue: 0.5))
-                            .shadow(color: .black, radius: 3)
                     }
                     if let north = uiImage("ICON_NORTH") {
                         north.resizable().frame(width: 24, height: 24)
@@ -1824,20 +1766,14 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18)
                     .stroke(Color.orange.opacity(0.8), lineWidth: 2))
-                Text("\(input.districtName) · \(hasSave ? storyObjectiveText : input.missionText) · \(objectiveDistanceText)")
+                Text(input.districtName)
                     .font(.headline)
                     .foregroundStyle(.white)
                 HStack(spacing: 18) {
-                    mapLegend("ICON_GLOBAL_MINIMAP_MISSIONMARKER",
-                              "Mission")
-                    mapLegend("ICON_GLOBAL_MINIMAP_CASEMARKER",
-                              "Fall")
-                    mapLegend("ICON_GLOBAL_MINIMAP_SAFEHOUSE",
-                              "Versteck")
-                    mapLegend("ICON_GLOBAL_MINIMAP_RACE",
-                              "Rennen")
-                    mapLegend("ICON_GLOBAL_MINIMAP_FAVOR",
-                              "Gefallen")
+                    // Legend only for markers the map really
+                    // draws (player waypoint); mission/case/
+                    // safehouse/race/favor markers do not exist
+                    // yet and must not be advertised.
                     mapLegend("ICON_GLOBAL_MINIMAP_SECONDARYMARKER",
                               "Wegpunkt")
                 }
@@ -1915,6 +1851,12 @@ struct ContentView: View {
                  "Diffuse mapped: \(gameDataImporter.extractionStats.diffuseMapped)")
             Text("QCMP OK: \(gameDataImporter.extractionStats.qcmpSuccesses) · " +
                  "\(gameDataImporter.extractionStats.realVertices) verts")
+            Text("GFx-Movies: \(gameDataImporter.extractionStats.gfxChunks.count) " +
+                 "(\(gameDataImporter.extractionStats.gfxChunks.keys.sorted().joined(separator: ", "))) · " +
+                 "Anker: \(gfxAnchors.count) · Minimap-Maske " +
+                 "\(Int(minimapMaskDiameter))pt/Ring \(Int(minimapRingDiameter))pt " +
+                 (gfxAnchors["Hud/circle_mask"] != nil
+                    ? "(Original Hud)" : "(Fallback, Hud-Chunk fehlt)"))
             Text(characterLine)
             if !input.sceneMeshNames.isEmpty {
                 Text(input.sceneMeshNames).lineLimit(2)
@@ -1960,6 +1902,7 @@ struct ContentView: View {
                 Text("Dialog-Cue: \(gameAudio.dialogueCueLabel)")
             }
             Text("Story: Slice \(introSlice), Intro-Maske \(saveField(8)), Ziel: \(storyObjectiveText)")
+            Text("Intro-Runtime: \(sdieCampaignReachIndicatorCount())/65 Objectives mit echtem XML-Indikator, \(sdieCampaignAnchorCount()) identifizierte Anker, \(sdieCampaignNisCameraCount()) NIS-Szenen mit Kamera-Clip (Playback offen)")
             Text("Komponenten (FOUND/EXTRACTED/CONVERTED/INTEGRATED/FUNCTIONAL/HOST-TESTED/VERIFIED):")
                 .font(.caption.bold())
             ForEach(0..<Int(sdieIntroStatusCount()), id: \.self) {

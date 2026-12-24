@@ -30,10 +30,12 @@ const SubsystemStatus kStatuses[] = {
      "Global.big entry 406 objectives XML, XML order",
      "caption $-keys not resolvable to u32 loc keys (hash OPEN); "
      "activation order/timing is Skookum bytecode (OPEN)"},
-    {"objectives VE (23) + NMC (10)",
+    {"objectives VE (23) + NMC (10) with blip/corona indicators",
      StatusFound | StatusExtracted | StatusConverted | StatusHostTested,
-     "skookum::missionBindings() objectives XML lists",
-     "same caption-hash and bytecode gaps as above"},
+     "skookum::missionBindings() lists + entry 406 objectives XML "
+     "indicators (VE 19/23, NMC 7/10) in CampaignRuntime",
+     "same caption-hash and bytecode gaps as above; indicator "
+     "object positions only for string-identified anchors"},
     {"NIS scenes WTHK/GU/VE/NMC (20) entry/duration/marker",
      StatusFound | StatusExtracted | StatusConverted | StatusHostTested,
      "AnimationNIS.big clip scan + entry 404 markers; Skookum NIS literals",
@@ -70,9 +72,14 @@ const SubsystemStatus kStatuses[] = {
      "fitted formula, not the original GFx formula (OPEN)"},
     {"playable intro gameplay (follow Naz, GU fights, tutorials)",
      StatusOpen | StatusPlaceholder,
-     "none: PlayableGameView missionTargets is an invented 4-target chain",
-     "FEHLT: no WTHK/GU gameplay, no objective activation, no fail/"
-     "checkpoint/save, rewards/radii/markers invented"},
+     "CampaignRuntime objective chain (40/65 with XML indicator) + "
+     "7 string-identified gameplay anchors + GameplayObjects parser "
+     "(Game.big 4180: 571 sets/15197 objects); invented 4-target "
+     "chain removed from PlayableGameView",
+     "FEHLT: runtime not wired into PlayableGameView (app still "
+     "spawns Night Market, story button jumps to VE NIS), no "
+     "objective activation/fail/checkpoint gameplay, NIS camera "
+     "playback OPEN"},
     {"subtitle timing for NIS dialogue",
      StatusFound | StatusExtracted | StatusConverted |
          StatusIntegrated | StatusHostTested | StatusOpen,

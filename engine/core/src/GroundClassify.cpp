@@ -97,6 +97,34 @@ std::uint32_t classify(const Input& in) noexcept {
     return flags;
 }
 
+bool pickGroundLevel(const float* levels, std::size_t count,
+                     float referenceZ, float down, float up,
+                     float& outLevel) noexcept {
+    if (levels == nullptr || !finite(referenceZ) || !finite(down) ||
+        !finite(up) || down < 0.0F || up < 0.0F) {
+        return false;
+    }
+    bool found = false;
+    float best = 0.0F;
+    for (std::size_t i = 0; i < count; ++i) {
+        const float z = levels[i];
+        if (!finite(z) || z < referenceZ - down ||
+            z > referenceZ + up) {
+            continue;
+        }
+        if (!found ||
+            std::fabs(z - referenceZ) < std::fabs(best - referenceZ) ||
+            (std::fabs(z - referenceZ) ==
+                 std::fabs(best - referenceZ) &&
+             z > best)) {
+            found = true;
+            best = z;
+        }
+    }
+    if (found) outLevel = best;
+    return found;
+}
+
 } // namespace sdie::ground
 
 extern "C" std::uint32_t sdie_ground_classify(
@@ -116,4 +144,15 @@ extern "C" std::uint32_t sdie_ground_classify(
     in.distance = distance;
     in.diag = diag;
     return sdie::ground::classify(in);
+}
+
+extern "C" int sdie_ground_pick_level(const float* levels, int count,
+                                      float referenceZ, float down,
+                                      float up, float* outLevel) {
+    if (outLevel == nullptr || count < 0) return 0;
+    return sdie::ground::pickGroundLevel(
+               levels, static_cast<std::size_t>(count), referenceZ,
+               down, up, *outLevel)
+               ? 1
+               : 0;
 }

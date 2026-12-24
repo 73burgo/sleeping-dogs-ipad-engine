@@ -514,7 +514,8 @@ bool groundHeightInternal(float x, float z, float referenceY,
                           std::span<const Triangle> triangles,
                           const Params& params, float aabbExpand,
                           float aabbExpandMaxHeight, float& outHeight,
-                          Vec3& outNormal) noexcept {
+                          Vec3& outNormal,
+                          bool pickNearest = false) noexcept {
     if (!std::isfinite(x) || !std::isfinite(z) ||
         !std::isfinite(referenceY)) {
         return false;
@@ -529,6 +530,15 @@ bool groundHeightInternal(float x, float z, float referenceY,
     bool found = false;
     float best = lowest;
     Vec3 bestNormal{0.0F, 1.0F, 0.0F};
+    // Highest-in-window (player) vs nearest-to-reference
+    // (lane-following crowd, Phase 3 Teil A); ties go higher.
+    const auto better = [&](float height) {
+        if (!found) return true;
+        if (!pickNearest) return height > best;
+        const float dNew = std::fabs(height - referenceY);
+        const float dBest = std::fabs(best - referenceY);
+        return dNew < dBest || (dNew == dBest && height > best);
+    };
 
     for (const Aabb& box : boxes) {
         const bool insideFootprint = x >= box.min.x && x <= box.max.x &&
@@ -541,8 +551,7 @@ bool groundHeightInternal(float x, float z, float referenceY,
             continue;
         }
         const float height = box.max.y;
-        if (height >= lowest && height <= highest &&
-            (!found || height > best)) {
+        if (height >= lowest && height <= highest && better(height)) {
             found = true;
             best = height;
             bestNormal = {0.0F, 1.0F, 0.0F};
@@ -574,7 +583,7 @@ bool groundHeightInternal(float x, float z, float referenceY,
         const float height =
             w0 * triangle.a.y + w1 * triangle.b.y + w2 * triangle.c.y;
         if (!std::isfinite(height) || height < lowest ||
-            height > highest || (found && height <= best)) {
+            height > highest) {
             continue;
         }
         // Walkable slope, either winding (merged geo winding is not
@@ -589,6 +598,7 @@ bool groundHeightInternal(float x, float z, float referenceY,
         if (normal.y < 0.0F) {
             normal = scale(normal, -1.0F);
         }
+        if (!better(height)) continue;
         found = true;
         best = height;
         bestNormal = normal;
@@ -608,6 +618,18 @@ bool groundHeightAt(float x, float z, float referenceY, float upTolerance,
     return groundHeightInternal(x, z, referenceY, upTolerance, downTolerance,
                                 boxes, triangles, params, 0.0F, 0.0F,
                                 outHeight, outNormal);
+}
+
+bool groundHeightNearestAt(float x, float z, float referenceY,
+                           float upTolerance, float downTolerance,
+                           std::span<const Aabb> boxes,
+                           std::span<const Triangle> triangles,
+                           const Params& params, float& outHeight,
+                           Vec3& outNormal) noexcept {
+    return groundHeightInternal(x, z, referenceY, upTolerance,
+                                downTolerance, boxes, triangles, params,
+                                0.0F, 0.0F, outHeight, outNormal,
+                                /*pickNearest=*/true);
 }
 
 Vec3 slideMovement(Vec3 movement, Vec3 normal) noexcept {
@@ -1068,6 +1090,29 @@ bool World::groundHeightAt(float x, float z, float referenceY,
                                      downTolerance, groundBoxes,
                                      groundTriangles, params, outHeight,
                                      outNormal);
+}
+
+bool World::groundHeightNearestAt(float x, float z, float referenceY,
+                                  float upTolerance,
+                                  float downTolerance,
+                                  const Params& params, float& outHeight,
+                                  Vec3& outNormal) const {
+    std::vector<BoxShape> nearBoxes;
+    std::vector<TriangleShape> nearTriangles;
+    gather(x, z, x, z, nearBoxes, nearTriangles);
+    std::vector<Aabb> groundBoxes;
+    std::vector<Triangle> groundTriangles;
+    for (const BoxShape& shape : nearBoxes) {
+        if (shape.flags & ShapeGround) groundBoxes.push_back(shape.box);
+    }
+    for (const TriangleShape& shape : nearTriangles) {
+        if (shape.flags & ShapeGround) {
+            groundTriangles.push_back(shape.triangle);
+        }
+    }
+    return collision::groundHeightNearestAt(
+        x, z, referenceY, upTolerance, downTolerance, groundBoxes,
+        groundTriangles, params, outHeight, outNormal);
 }
 
 Contact World::deepestWallContact(const Capsule& capsule,
