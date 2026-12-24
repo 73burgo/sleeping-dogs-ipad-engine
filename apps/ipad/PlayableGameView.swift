@@ -489,7 +489,7 @@ struct PlayableGameView: UIViewRepresentable {
             }
             let roadTex = namedTexture(["ASPHALT","ROAD","STREET"], procedural: "asphalt")
             let pavementTex = namedTexture(["PARKPAVERS","PAVER","SIDEWALK","CONCRETE"], procedural: "concrete")
-            let signTex = namedTexture(["SIGN","SHOP","NEON"], procedural: "neonPink")
+            let signTex = namedTexture(["SGN_","NEON","SHOPFRONT"], procedural: "neonPink")
             let lanternTex = namedTexture(["LANTERNRED","LANTERN"], procedural: "neonPink")
             var boxes: [Box] = []
             // Ground, road and sidewalks.
@@ -526,14 +526,12 @@ struct PlayableGameView: UIViewRepresentable {
                 boxes.append(Box(center: SIMD3(side, 4.6, z),
                                  size: SIMD3(0.28, 3.4, 1.15),
                                  texture: signTex,
-                                 color: index % 2 == 0 ? SIMD4(2.3, 0.65, 1.3, 1)
-                                                       : SIMD4(0.6, 1.95, 2.3, 1),
+                                 color: SIMD4(1.25, 1.25, 1.25, 1),
                                  solid: false))
                 boxes.append(Box(center: SIMD3(side * 0.55, 0.09, z),
                                  size: SIMD3(2.8, 0.03, 1.1),
                                  texture: signTex,
-                                 color: index % 2 == 0 ? SIMD4(1.1, 0.35, 0.65, 1)
-                                                       : SIMD4(0.3, 0.9, 1.1, 1),
+                                 color: SIMD4(0.55, 0.55, 0.6, 1),
                                  solid: false))
             }
             // Target marker pillar.
@@ -881,11 +879,22 @@ struct PlayableGameView: UIViewRepresentable {
                     return name.contains("WEI_HEAD") || name.contains("WEI_HAIR")
                 }
                 if isWeiGroup {
-                    if let bodyGroup = groups.first(where: { candidate in
+                    // Male body for Wei (AS_/18K_), never TIFFANY/AF_.
+                    let bodyGroup = groups.first(where: { candidate in
                         candidate.contains {
-                            $0.name.uppercased().contains("SKIN_BODY")
+                            let name = $0.name.uppercased()
+                            return name.contains("SKIN_BODY") &&
+                                (name.hasPrefix("AS_") || name.contains("18K_"))
                         }
-                    }) {
+                    }) ?? groups.first(where: { candidate in
+                        candidate.contains {
+                            let name = $0.name.uppercased()
+                            return name.contains("SKIN_BODY") &&
+                                !name.contains("TIFFANY") &&
+                                !name.hasPrefix("AF_")
+                        }
+                    })
+                    if let bodyGroup {
                         for mesh in bodyGroup where
                             mesh.name.uppercased().contains("SKIN_BODY") {
                             appendRealMesh(
@@ -894,17 +903,22 @@ struct PlayableGameView: UIViewRepresentable {
                                 tint: mesh.textureIndex >= 0
                                     ? SIMD4(1.15, 1.15, 1.15, 1) : shirt * 1.2,
                                 animPhase: phase, animAmount: amount,
-                                punch: punch, into: &batches)
+                                punch: punch, contactShadow: false,
+                                into: &batches)
                         }
                     }
+                    // Head shares the body's authoring space:
+                    // body z 0...0.426 -> 1.82 m, head z
+                    // 0.338...0.462 -> base 1.44 m, height 0.53 m.
                     for mesh in group {
                         appendRealMesh(
-                            mesh, origin: origin + SIMD3(0, 1.46, 0),
-                            targetHeight: 0.38, maxFootprint: 0.5,
+                            mesh, origin: origin + SIMD3(0, 1.44, 0),
+                            targetHeight: 0.53, maxFootprint: 0.6,
                             rotationY: facing,
                             tint: mesh.textureIndex >= 0
                                 ? SIMD4(1.15, 1.15, 1.15, 1)
                                 : SIMD4(1.35, 1.05, 0.85, 1),
+                            contactShadow: false,
                             into: &batches)
                     }
                     return
@@ -920,6 +934,7 @@ struct PlayableGameView: UIViewRepresentable {
                                    maxFootprint: 1.6, rotationY: facing,
                                    tint: tint, animPhase: phase,
                                    animAmount: amount, punch: punch,
+                                   contactShadow: false,
                                    into: &batches)
                 }
                 return
@@ -1092,23 +1107,31 @@ struct PlayableGameView: UIViewRepresentable {
                     name.contains("BUILDING") || name.contains("FACADE")
             }
             let buildings = realMeshes.filter { isBuilding($0) && !isCharacter($0) }
-                .sorted { $0.indices.count > $1.indices.count }
+                .sorted {
+                    let left = ($0.textureIndex >= 0 ? 1_000_000 : 0) + $0.indices.count
+                    let right = ($1.textureIndex >= 0 ? 1_000_000 : 0) + $1.indices.count
+                    return left > right
+                }
             let props = realMeshes.filter {
                 !isBuilding($0) && !isCharacter($0) && !isVehicle($0)
-            }.sorted { $0.indices.count > $1.indices.count }
+            }.sorted {
+                let left = ($0.textureIndex >= 0 ? 1_000_000 : 0) + $0.indices.count
+                let right = ($1.textureIndex >= 0 ? 1_000_000 : 0) + $1.indices.count
+                return left > right
+            }
             var namesInImage: [String] = []
             // Building fronts along both sides, repeated to fill the street.
             if !buildings.isEmpty {
                 var slot = 0
                 for sideIndex in 0..<2 {
-                    let side: Float = sideIndex == 0 ? -11.5 : 11.5
+                    let side: Float = sideIndex == 0 ? -13.5 : 13.5
                     for bay in 0..<7 {
                         let mesh = buildings[slot % buildings.count]
                         slot += 1
                         let z = Float(bay) * 11 - 33
                         appendRealMesh(mesh, origin: SIMD3(side, 0, z),
-                                       targetHeight: 10 + Float((bay + sideIndex) % 3) * 2.2,
-                                       maxFootprint: 15,
+                                       targetHeight: 14 + Float((bay + sideIndex) % 3) * 3,
+                                       maxFootprint: 18,
                                        rotationY: sideIndex == 0 ? Float.pi / 2 : -Float.pi / 2,
                                        into: &batches)
                         if !mesh.name.isEmpty && !namesInImage.contains(mesh.name) {
@@ -1151,6 +1174,7 @@ struct PlayableGameView: UIViewRepresentable {
             maxFootprint: Float = 6, rotationY: Float = 0,
             tint: SIMD4<Float> = SIMD4(1.25, 1.25, 1.25, 1),
             animPhase: Float = 0, animAmount: Float = 0, punch: Float = -10,
+            contactShadow: Bool = true,
             into batches: inout [Int: [Vertex]])
         {
             let extent = mesh.boundsMax - mesh.boundsMin
@@ -1182,11 +1206,20 @@ struct PlayableGameView: UIViewRepresentable {
             let mappedValid = mesh.textureIndex >= 0 &&
                 mesh.textureIndex < textureScores.count &&
                 textureScores[mesh.textureIndex] >= 65
+            // Unmapped fallback must never be a blood/grime/decal
+            // texture (1.4.1 Wei wore OBJ_SCUFFBLOOD). Characters
+            // fall back to skin/shirt tones, city to wall diffuse.
+            let isCharacterMesh = mesh.archivePath.lowercased().contains("characters") ||
+                mesh.name.uppercased().contains("SKIN_") ||
+                mesh.name.uppercased().contains("WEI")
             let textureIndex = mappedValid
                 ? mesh.textureIndex
-                : namedTexture(["BRICKWALL","ALLEYGREYWALL","CONCRETEWALL","OBJ_","_D"],
-                               procedural: mesh.archivePath.lowercased().contains("vehicles")
-                                   ? "paintRed" : "brick")
+                : isCharacterMesh
+                    ? namedTexture(["WEI_ARMS_D","T_TSHIRT_UFG_D","WEI_HEAD_D"],
+                                   procedural: "plaster")
+                    : namedTexture(["BRICKWALLOLD001_S","ALLEYGREYWALL","PLASTER001_S","CONCRETEWALL"],
+                                   procedural: mesh.archivePath.lowercased().contains("vehicles")
+                                       ? "paintRed" : "brick")
             var floats = [Float](repeating: 0, count: mesh.vertexData.count / 4)
             _ = floats.withUnsafeMutableBytes { destination in
                 mesh.vertexData.copyBytes(to: destination)
@@ -1247,13 +1280,17 @@ struct PlayableGameView: UIViewRepresentable {
                     triangle.removeAll(keepingCapacity: true)
                 }
             }
-            // Fake contact shadow.
+            // Fake contact shadow (ground-level meshes only; the
+            // head composite passes contactShadow: false - this box
+            // at shoulder height was the black plane in 1.4.1).
+            if contactShadow {
             appendBox(Box(center: origin + SIMD3(0, 0.04, 0),
                           size: SIMD3(max(1.2, remappedExtent.x * scale), 0.03,
                                       max(1.2, remappedExtent.z * scale)),
                           texture: 0, color: SIMD4(0.08, 0.08, 0.1, 1),
                           solid: false),
                       into: &batches)
+            }
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}

@@ -7,11 +7,11 @@ std::string_view engineName() noexcept {
 }
 
 std::string_view engineVersion() noexcept {
-    return "1.4.0";
+    return "1.5.0";
 }
 
 std::string_view milestoneName() noexcept {
-    return "Milestone 13: Wei Shen, real Hong Kong street, vehicle and minimap";
+    return "Milestone 14: Wei Shen textured, diffuse-mapped Hong Kong street";
 }
 
 } // namespace sdie
